@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # 选用镜像中最新的稳定版 Xcode（需要 Xcode 26+ 时请确认 runner 镜像已提供）
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Toolchain
+        run: swift --version
+
+      - name: Cache SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            Packages/*/.build
+          key: spm-${{ runner.os }}-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
+
+      - name: Workspace build & link test
+        run: |
+          swift build
+          swift test
+
+      - name: Per-package tests
+        run: |
+          set -e
+          for p in ScribeCore ScribeCapture ScribeASR ScribeSession ScribeStorage ScribeAI; do
+            echo "::group::$p"
+            (cd "Packages/$p" && swift test)
+            echo "::endgroup::"
+          done
+
+      - name: Lint
+        run: swift format lint --strict --recursive Packages/ScribeCore/Sources

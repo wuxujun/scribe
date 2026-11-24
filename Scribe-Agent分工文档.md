@@ -17,9 +17,9 @@
 
 | Agent | 负责目录 | 核心职责 | 依赖 |
 |---|---|---|---|
-| 0 | 根 Package.swift、Packages/ScribeCore、Docs/ARCHITECTURE.md、CI | 接口契约、Mock、工程骨架、接口变更仲裁 | 无 |
+| 0 | 根 Package.swift、Tests/ScribeWorkspaceTests、Packages/ScribeCore、Docs/ARCHITECTURE.md、CI | 接口契约、Mock、工程骨架、接口变更仲裁 | 无 |
 | A | Packages/ScribeCapture | ScreenCaptureKit 双路采集、热插拔、暂停恢复、权限检测 | ScribeCore |
-| B | Packages/ScribeASR | SpeechAnalyzer + WhisperKit 双引擎、VAD、去重、简繁、中文评测 | ScribeCore、WhisperKit |
+| B | Packages/ScribeASR | SpeechAnalyzer + WhisperKit 双引擎、VAD、去重、简繁、中文评测 | ScribeCore、WhisperKit(argmax-oss-swift) |
 | C | Packages/ScribeSession | 会话状态机、双路合并、串音去重 | ScribeCore |
 | D | Packages/ScribeStorage | GRDB 存储、实时落盘、中文 FTS、导出 | ScribeCore、GRDB |
 | E | Packages/ScribeAI | OpenAI 兼容客户端、摘要/待办/翻译、文本清理 | ScribeCore |
@@ -30,9 +30,9 @@
 
 1. 接口只由 Agent-0 修改;其他 Agent 只能提交变更请求并说明原因。
 2. 每个 Agent 只修改自己负责的目录。
-3. 不引入白名单之外的第三方依赖(允许:WhisperKit、GRDB、Sparkle、OpenCC 或等价轻量实现)。
+3. 不引入白名单之外的第三方依赖(允许:WhisperKit、GRDB、Sparkle、OpenCC 或等价轻量实现)。WhisperKit 自 v1.0.0 起由 `argmax-oss-swift` 仓库提供,使用其中的 `WhisperKit` product。
 4. macOS 26 专属 API 必须包在 `#available` / `@available(macOS 26.0, *)` 内,macOS 15 必须可编译可运行。
-5. 音频回调线程不得阻塞;重计算放入独立 Task,跨线程用有界 AsyncStream。
+5. 音频回调线程不得阻塞;重计算放入独立 Task,跨线程用有界 AsyncStream(生产实现须显式设置 `bufferingPolicy`,如 `.bufferingNewest(n)`,并在文档注释写明丢弃策略;`ScribeCoreTesting` 中的 Mock 为测试方便使用无界缓冲)。
 6. 未实测的结论必须写「未实测」,不得编造数据(准确率、延迟、权限行为等)。
 7. 不确定的 API 签名先查官方文档或依赖源码,不得凭记忆编造。
 8. 日志使用 os.Logger,默认不打印转写全文,不打印密钥。
@@ -41,13 +41,16 @@
 
 ## 3. 核心接口(ScribeCore,由 Agent-0 冻结)
 
+> 完整签名以 AGENTS.md 第 3 节与 `Packages/ScribeCore` 源码为准,此处只列概要。
+
 - `Speaker`:me / remote
-- `Segment`:id、speaker、start、end、text、isFinal、confidence
-- `Transcriber`:segments 流、start、feed(buffer, hostTime)、finish
+- `Segment`:id、speaker、start、end、text、isFinal、confidence;volatile 与 final 共享 id
+- `Transcriber`:`segments`(AsyncThrowingStream,出错以 ScribeError 结束)、`start(sessionOrigin:)`、`feed(_ input: TimedBuffer)`、`finish()`
 - `AudioCaptureService`:remoteAudio 流、micAudio 流、events 流、start(filter)、pause、resume、stop
-- `TimedBuffer`、`CaptureEvent`、`CaptureFilter`
-- 补充类型:PermissionStatus、SessionState、ASREngineKind、ASRConfig、ScribeError
-- Mock:MockCaptureService、MockTranscriber(位于 ScribeCore 的 Testing 子目录)
+- `TimedBuffer`(hostTime 为 mach ticks)、`CaptureEvent`(deviceChanged / permissionLost(PermissionStatus) / error(ScribeError))、`CaptureFilter`
+- `AudioCaptureService.levels`:两路电平流(`AudioLevels`,RMS 0...1,10–20 Hz),供 F-1 电平表
+- 补充类型:PermissionState、PermissionKind、PermissionStatus、SessionState、ASREngineKind、ASRConfig(含 speaker)、ScribeError、`SessionRecord`(对应 sessions 表)
+- Mock:MockCaptureService、MockTranscriber、`TimedBuffer.silence`,位于独立 product `ScribeCoreTesting`,只允许 testTarget 依赖
 
 ## 4. 各 Agent 详细分工
 
@@ -62,17 +65,17 @@
 - Docs/ARCHITECTURE.md(依赖图、线程模型、接口变更流程)
 - CI:swift build + swift test
 
-验收:干净检出后 build/test 通过;无循环依赖;所有 public 声明有文档注释。
+验收:干净检出后 build/test 通过;无循环依赖;所有 public 声明有文档注释。(✅ 2026-11-23 完成)
 特别要求:发现 AGENTS.md 接口设计问题时先提出,不得静默修改。
 
 ### 4.2 Agent-A 采集
 
 | ID | 任务 | 验收 |
 |---|---|---|
-| 0-2 | ScreenCaptureKitCapture:单个 SCStream 同时输出 .audio 与 .microphone;16 kHz 单声道;画面 2×2、1 fps;excludesCurrentProcessAudio;CMSampleBuffer→AVAudioPCMBuffer 转换;hostTime 同一时钟 | CaptureDemo 运行 10 秒,打印两路 buffer 数、时长、格式 |
+| 0-2 | ScreenCaptureKitCapture(含 `levels` 电平流,在独立 Task 中计算 RMS):单个 SCStream 同时输出 .audio 与 .microphone;16 kHz 单声道;画面 2×2、1 fps;excludesCurrentProcessAudio;CMSampleBuffer→AVAudioPCMBuffer 转换;hostTime 同一时钟 | CaptureDemo 运行 10 秒,打印两路 buffer 数、时长、格式 |
 | A-1 | 设备热插拔:监听默认输入/输出变化,500 ms 防抖,自动重建 stream,发 deviceChanged | 插拔耳机 3 秒内恢复 |
 | A-2 | pause / resume | 暂停期间无 buffer |
-| A-3 | 权限检测与请求(屏幕录制、麦克风),运行中丢失发 permissionLost,打开系统设置的辅助方法 | 未授权不崩溃 |
+| A-3 | 权限检测与请求(屏幕录制、麦克风),返回 `PermissionStatus`;运行中丢失发 `permissionLost(PermissionStatus)`;打开系统设置的辅助方法。屏幕录制预检无法区分未询问与已拒绝,未授权统一返回 `notDetermined` | 未授权不崩溃 |
 | A-4 | 按应用过滤(M2 再做,现在只预留设计) | — |
 
 产出文档:Docs/capture-notes.md(时间戳偏差、buffer 格式、重建耗时、各会议软件实测、DRM 内容是否静音、重签名后授权是否失效,未测写「未测」)。
@@ -96,7 +99,7 @@
 | ID | 任务 | 验收 |
 |---|---|---|
 | C-1 | SessionManager(actor)状态机:idle→preparing→recording⇄paused→finishing→done;注入采集与两个转写器;停止时尾句不丢 | Mock 驱动完整生命周期,非法转换抛错 |
-| C-2 | SegmentMerger:统一会话时间基准;乱序容忍窗口(默认 1.5 秒);volatile 透传、final 替换;结束冲刷 | 乱序/交叠/单路沉默输入顺序正确 |
+| C-2 | SegmentMerger:两路转写器使用同一 `sessionOrigin`,时间轴已统一;乱序容忍窗口(默认 1.5 秒);volatile 透传、final 替换;结束冲刷 | 乱序/交叠/单路沉默输入顺序正确 |
 | C-3 | 串音去重:me 片段与 remote 片段时间重叠且字符相似度 ≥ 阈值(默认 0.8)则丢弃;短句防误杀;可开关 | 完全重复、部分重复、不同内容、中英混杂、短句均有测试 |
 
 依赖提示:C-2、C-3 的参数需等 A、B 的实测数据后校准,先做成可配置项并标注「待实测」。时间逻辑注入 Clock,测试不用真实 sleep。
@@ -130,7 +133,7 @@
 |---|---|---|
 | F-1 | 菜单栏骨架(LSUIElement、开始/停止/暂停、时长、两路电平、状态图标) | Mock 驱动生命周期 |
 | F-2 | 悬浮字幕窗(NSPanel 置顶、跨 Space、可拖动缩放、透明度、点击穿透、按 id 原位更新草稿) | 全屏与多 Space 手测 |
-| F-3 | 权限引导(两项权限、用途说明、自动刷新、运行中丢失重新引导) | 三种状态展示正确 |
+| F-3 | 权限引导(两项权限、用途说明、自动刷新、运行中丢失重新引导) | 已授权 / 未授权 / 受限三种状态展示正确(屏幕录制的未授权统一引导去系统设置) |
 | F-4 | 历史、搜索(300 ms 防抖、高亮)、详情、重命名/删除/导出、摘要入口 | 1 万条片段滚动流畅 |
 | F-5 | 设置页(引擎、语言、简繁、麦克风、耳机关闭去重、AI 配置、存储);API Key 存 Keychain | 设置持久化,密钥不入日志 |
 | F-6 | 全局快捷键 | 后台可用,可自定义 |
@@ -204,8 +207,8 @@
 | 事项 | 影响 |
 |---|---|
 | 中文评测音频(10 段以上,含人工校对文本) | Agent-B |
-| Session 模型放在 ScribeCore 还是 ScribeStorage(建议 ScribeCore) | D、F |
-| 音频电平流接口 | 0、A、F |
+| ~~Session 模型放在哪里~~ 已决定:ScribeCore `SessionRecord`(2026-11-23) | D、F |
+| ~~音频电平流接口~~ 已决定:`AudioCaptureService.levels`(2026-11-23) | 0、A、F |
 | 两路时间戳实测偏差 | A、C |
 | Apple 开发者账号、Developer ID 证书、Team ID、公证凭据 | G |
 | 更新源托管地址 | G |

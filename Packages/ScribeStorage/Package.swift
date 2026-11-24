@@ -20,7 +20,13 @@ let package = Package(
                 .product(name: "GRDB", package: "GRDB.swift"),
             ]
         ),
-        .testTarget(name: "ScribeStorageTests", dependencies: ["ScribeStorage"]),
+        .testTarget(
+            name: "ScribeStorageTests",
+            dependencies: [
+                "ScribeStorage",
+                .product(name: "ScribeCoreTesting", package: "ScribeCore"),
+            ]
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

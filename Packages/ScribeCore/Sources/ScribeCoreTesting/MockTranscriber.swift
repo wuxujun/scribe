@@ -1,4 +1,5 @@
 import Foundation
+import ScribeCore
 
 /// 测试用的 `Transcriber`：返回预设的 `Segment`。
 ///

@@ -13,7 +13,7 @@
 ## 1. 全局约束(所有 Agent 必须遵守)
 
 1. 不引入未在本文件列出的第三方依赖;需要新增时先在 PR 说明理由。
-2. 允许依赖:WhisperKit、GRDB、Sparkle、OpenCC 的 Swift 绑定(或等价轻量实现)。
+2. 允许依赖:WhisperKit(自 v1.0.0 起由 `https://github.com/argmaxinc/argmax-oss-swift` 提供,使用其中的 `WhisperKit` product)、GRDB、Sparkle、OpenCC 的 Swift 绑定(或等价轻量实现)。
 3. 所有 macOS 26 专属 API 必须包在 `if #available(macOS 26.0, *)` / `@available(macOS 26.0, *)` 内。
 4. 音频回调线程不得做重计算、不得阻塞;重活用 AsyncStream 转到独立 Task。
 5. 每个模块只依赖协议,不直接依赖具体引擎。
@@ -22,6 +22,8 @@
 8. 提交前执行 `swift build` 与 `swift test` 必须通过;UI 任务另需给出截图或手测说明。
 9. 不确定的 API 签名先查 Apple 文档与依赖版本源码,不要凭记忆编造。
 10. 不得在日志中输出转写全文以外的用户敏感信息;默认日志级别 info。
+11. 测试用 Mock(`MockCaptureService`、`MockTranscriber`、`TimedBuffer.silence`)来自 `ScribeCoreTesting` product,只允许在 testTarget 中依赖;App 与各包的生产 target 不得依赖它。
+12. 除 ScribeCore 外,各包只依赖 ScribeCore 与白名单第三方库,包之间不得互相依赖;具体实现由 App 层注入。
 
 ## 2. 目录结构与归属
 
@@ -30,6 +32,8 @@ Scribe/
 ├─ Package.swift                    (workspace 级,Agent-0 维护)
 ├─ Packages/
 │  ├─ ScribeCore/                   模型与协议(Agent-0)
+│  │  ├─ Sources/ScribeCore/        生产代码
+│  │  └─ Sources/ScribeCoreTesting/ 测试用 Mock(仅供 testTarget)
 │  ├─ ScribeCapture/                采集(Agent-A)
 │  ├─ ScribeASR/                    转写引擎(Agent-B)
 │  ├─ ScribeSession/                会话与合并(Agent-C)
@@ -37,10 +41,14 @@ Scribe/
 │  └─ ScribeAI/                     LLM 后处理(Agent-E)
 ├─ App/                             SwiftUI 应用(Agent-F)
 ├─ Scripts/                         打包、签名、公证(Agent-G)
-└─ Docs/
+├─ Release/                         发布清单、变更日志、appcast 等发布产物(Agent-G)
+├─ Tests/ScribeWorkspaceTests/      依赖图链接测试(Agent-0)
+└─ Docs/                            ARCHITECTURE.md 等
 ```
 
 ## 3. 核心接口契约(ScribeCore,先于一切冻结)
+
+> 以 `Packages/ScribeCore/Sources/ScribeCore` 源码为准;下面是摘要,完整文档注释与线程约束见源码与 `Docs/ARCHITECTURE.md`。
 
 ```swift
 import AVFoundation
@@ -48,41 +56,99 @@ import AVFoundation
 public enum Speaker: String, Codable, Sendable { case me, remote }
 
 public struct Segment: Codable, Sendable, Identifiable, Equatable {
-    public var id: UUID
+    public var id: UUID                // volatile 与对应 final 片段共享同一 id
     public var speaker: Speaker
-    public var start: TimeInterval     // 相对会话起点,秒
+    public var start: TimeInterval     // 相对会话起点(sessionOrigin),秒
     public var end: TimeInterval
     public var text: String
     public var isFinal: Bool
     public var confidence: Float?
+    public init(id: UUID = UUID(), speaker: Speaker, start: TimeInterval, end: TimeInterval,
+                text: String, isFinal: Bool = true, confidence: Float? = nil)
 }
 
-public protocol Transcriber: AnyObject, Sendable {
-    var segments: AsyncStream<Segment> { get }          // 输出
-    func start() async throws
-    func feed(_ buffer: AVAudioPCMBuffer, hostTime: UInt64)  // 输入,可在任意线程调用
-    func finish() async
-}
-
-public protocol AudioCaptureService: AnyObject, Sendable {
-    var remoteAudio: AsyncStream<TimedBuffer> { get }
-    var micAudio: AsyncStream<TimedBuffer> { get }
-    var events: AsyncStream<CaptureEvent> { get }       // 设备变化、错误
-    func start(filter: CaptureFilter) async throws
-    func pause() async
-    func resume() async throws
-    func stop() async
-}
-
+/// hostTime 为 mach absolute time ticks(与 AVAudioTime.hostTime 同一时基)。
+/// buffer 发出后所有权转移,发送方不得再修改或复用。
 public struct TimedBuffer: @unchecked Sendable {
     public let buffer: AVAudioPCMBuffer
     public let hostTime: UInt64
+    public init(buffer: AVAudioPCMBuffer, hostTime: UInt64)
 }
-public enum CaptureEvent: Sendable { case deviceChanged, permissionLost, error(String) }
-public enum CaptureFilter: Sendable { case allSystemAudio, apps(bundleIDs: [String]) }
+
+/// 每个实例只负责一路音频(Speaker 由 ASRConfig.speaker 决定)。实例不可重复使用。
+public protocol Transcriber: AnyObject, Sendable {
+    var segments: AsyncThrowingStream<Segment, Error> { get } // 单消费者;出错以 ScribeError 结束
+    func start(sessionOrigin: UInt64) async throws            // 会话起点(mach ticks),用于换算秒
+    func feed(_ input: TimedBuffer)                           // 任意线程调用,非阻塞,只入队
+    func finish() async                                       // flush 剩余音频、输出 final、结束流
+}
+
+public protocol AudioCaptureService: AnyObject, Sendable {
+    var remoteAudio: AsyncStream<TimedBuffer> { get }   // 系统声音(对方)
+    var micAudio: AsyncStream<TimedBuffer> { get }      // 麦克风(我)
+    var events: AsyncStream<CaptureEvent> { get }       // 设备变化、权限丢失、错误
+    var levels: AsyncStream<AudioLevels> { get }        // 两路电平,10–20 Hz
+    func start(filter: CaptureFilter) async throws
+    func pause() async                                  // 流保持打开,不输出 buffer
+    func resume() async throws
+    func stop() async                                   // 结束所有流,实例不可再启动
+}
+
+public enum CaptureEvent: Sendable, Equatable {
+    case deviceChanged, permissionLost(PermissionStatus), error(ScribeError)
+}
+public enum CaptureFilter: Sendable, Equatable { case allSystemAudio, apps(bundleIDs: [String]) }
+
+public enum PermissionState: String, Codable, Sendable { case notDetermined, granted, denied, restricted }
+public enum PermissionKind: String, Codable, Sendable { case screenRecording, microphone }
+public struct PermissionStatus: Codable, Sendable, Equatable {
+    public var screenRecording: PermissionState
+    public var microphone: PermissionState
+    public var isFullyGranted: Bool { get }
+}
+
+public struct AudioLevels: Codable, Sendable, Equatable {
+    public var remote: Float, mic: Float   // RMS,0...1
+    public var hostTime: UInt64
+}
+
+/// 对应 sessions 表;D-1 与 F-4 共用。
+public struct SessionRecord: Codable, Sendable, Identifiable, Equatable {
+    public var id: UUID
+    public var title: String
+    public var startedAt: Date
+    public var endedAt: Date?          // nil = 未正常结束(D-5)
+    public var engine: ASREngineKind
+    public var audioPath: String?
+    public var summary: String?
+}
+
+public enum SessionState: String, Codable, Sendable { case idle, preparing, recording, paused, finishing, done }
+
+public enum ASREngineKind: String, Codable, Sendable, CaseIterable { case appleSpeech, whisper, cloud }
+public struct ASRConfig: Codable, Sendable, Equatable {
+    public var locale: Locale          // 默认 zh-CN
+    public var hotwords: [String]
+    public var engine: ASREngineKind
+    public var speaker: Speaker
+}
+
+public enum ScribeError: Error, Sendable, Equatable {
+    case permissionDenied(PermissionKind)
+    case deviceUnavailable(String)
+    case engineUnavailable(ASREngineKind)
+    case unsupportedLocale(String)
+    case underlying(String)            // 错误描述;不得包含转写文本以外的敏感信息
+}
 ```
 
-规则:接口变更必须由 Agent-0 统一修改并通知所有 Agent。
+线程约束要点:
+- 音频回调线程只做 `continuation.yield`;`Transcriber.feed(_:)` 不得加锁等待、推理或 I/O。
+- 每个 AsyncStream 只允许一个消费者。
+- 两路转写器使用同一个 `sessionOrigin`,输出时间轴可直接合并(C-2)。
+- 屏幕录制预检只能区分已授权/未授权;未授权时 A-3 返回 `notDetermined`,由引导页统一处理(F-3)。
+
+规则:接口变更必须由 Agent-0 统一修改并通知所有 Agent,流程见 `Docs/ARCHITECTURE.md` 第 3 节。
 
 ## 4. 数据库模式(ScribeStorage)
 
@@ -110,7 +176,7 @@ CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
 
 | ID | 负责 | 依赖 | 任务 | 验收 |
 |---|---|---|---|---|
-| 0-1 | Agent-0 | — | 建立 workspace 与 ScribeCore,落地第 3 节接口 | `swift build` 通过,接口含文档注释 |
+| 0-1 | Agent-0 | — | 建立 workspace 与 ScribeCore,落地第 3 节接口 | `swift build` 通过,接口含文档注释(✅ 2026-11-23 完成) |
 | 0-2 | Agent-A | 0-1 | 将 M0 的 Capture 迁移为 `ScreenCaptureKitCapture: AudioCaptureService` | 命令行 demo 可同时输出两路 buffer 计数 |
 | 0-3 | Agent-B | 0-1 | 迁移 `AppleSpeechTranscriber`(zh-CN)与 `WhisperEngine` | 给定中文 wav,两引擎都输出文本 |
 | 0-4 | Agent-B | 0-3 | 编写对比脚本:同一音频集输出 CER(字错率)报告到 `Docs/asr-benchmark.md` | 至少 10 段中文音频,含会议、视频、中英混说 |
@@ -122,7 +188,7 @@ CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
 | A-1 | A | 0-2 | 设备热插拔:监听默认输入/输出变化,自动重建 SCStream,发 `deviceChanged` | 拔插耳机后 3 秒内恢复出音 |
 | A-2 | A | 0-2 | pause/resume,不释放权限 | 暂停期间无 buffer 输出 |
 | A-3 | A | 0-2 | 权限检测:`CGPreflightScreenCaptureAccess` 与麦克风授权状态,暴露 `PermissionStatus` | 未授权时返回明确状态,不崩溃 |
-| B-1 | B | 0-3 | 引擎工厂 `ASRFactory.make(preferred:locale:)`,按系统版本和设置选择 | macOS 15 默认 Whisper,26 默认按 benchmark 结论 |
+| B-1 | B | 0-3 | 引擎工厂 `ASRFactory.make(config: ASRConfig)`,按系统版本和设置选择 | macOS 15 默认 Whisper,26 默认按 benchmark 结论 |
 | B-2 | B | 0-3 | Whisper 滑动窗口 + 能量 VAD + 重叠去重(前后缀匹配) | 对 5 分钟音频,相邻片段无重复句 |
 | B-3 | B | 0-3 | 输出 volatile(isFinal=false)与 final 两种 Segment,保证 id 稳定可替换 | UI 可原位更新草稿 |
 | B-4 | B | B-2 | 简繁统一为简体(OpenCC) | 输入繁体输出简体,有测试 |

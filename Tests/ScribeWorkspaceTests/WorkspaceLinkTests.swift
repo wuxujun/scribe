@@ -3,6 +3,7 @@ import ScribeAI
 import ScribeASR
 import ScribeCapture
 import ScribeCore
+import ScribeCoreTesting
 import ScribeSession
 import ScribeStorage
 
@@ -10,6 +11,7 @@ import ScribeStorage
 final class WorkspaceLinkTests: XCTestCase {
     func testAllModulesLink() {
         XCTAssertEqual(Speaker.me.rawValue, "me")
+        XCTAssertEqual(MockTranscriber().state, .idle)
         XCTAssertEqual(
             [ScribeCaptureModule.name, ScribeASRModule.name, ScribeSessionModule.name,
              ScribeStorageModule.name, ScribeAIModule.name],

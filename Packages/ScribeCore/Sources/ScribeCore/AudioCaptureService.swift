@@ -25,11 +25,11 @@ public enum CaptureFilter: Sendable, Equatable {
 /// 采集服务协议：同时提供系统声音（remote）与麦克风（me）两路音频。
 ///
 /// 生命周期：`start(filter:)` → (`pause()` ⇄ `resume()`)* → `stop()`。
-/// `stop()` 后三个流都会结束，实例不可再次启动。
+/// `stop()` 后所有流都会结束，实例不可再次启动。
 ///
 /// 线程约束：
 /// - 实现内部的音频回调线程只做 `continuation.yield`，不得做重计算或阻塞。
-/// - 三个流各自只允许一个消费者。
+/// - 每个流各自只允许一个消费者。
 /// - 控制方法可从任意 Task 调用，但不得并发调用。
 public protocol AudioCaptureService: AnyObject, Sendable {
     /// 系统声音（对方）。
@@ -38,6 +38,8 @@ public protocol AudioCaptureService: AnyObject, Sendable {
     var micAudio: AsyncStream<TimedBuffer> { get }
     /// 设备变化、权限丢失与错误事件。
     var events: AsyncStream<CaptureEvent> { get }
+    /// 两路音频电平，建议 10–20 Hz；暂停期间不输出，`stop()` 后结束。
+    var levels: AsyncStream<AudioLevels> { get }
 
     /// 开始采集。
     /// - Parameter filter: 系统声音的过滤方式。

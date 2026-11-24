@@ -20,7 +20,13 @@ let package = Package(
                 .product(name: "WhisperKit", package: "argmax-oss-swift"),
             ]
         ),
-        .testTarget(name: "ScribeASRTests", dependencies: ["ScribeASR"]),
+        .testTarget(
+            name: "ScribeASRTests",
+            dependencies: [
+                "ScribeASR",
+                .product(name: "ScribeCoreTesting", package: "ScribeCore"),
+            ]
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

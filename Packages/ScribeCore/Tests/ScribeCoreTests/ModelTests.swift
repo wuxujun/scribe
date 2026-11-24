@@ -14,6 +14,13 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(c.hotwords.isEmpty)
     }
 
+    func testSessionRecordCodable() throws {
+        let r = SessionRecord(title: "周会", startedAt: Date(timeIntervalSince1970: 1_000), engine: .whisper)
+        XCTAssertFalse(r.isFinished)
+        let d = try JSONDecoder().decode(SessionRecord.self, from: JSONEncoder().encode(r))
+        XCTAssertEqual(d, r)
+    }
+
     func testPermissionStatus() {
         XCTAssertTrue(PermissionStatus(screenRecording: .granted, microphone: .granted).isFullyGranted)
         XCTAssertFalse(PermissionStatus(screenRecording: .denied, microphone: .granted).isFullyGranted)

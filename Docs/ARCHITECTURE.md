@@ -6,7 +6,7 @@
 
 ```
                  ┌──────────────┐
-                 │  ScribeCore  │  模型 + 协议 + Mock（无第三方依赖）
+                 │  ScribeCore  │  模型 + 协议（无第三方依赖）
                  └──────▲───────┘
      ┌─────────┬────────┼─────────┬───────────┐
      │         │        │         │           │
@@ -23,6 +23,7 @@ ScribeCapture ScribeASR ScribeSession ScribeStorage ScribeAI
 - 除 ScribeCore 外，各包**只**依赖 ScribeCore（以及白名单中的第三方库），彼此之间不互相依赖。
 - ScribeSession 只依赖 `Transcriber` / `AudioCaptureService` 协议，具体引擎由 App 层注入；测试使用 `MockTranscriber` / `MockCaptureService`。
 - ScribeCore 不得 import ScreenCaptureKit、Speech、WhisperKit、GRDB，也不得出现 macOS 26 专属 API。
+- Mock 位于 `ScribeCore` 包内的独立 product `ScribeCoreTesting`，**只能**被 testTarget 依赖；App 与各包的生产 target 不得依赖它。
 - 根 `Package.swift` 只用来聚合依赖，`ScribeWorkspaceTests` 负责验证整张依赖图能一起链接；各包的单元测试在包目录内运行。
 
 ## 2. 线程模型
@@ -47,7 +48,8 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 
 1. **时间基准**：`TimedBuffer.hostTime` 使用 mach ticks。会话开始时，Session 取一个 `sessionOrigin`（mach ticks）传给每个 `Transcriber.start(sessionOrigin:)`，由转写器换算出 `Segment.start/end`（秒）。两路共用同一个起点，因此可以直接合并。
 2. **feed 非阻塞**：`feed(_:)` 可在任意线程调用，只做入队。
-3. **所有权**：buffer 发出后，发送方不得再修改或复用。
+3. **电平**：采集端在独立 Task 中计算两路 RMS，经 `levels` 流按 10–20 Hz 输出，不在音频回调线程计算。
+4. **所有权**：buffer 发出后，发送方不得再修改或复用。
 4. **单消费者**：每个 AsyncStream 只允许一个消费者。
 5. **错误**：转写器运行期出错时以 `ScribeError` 结束 `segments` 流；采集错误通过 `events` 发出。
 6. **结束**：`finish()` 会 flush 剩余音频并结束流；`stop()` 结束采集的三个流。实例都不能重复使用。
@@ -64,3 +66,5 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 | 版本 | 内容 |
 |---|---|
 | 0-1 | 落地第 3 节接口，并按评审意见调整：`Transcriber.segments` 改为 `AsyncThrowingStream`；`start(sessionOrigin:)`；`feed(_ input: TimedBuffer)`；`CaptureEvent.permissionLost(PermissionStatus)`、`error(ScribeError)`；`TimedBuffer` 增加 public init；新增 PermissionState/PermissionKind/PermissionStatus、SessionState、ASREngineKind、ASRConfig（含 speaker）、ScribeError；ScribeSession 只依赖 ScribeCore。 |
+| 0-1.1 | Mock 拆分为独立 product `ScribeCoreTesting`（`MockCaptureService`、`MockTranscriber`、`TimedBuffer.silence`），各包 testTarget 预置依赖。 |
+| 0-1.2 | 新增 `AudioLevels` 与 `AudioCaptureService.levels`（两路 RMS 电平流，供 F-1）；新增 `SessionRecord`（对应 sessions 表，供 D-1/F-4）；`MockCaptureService` 支持 `.levels` 脚本步骤。**破坏性变更**：实现 `AudioCaptureService` 的类型须新增 `levels`。 |

@@ -18,7 +18,13 @@ let package = Package(
                 .product(name: "ScribeCore", package: "ScribeCore"),
             ]
         ),
-        .testTarget(name: "ScribeCaptureTests", dependencies: ["ScribeCapture"]),
+        .testTarget(
+            name: "ScribeCaptureTests",
+            dependencies: [
+                "ScribeCapture",
+                .product(name: "ScribeCoreTesting", package: "ScribeCore"),
+            ]
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

@@ -1,5 +1,6 @@
 import XCTest
-@testable import ScribeCore
+import ScribeCore
+import ScribeCoreTesting
 
 final class MockTranscriberTests: XCTestCase {
     private func collect(_ s: AsyncThrowingStream<Segment, Error>) async throws -> [Segment] {

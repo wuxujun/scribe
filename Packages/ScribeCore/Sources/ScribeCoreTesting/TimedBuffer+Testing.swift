@@ -1,4 +1,5 @@
 import AVFoundation
+import ScribeCore
 
 extension TimedBuffer {
     /// 生成一段静音 buffer，供测试使用（16 kHz 单声道 Float32）。

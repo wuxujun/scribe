@@ -1,10 +1,11 @@
 import Foundation
+import ScribeCore
 
 /// 测试用的 `AudioCaptureService`：按脚本推送 buffer 与事件。
 ///
 /// 行为：
 /// - `start(filter:)` 时按顺序推送构造时给出的脚本；之后可以用 `push(_:)` 继续推送。
-/// - 只有 `running` 状态下才会输出 buffer；`paused` 时丢弃 buffer，事件照常输出；`stop()` 后什么都不输出。
+/// - 只有 `running` 状态下才会输出 buffer 与电平；`paused` 时丢弃 buffer 与电平，事件照常输出；`stop()` 后什么都不输出。
 ///
 /// 线程约束：所有成员线程安全，可从任意线程或 Task 调用；内部只用短暂的锁保护状态。
 public final class MockCaptureService: AudioCaptureService, @unchecked Sendable {
@@ -16,6 +17,8 @@ public final class MockCaptureService: AudioCaptureService, @unchecked Sendable 
         case mic(TimedBuffer)
         /// 向 `events` 推送事件。
         case event(CaptureEvent)
+        /// 向 `levels` 推送电平。
+        case levels(AudioLevels)
     }
 
     /// Mock 的生命周期状态。
@@ -36,10 +39,13 @@ public final class MockCaptureService: AudioCaptureService, @unchecked Sendable 
     public let micAudio: AsyncStream<TimedBuffer>
     /// 事件流。
     public let events: AsyncStream<CaptureEvent>
+    /// 电平流。
+    public let levels: AsyncStream<AudioLevels>
 
     private let remoteContinuation: AsyncStream<TimedBuffer>.Continuation
     private let micContinuation: AsyncStream<TimedBuffer>.Continuation
     private let eventContinuation: AsyncStream<CaptureEvent>.Continuation
+    private let levelsContinuation: AsyncStream<AudioLevels>.Continuation
     private let lock = NSLock()
     private var pendingScript: [Step]
     private let startError: ScribeError?
@@ -54,6 +60,7 @@ public final class MockCaptureService: AudioCaptureService, @unchecked Sendable 
         (remoteAudio, remoteContinuation) = AsyncStream.makeStream(of: TimedBuffer.self)
         (micAudio, micContinuation) = AsyncStream.makeStream(of: TimedBuffer.self)
         (events, eventContinuation) = AsyncStream.makeStream(of: CaptureEvent.self)
+        (levels, levelsContinuation) = AsyncStream.makeStream(of: AudioLevels.self)
         self.pendingScript = script
         self.startError = startError
     }
@@ -91,6 +98,8 @@ public final class MockCaptureService: AudioCaptureService, @unchecked Sendable 
                 remoteContinuation.yield(b); return true
             case (.mic(let b), .running):
                 micContinuation.yield(b); return true
+            case (.levels(let l), .running):
+                levelsContinuation.yield(l); return true
             case (.event(let e), .running), (.event(let e), .paused):
                 eventContinuation.yield(e); return true
             default:
@@ -121,6 +130,7 @@ public final class MockCaptureService: AudioCaptureService, @unchecked Sendable 
             remoteContinuation.finish()
             micContinuation.finish()
             eventContinuation.finish()
+            levelsContinuation.finish()
         }
     }
 }
