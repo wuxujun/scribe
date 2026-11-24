@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+xcuserdata/
+DerivedData/
+Packages/*/.build/
+Packages/*/.swiftpm/
+# Package.resolved 提交到仓库，用于锁定版本
+*.wav
+*.m4a
+Models/

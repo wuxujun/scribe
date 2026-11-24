@@ -1,0 +1,66 @@
+# Scribe 架构说明
+
+> 维护者：Agent-0。接口契约以 `Packages/ScribeCore` 源码为准，AGENTS.md 第 3 节需与之同步。
+
+## 1. 模块依赖图
+
+```
+                 ┌──────────────┐
+                 │  ScribeCore  │  模型 + 协议 + Mock（无第三方依赖）
+                 └──────▲───────┘
+     ┌─────────┬────────┼─────────┬───────────┐
+     │         │        │         │           │
+ScribeCapture ScribeASR ScribeSession ScribeStorage ScribeAI
+ (SCKit/AVF)  (WhisperKit,         (GRDB)
+              Speech)
+     ▲         ▲        ▲         ▲           ▲
+     └─────────┴────────┴─────────┴───────────┘
+                         App（Agent-F，组装具体实现并注入）
+```
+
+规则：
+
+- 除 ScribeCore 外，各包**只**依赖 ScribeCore（以及白名单中的第三方库），彼此之间不互相依赖。
+- ScribeSession 只依赖 `Transcriber` / `AudioCaptureService` 协议，具体引擎由 App 层注入；测试使用 `MockTranscriber` / `MockCaptureService`。
+- ScribeCore 不得 import ScreenCaptureKit、Speech、WhisperKit、GRDB，也不得出现 macOS 26 专属 API。
+- 根 `Package.swift` 只用来聚合依赖，`ScribeWorkspaceTests` 负责验证整张依赖图能一起链接；各包的单元测试在包目录内运行。
+
+## 2. 线程模型
+
+```
+[音频回调线程 / SCStream 队列]           ← 实时线程，禁止阻塞、禁止重计算
+      │  continuation.yield(TimedBuffer)
+      ▼
+AsyncStream<TimedBuffer>（remote / mic 各一路，单消费者）
+      │  ScribeSession 中每路一个 Task：for await → transcriber.feed(_:)
+      ▼
+Transcriber 内部队列 / AsyncStream
+      │  引擎内部 Task：重采样、VAD、推理
+      ▼
+AsyncThrowingStream<Segment, Error>（每路一个）
+      │  ScribeSession：按时间戳合并（C-2）、串音去重（C-3）
+      ▼
+UI（@MainActor）与 ScribeStorage（final 片段落盘）
+```
+
+约定：
+
+1. **时间基准**：`TimedBuffer.hostTime` 使用 mach ticks。会话开始时，Session 取一个 `sessionOrigin`（mach ticks）传给每个 `Transcriber.start(sessionOrigin:)`，由转写器换算出 `Segment.start/end`（秒）。两路共用同一个起点，因此可以直接合并。
+2. **feed 非阻塞**：`feed(_:)` 可在任意线程调用，只做入队。
+3. **所有权**：buffer 发出后，发送方不得再修改或复用。
+4. **单消费者**：每个 AsyncStream 只允许一个消费者。
+5. **错误**：转写器运行期出错时以 `ScribeError` 结束 `segments` 流；采集错误通过 `events` 发出。
+6. **结束**：`finish()` 会 flush 剩余音频并结束流；`stop()` 结束采集的三个流。实例都不能重复使用。
+
+## 3. 接口变更流程
+
+1. 提出方（任意 Agent）提交变更请求：动机、建议签名、受影响的模块，不得直接修改 ScribeCore。
+2. Agent-0 评估：是否破坏现有实现、能否用新增 API 而不是修改已有 API。
+3. 获批后由 Agent-0 修改 ScribeCore，同步更新 AGENTS.md 第 3 节与本文件，并更新 Mock 与测试。
+4. 通知所有 Agent，在变更说明中列出需要迁移的调用点；`swift build && swift test` 在全部包中通过后合并。
+
+## 4. 变更记录
+
+| 版本 | 内容 |
+|---|---|
+| 0-1 | 落地第 3 节接口，并按评审意见调整：`Transcriber.segments` 改为 `AsyncThrowingStream`；`start(sessionOrigin:)`；`feed(_ input: TimedBuffer)`；`CaptureEvent.permissionLost(PermissionStatus)`、`error(ScribeError)`；`TimedBuffer` 增加 public init；新增 PermissionState/PermissionKind/PermissionStatus、SessionState、ASREngineKind、ASRConfig（含 speaker）、ScribeError；ScribeSession 只依赖 ScribeCore。 |

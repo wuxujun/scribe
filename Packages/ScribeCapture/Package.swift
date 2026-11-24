@@ -1,0 +1,24 @@
+// swift-tools-version: 6.0
+// ScribeCapture：Agent-A 采集。只依赖 ScribeCore 的协议。
+import PackageDescription
+
+let package = Package(
+    name: "ScribeCapture",
+    platforms: [.macOS(.v15)],
+    products: [
+        .library(name: "ScribeCapture", targets: ["ScribeCapture"])
+    ],
+    dependencies: [
+        .package(path: "../ScribeCore"),
+    ],
+    targets: [
+        .target(
+            name: "ScribeCapture",
+            dependencies: [
+                .product(name: "ScribeCore", package: "ScribeCore"),
+            ]
+        ),
+        .testTarget(name: "ScribeCaptureTests", dependencies: ["ScribeCapture"]),
+    ],
+    swiftLanguageModes: [.v5]
+)
