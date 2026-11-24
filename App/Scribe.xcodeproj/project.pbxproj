@@ -1,0 +1,589 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		032BA01CA5DDEE240CEC267C /* ScribeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01932AB4D8EAC653F4352262 /* ScribeApp.swift */; };
+		06CB612B3ED9C9BA7FF44DDE /* AppModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F735DF20050BC1080595E335 /* AppModelTests.swift */; };
+		26D9682607AFD370870E6FC5 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E73605B3F98354F0E2ACD0AE /* AppModel.swift */; };
+		8BC849126EA3D1A34958BD6D /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = AABBB2F156237D2275BF0A9F /* Localizable.xcstrings */; };
+		9995ED0DA3DE797A084C1AFE /* ScribeCoreTesting in Frameworks */ = {isa = PBXBuildFile; productRef = AA1DC2C04060EED3489B6D7B /* ScribeCoreTesting */; };
+		A1D740A1FA748F2727660A1A /* ScribeSession in Frameworks */ = {isa = PBXBuildFile; productRef = 307C4D154401C2006389F0A0 /* ScribeSession */; };
+		A4D47A0ED371876162C1C921 /* LevelMeterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10C53CE60662F683E3A2D23 /* LevelMeterView.swift */; };
+		B223389DD6B7D6F3AF1292C6 /* ScribeCore in Frameworks */ = {isa = PBXBuildFile; productRef = 929FADE43BF71F4B0776E686 /* ScribeCore */; };
+		CFFBA58F2E752CBB8C8459D1 /* SegmentRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3B30396980A4D709F3EAFBD /* SegmentRowView.swift */; };
+		D766BEE93A348FBCD18D0894 /* PermissionsBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96DA16AC846FA23851116140 /* PermissionsBannerView.swift */; };
+		E35989DD703B65FCAFEC0A14 /* MenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F7F6B0AAE1ED24662AF39BE /* MenuBarView.swift */; };
+		E5A0743B54F975D3961009A3 /* MenuBarViewPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1BBD7935170A8E9E639426D /* MenuBarViewPreviews.swift */; };
+		EAE5D4E4120F7F855B7ADB6D /* ScribeCapture in Frameworks */ = {isa = PBXBuildFile; productRef = CB6458D6271ED7EB50771214 /* ScribeCapture */; };
+		EB0FA60A0BD3F50F9FACC252 /* ScribeASR in Frameworks */ = {isa = PBXBuildFile; productRef = ED496173F855E97B11171A35 /* ScribeASR */; };
+		F207B52A65EB21CE677FFE76 /* StatusIconView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ADA78FBC70BAB45BB6AC1F5 /* StatusIconView.swift */; };
+		F2C5AE334270C1C1E79E1C05 /* LevelDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1BE72FB0C2242F8B06D2B21 /* LevelDisplay.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		8C7CE2374CB85053DDBD1C4A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0911AD40AB20891FC5ABBE8B /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 33F14FC823B69894B58E6BB8;
+			remoteInfo = Scribe;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		01932AB4D8EAC653F4352262 /* ScribeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScribeApp.swift; sourceTree = "<group>"; };
+		11345C81116DC36BA7419B25 /* Scribe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Scribe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		3ADA78FBC70BAB45BB6AC1F5 /* StatusIconView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusIconView.swift; sourceTree = "<group>"; };
+		426500EA06519F77937AC86A /* ScribeCapture */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ScribeCapture; path = ../Packages/ScribeCapture; sourceTree = SOURCE_ROOT; };
+		71C1810E50D0D2F41F6813B5 /* ScribeASR */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ScribeASR; path = ../Packages/ScribeASR; sourceTree = SOURCE_ROOT; };
+		7F7F6B0AAE1ED24662AF39BE /* MenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarView.swift; sourceTree = "<group>"; };
+		8C4A1CF6468C141417D58091 /* ScribeCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ScribeCore; path = ../Packages/ScribeCore; sourceTree = SOURCE_ROOT; };
+		96DA16AC846FA23851116140 /* PermissionsBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionsBannerView.swift; sourceTree = "<group>"; };
+		A1BBD7935170A8E9E639426D /* MenuBarViewPreviews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarViewPreviews.swift; sourceTree = "<group>"; };
+		A48F31FA2EDE28B4C986C479 /* ScribeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScribeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		AABBB2F156237D2275BF0A9F /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		BAADC62005578D1C9B6ADA75 /* ScribeSession */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ScribeSession; path = ../Packages/ScribeSession; sourceTree = SOURCE_ROOT; };
+		C10C53CE60662F683E3A2D23 /* LevelMeterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LevelMeterView.swift; sourceTree = "<group>"; };
+		C1BE72FB0C2242F8B06D2B21 /* LevelDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LevelDisplay.swift; sourceTree = "<group>"; };
+		CC302D6CB04EDAF54219AED5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		E73605B3F98354F0E2ACD0AE /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		F3B30396980A4D709F3EAFBD /* SegmentRowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SegmentRowView.swift; sourceTree = "<group>"; };
+		F735DF20050BC1080595E335 /* AppModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModelTests.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		32C8E4CDC3056D38CC51E678 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B223389DD6B7D6F3AF1292C6 /* ScribeCore in Frameworks */,
+				EAE5D4E4120F7F855B7ADB6D /* ScribeCapture in Frameworks */,
+				EB0FA60A0BD3F50F9FACC252 /* ScribeASR in Frameworks */,
+				A1D740A1FA748F2727660A1A /* ScribeSession in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		68AFCA5FB5C21A83327E684A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9995ED0DA3DE797A084C1AFE /* ScribeCoreTesting in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		24FAE29C5CB8F46468439BAF /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				E73605B3F98354F0E2ACD0AE /* AppModel.swift */,
+				C1BE72FB0C2242F8B06D2B21 /* LevelDisplay.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		43488B9E92F3CDCB562D4785 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				01932AB4D8EAC653F4352262 /* ScribeApp.swift */,
+				24FAE29C5CB8F46468439BAF /* Models */,
+				771D282A6AB23A2518587D56 /* Views */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		637CC253C48F5DA69FAD3A59 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				11345C81116DC36BA7419B25 /* Scribe.app */,
+				A48F31FA2EDE28B4C986C479 /* ScribeTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		771D282A6AB23A2518587D56 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				C10C53CE60662F683E3A2D23 /* LevelMeterView.swift */,
+				7F7F6B0AAE1ED24662AF39BE /* MenuBarView.swift */,
+				96DA16AC846FA23851116140 /* PermissionsBannerView.swift */,
+				F3B30396980A4D709F3EAFBD /* SegmentRowView.swift */,
+				3ADA78FBC70BAB45BB6AC1F5 /* StatusIconView.swift */,
+				AC688E03E8BE37B360237DF3 /* Preview Content */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		8F99B8A00E093DB6A57F4AE5 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				CC302D6CB04EDAF54219AED5 /* Info.plist */,
+				AABBB2F156237D2275BF0A9F /* Localizable.xcstrings */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		999D2C993C91058EBF95E246 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				71C1810E50D0D2F41F6813B5 /* ScribeASR */,
+				426500EA06519F77937AC86A /* ScribeCapture */,
+				8C4A1CF6468C141417D58091 /* ScribeCore */,
+				BAADC62005578D1C9B6ADA75 /* ScribeSession */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		AC688E03E8BE37B360237DF3 /* Preview Content */ = {
+			isa = PBXGroup;
+			children = (
+				A1BBD7935170A8E9E639426D /* MenuBarViewPreviews.swift */,
+			);
+			path = "Preview Content";
+			sourceTree = "<group>";
+		};
+		CF1A6569B97AB964E08BAAEC = {
+			isa = PBXGroup;
+			children = (
+				999D2C993C91058EBF95E246 /* Packages */,
+				8F99B8A00E093DB6A57F4AE5 /* Resources */,
+				43488B9E92F3CDCB562D4785 /* Sources */,
+				DA1B7852F460E8F5544CA5FB /* Tests */,
+				637CC253C48F5DA69FAD3A59 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		DA1B7852F460E8F5544CA5FB /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				F735DF20050BC1080595E335 /* AppModelTests.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		33F14FC823B69894B58E6BB8 /* Scribe */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 7AEB079BA819AB8DAB7D284C /* Build configuration list for PBXNativeTarget "Scribe" */;
+			buildPhases = (
+				A3C55BD5E9BF3DB4B77D78FC /* Sources */,
+				CB65F06A27CFA292E58C59C8 /* Resources */,
+				32C8E4CDC3056D38CC51E678 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Scribe;
+			packageProductDependencies = (
+				929FADE43BF71F4B0776E686 /* ScribeCore */,
+				CB6458D6271ED7EB50771214 /* ScribeCapture */,
+				ED496173F855E97B11171A35 /* ScribeASR */,
+				307C4D154401C2006389F0A0 /* ScribeSession */,
+			);
+			productName = Scribe;
+			productReference = 11345C81116DC36BA7419B25 /* Scribe.app */;
+			productType = "com.apple.product-type.application";
+		};
+		6240F4D993E26A2F5375238E /* ScribeTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E741CF0D2CF743E5831A4293 /* Build configuration list for PBXNativeTarget "ScribeTests" */;
+			buildPhases = (
+				153EEDEC87E548E526AAA77D /* Sources */,
+				68AFCA5FB5C21A83327E684A /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CA01F856DB8B7E97E499A0A0 /* PBXTargetDependency */,
+			);
+			name = ScribeTests;
+			packageProductDependencies = (
+				AA1DC2C04060EED3489B6D7B /* ScribeCoreTesting */,
+			);
+			productName = ScribeTests;
+			productReference = A48F31FA2EDE28B4C986C479 /* ScribeTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		0911AD40AB20891FC5ABBE8B /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					33F14FC823B69894B58E6BB8 = {
+						ProvisioningStyle = Automatic;
+					};
+					6240F4D993E26A2F5375238E = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 9E4712121E5F29BBE87574A2 /* Build configuration list for PBXProject "Scribe" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+				"zh-Hans",
+			);
+			mainGroup = CF1A6569B97AB964E08BAAEC;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				FBE27BD01A8BABA4E875CF3A /* XCLocalSwiftPackageReference "../Packages/ScribeASR" */,
+				77A554574B2489C4F0E49D95 /* XCLocalSwiftPackageReference "../Packages/ScribeCapture" */,
+				B4DAE6E9B212DEAF9D998630 /* XCLocalSwiftPackageReference "../Packages/ScribeCore" */,
+				564F9CA973CB46AFA40B3946 /* XCLocalSwiftPackageReference "../Packages/ScribeSession" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 637CC253C48F5DA69FAD3A59 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				33F14FC823B69894B58E6BB8 /* Scribe */,
+				6240F4D993E26A2F5375238E /* ScribeTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		CB65F06A27CFA292E58C59C8 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8BC849126EA3D1A34958BD6D /* Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		153EEDEC87E548E526AAA77D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				06CB612B3ED9C9BA7FF44DDE /* AppModelTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A3C55BD5E9BF3DB4B77D78FC /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				26D9682607AFD370870E6FC5 /* AppModel.swift in Sources */,
+				F2C5AE334270C1C1E79E1C05 /* LevelDisplay.swift in Sources */,
+				A4D47A0ED371876162C1C921 /* LevelMeterView.swift in Sources */,
+				E35989DD703B65FCAFEC0A14 /* MenuBarView.swift in Sources */,
+				E5A0743B54F975D3961009A3 /* MenuBarViewPreviews.swift in Sources */,
+				D766BEE93A348FBCD18D0894 /* PermissionsBannerView.swift in Sources */,
+				032BA01CA5DDEE240CEC267C /* ScribeApp.swift in Sources */,
+				CFFBA58F2E752CBB8C8459D1 /* SegmentRowView.swift in Sources */,
+				F207B52A65EB21CE677FFE76 /* StatusIconView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		CA01F856DB8B7E97E499A0A0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 33F14FC823B69894B58E6BB8 /* Scribe */;
+			targetProxy = 8C7CE2374CB85053DDBD1C4A /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		2888F02B7CCC4CE657242862 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.scribe.app.tests;
+				PRODUCT_NAME = ScribeTests;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Scribe.app/Contents/MacOS/Scribe";
+			};
+			name = Release;
+		};
+		555FA8EFA1338E7D76D63FF9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.scribe.app.tests;
+				PRODUCT_NAME = ScribeTests;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Scribe.app/Contents/MacOS/Scribe";
+			};
+			name = Debug;
+		};
+		744AF67DB3094D104DF4907F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.scribe.app;
+				PRODUCT_NAME = Scribe;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		9F8A1B8A75D17DD51FD97E84 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A7734ADE561C375D5F93F7CF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		DCABE6504E02D2E1270AA4AE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.scribe.app;
+				PRODUCT_NAME = Scribe;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		7AEB079BA819AB8DAB7D284C /* Build configuration list for PBXNativeTarget "Scribe" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				744AF67DB3094D104DF4907F /* Debug */,
+				DCABE6504E02D2E1270AA4AE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		9E4712121E5F29BBE87574A2 /* Build configuration list for PBXProject "Scribe" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9F8A1B8A75D17DD51FD97E84 /* Debug */,
+				A7734ADE561C375D5F93F7CF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E741CF0D2CF743E5831A4293 /* Build configuration list for PBXNativeTarget "ScribeTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				555FA8EFA1338E7D76D63FF9 /* Debug */,
+				2888F02B7CCC4CE657242862 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		564F9CA973CB46AFA40B3946 /* XCLocalSwiftPackageReference "../Packages/ScribeSession" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Packages/ScribeSession;
+		};
+		77A554574B2489C4F0E49D95 /* XCLocalSwiftPackageReference "../Packages/ScribeCapture" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Packages/ScribeCapture;
+		};
+		B4DAE6E9B212DEAF9D998630 /* XCLocalSwiftPackageReference "../Packages/ScribeCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Packages/ScribeCore;
+		};
+		FBE27BD01A8BABA4E875CF3A /* XCLocalSwiftPackageReference "../Packages/ScribeASR" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Packages/ScribeASR;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		307C4D154401C2006389F0A0 /* ScribeSession */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ScribeSession;
+		};
+		929FADE43BF71F4B0776E686 /* ScribeCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ScribeCore;
+		};
+		AA1DC2C04060EED3489B6D7B /* ScribeCoreTesting */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ScribeCoreTesting;
+		};
+		CB6458D6271ED7EB50771214 /* ScribeCapture */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ScribeCapture;
+		};
+		ED496173F855E97B11171A35 /* ScribeASR */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ScribeASR;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 0911AD40AB20891FC5ABBE8B /* Project object */;
+}

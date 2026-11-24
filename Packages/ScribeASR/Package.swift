@@ -6,7 +6,8 @@ let package = Package(
     name: "ScribeASR",
     platforms: [.macOS(.v15)],
     products: [
-        .library(name: "ScribeASR", targets: ["ScribeASR"])
+        .library(name: "ScribeASR", targets: ["ScribeASR"]),
+        .executable(name: "ASRDemo", targets: ["ASRDemo"]),
     ],
     dependencies: [
         .package(path: "../ScribeCore"),
@@ -18,6 +19,13 @@ let package = Package(
             dependencies: [
                 .product(name: "ScribeCore", package: "ScribeCore"),
                 .product(name: "WhisperKit", package: "argmax-oss-swift"),
+            ]
+        ),
+        .executableTarget(
+            name: "ASRDemo",
+            dependencies: [
+                "ScribeASR",
+                .product(name: "ScribeCore", package: "ScribeCore"),
             ]
         ),
         .testTarget(

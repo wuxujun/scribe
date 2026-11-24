@@ -1,0 +1,78 @@
+name: Scribe
+options:
+  bundleIdPrefix: com.scribe
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+packages:
+  ScribeCore:
+    path: ../Packages/ScribeCore
+  ScribeCapture:
+    path: ../Packages/ScribeCapture
+  ScribeASR:
+    path: ../Packages/ScribeASR
+  ScribeSession:
+    path: ../Packages/ScribeSession
+targets:
+  Scribe:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+      - path: Resources
+    settings:
+      base:
+        PRODUCT_NAME: Scribe
+        PRODUCT_BUNDLE_IDENTIFIER: com.scribe.app
+        INFOPLIST_FILE: Resources/Info.plist
+        SWIFT_VERSION: "5.0"
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Automatic
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        GENERATE_INFOPLIST_FILE: NO
+        COMBINE_HIDPI_IMAGES: YES
+    dependencies:
+      - package: ScribeCore
+        product: ScribeCore
+      - package: ScribeCapture
+        product: ScribeCapture
+      - package: ScribeASR
+        product: ScribeASR
+      - package: ScribeSession
+        product: ScribeSession
+
+  ScribeTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_NAME: ScribeTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.scribe.app.tests
+        SWIFT_VERSION: "5.0"
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: Scribe
+      - package: ScribeCore
+        product: ScribeCoreTesting
+
+schemes:
+  Scribe:
+    build:
+      targets:
+        Scribe: all
+        ScribeTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - ScribeTests

@@ -47,5 +47,13 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: App build & test (xcodebuild)
+        run: |
+          set -o pipefail
+          xcodebuild -project App/Scribe.xcodeproj -scheme Scribe -configuration Release \
+            -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build | tail -20
+          xcodebuild -project App/Scribe.xcodeproj -scheme Scribe -configuration Debug \
+            -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO test | tail -30
+
       - name: Lint
         run: swift format lint --strict --recursive Packages/ScribeCore/Sources

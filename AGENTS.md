@@ -39,7 +39,8 @@ Scribe/
 │  ├─ ScribeSession/                会话与合并(Agent-C)
 │  ├─ ScribeStorage/                SQLite 与导出(Agent-D)
 │  └─ ScribeAI/                     LLM 后处理(Agent-E)
-├─ App/                             SwiftUI 应用(Agent-F)
+├─ App/                             SwiftUI 应用(Agent-F);工程由 XcodeGen 从 App/project.yml 生成,
+│                                   只改 project.yml 后重新生成,不直接在 Xcode 中改工程设置
 ├─ Scripts/                         打包、签名、公证(Agent-G)
 ├─ Release/                         发布清单、变更日志、appcast 等发布产物(Agent-G)
 ├─ Tests/ScribeWorkspaceTests/      依赖图链接测试(Agent-0)

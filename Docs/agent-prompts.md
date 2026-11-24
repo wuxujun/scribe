@@ -147,16 +147,32 @@ MockCaptureService、MockTranscriber(含 startError / finishError / fail(_:))。
 先阅读仓库根目录 AGENTS.md 与 Scribe-Agent分工文档.md 4.6 节。
 任务:E-1 OpenAI 兼容客户端
 范围:只修改 Packages/ScribeAI/。
-输入:ScribeCore 中的 ScribeError;只用 Foundation(URLSession),不引入第三方库。
+输入:ScribeCore 中的 ScribeError;只用 Foundation(URLSession)与 os.Logger,不引入第三方库。
+
 输出:
-- LLMClient 协议 + OpenAICompatibleClient:可配置 base URL / API key / model;complete 与 stream(SSE)两种调用;兼容 LiteLLM、Ollama。
-- SSE 解析需处理中文 UTF-8 被拆包、多行 data、[DONE]。
-- 错误分类;429/5xx 指数退避重试;支持取消(Task 取消即中断请求)。
-- 默认拒绝非 HTTPS 的远程地址(localhost / 127.0.0.1 例外);API key 不进日志。
-- MockLLMClient,供 E-2/E-3 与 App 测试使用(放在本包内的公开类型,或提出变更请求放入独立 testing product)。
-- 默认关闭:客户端只在显式配置后可用;只发送文字,不发送音频。
-验收:用 URLProtocol 拦截实现的本地假服务器测试:正常补全、流式、拆包中文、429 重试、5xx 重试耗尽、取消、非 HTTPS 被拒;测试不访问真实网络。
-要求:遵守全局约束;完成后运行 swift build && swift test,并在回复中列出变更文件、验证结果、已知限制。
+- LLMClient 协议 + OpenAICompatibleClient:可配置 baseURL / apiKey / model / 超时;
+  complete(messages:) 与 stream(messages:) -> AsyncThrowingStream<String, Error> 两种调用;
+  兼容 OpenAI、LiteLLM、Ollama 的 /v1/chat/completions。
+- SSE 解析:按字节缓冲、按行切分后再解码 UTF-8(中文多字节可能被拆在两个 chunk 之间);
+  支持多行 data、注释行、空 data、[DONE];流式输出的 AsyncThrowingStream 设 bufferingPolicy 并在注释写明。
+- 错误分类:网络、超时、401/403、429、5xx、响应格式错误、取消;映射为包内 LLMError,
+  对外可转换为 ScribeError.underlying(描述不含密钥与正文)。
+- 429 / 5xx 指数退避重试(次数、基数可配置;尊重 Retry-After);流式请求只在收到首个 token 前重试。
+- 取消:调用方 Task 取消即中断请求与流。
+- 安全:默认拒绝非 HTTPS 的远程地址(localhost / 127.0.0.1 / ::1 例外);apiKey 不进日志、不进错误描述;
+  日志用 os.Logger,不记录请求或响应正文(AGENTS.md 第 1 节第 10 条)。
+- 默认关闭:提供 LLMConfiguration.isEnabled,未启用时任何调用立即抛出明确错误;只发送文字,不发送音频。
+- MockLLMClient:放在本包内的公开类型(文档注释写明仅供测试与 Preview);
+  若你认为应拆成独立的 ScribeAITesting product,提出变更请求说明理由。
+
+验收:用 URLProtocol 子类拦截请求,构造本地假服务器测试(不访问真实网络):
+- 正常补全;流式补全(多个 chunk);中文被拆包;多行 data 与 [DONE];
+- 429 后重试成功;5xx 重试耗尽后抛错;401 不重试;
+- 取消中断;非 HTTPS 远程地址被拒、localhost 放行;未启用时调用被拒;
+- 日志与错误描述中不含 apiKey(断言字符串不包含)。
+- cd Packages/ScribeAI && swift test 通过;仓库根目录 swift test 通过;
+  python3 .github/scripts/check_testing_deps.py . 通过。
+要求:遵守全局约束;回复中列出变更文件、验证结果、已知限制。
 需要变更 ScribeCore 时,不要自行修改,提出变更请求并说明原因。
 ```
 
@@ -164,20 +180,53 @@ MockCaptureService、MockTranscriber(含 startError / finishError / fail(_:))。
 
 ```
 你是 Scribe 项目的 Agent-F。
-先阅读仓库根目录 AGENTS.md 与 Scribe-Agent分工文档.md 4.7 节。
+先阅读仓库根目录 AGENTS.md、Scribe-Agent分工文档.md 4.7 节、Docs/ARCHITECTURE.md(含 C-1 / C-2 约定)、
+Docs/capture-notes.md。
 任务:F-1 SwiftUI 菜单栏 App 骨架
-范围:只修改 App/(目录尚不存在,由你创建)。
-输入:ScribeCore 中的 SessionState、AudioLevels、AudioCaptureService、Transcriber;测试与 Preview 使用 ScribeCoreTesting 的 Mock。
+范围:只修改 App/(目录尚不存在,由你创建)。不要修改根 Package.swift 与 Packages/。
+
+已可用的依赖(都已验收):
+- ScribeCapture.ScreenCaptureKitCapture(真实双路采集,含 levels、permissionStatus、
+  SystemCapturePermissionChecker.openSystemSettings(for:))
+- ScribeASR.WhisperEngine(macOS 15+)、AppleSpeechTranscriber(@available(macOS 26.0, *))
+- ScribeSession.SessionManager(actor):states、levels、mergedSegments(MergedSegmentMutation)、
+  errors、events、sessionRecord。约定:一个实例只服务一次会话,done 后不可再 start,每次录制新建实例;
+  生产代码使用全工厂版 init(captureServiceFactory:meTranscriberFactory:remoteTranscriberFactory:)。
+- 测试与 Preview 用 ScribeCoreTesting 的 MockCaptureService / MockTranscriber。
+
 输出:
-- App 工程:Xcode 工程或 SwiftPM 可执行 target 二选一,在回复中说明理由;最低 macOS 15,Swift 5 模式;LSUIElement(无 Dock 图标)。
-  若新建 Package/工程需要引用根 Package.swift 之外的配置,不要修改根 Package.swift,提出变更请求。
-- MenuBarExtra:开始 / 停止 / 暂停;录制时长;两路电平(订阅 AudioCaptureService.levels);状态图标随 SessionState 变化。
-- 架构:MVVM + @Observable,依赖注入,主 actor 更新 UI;中文文案放 String Catalog;每个界面有 Preview。
-- 在 C-1 完成前,用 Mock 驱动一个最小的状态流转(不要自己实现 SessionManager);缺少的接口提变更请求,不得自造。
-- 发布产物(.app)不得链接 ScribeCoreTesting;Mock 只用于 Preview 与测试 target。
-验收:能启动并显示菜单;Mock 驱动下开始→暂停→恢复→停止流程正确,电平条随 Mock 推送变化;附截图或手测说明。
-要求:遵守全局约束;完成后运行 swift build && swift test(以及 xcodebuild,如使用 Xcode 工程),并在回复中列出变更文件、验证结果、已知限制。
-需要变更 ScribeCore 时,不要自行修改,提出变更请求并说明原因。
+1. 工程:Xcode 工程(App/Scribe.xcodeproj)以本地包引用 Packages/ScribeCore、ScribeCapture、ScribeASR、
+   ScribeSession(F-1 暂不需要 Storage / AI)。最低 macOS 15,Swift 5 模式;Info.plist:
+   LSUIElement = YES、NSMicrophoneUsageDescription(中文用途说明);不开 App Sandbox;
+   Hardened Runtime 开启(签名配置留给 G-1,开发期用自动签名或「Sign to Run Locally」,在回复中说明)。
+   若你认为 SwiftPM 可执行 target 更合适,先说明理由再做;注意菜单栏 App 需要 Info.plist 与 bundle。
+2. MenuBarExtra:开始 / 暂停 / 继续 / 停止;录制时长;两路电平条(订阅 SessionManager.levels,
+   RMS 0...1,显示可换算 dBFS);状态图标随 SessionState 变化;最近几条合并片段的预览
+   (按 id 原位更新 volatile,final 后锁定)。
+3. AppModel(@Observable,@MainActor):持有当前 SessionManager;开始时新建实例,订阅各流,
+   在主 actor 更新 UI;done 后释放。依赖注入一个 SessionManagerFactory,便于用 Mock 替换。
+4. 引擎选择(F-1 先写死规则,B-1 完成后替换为 ASRFactory):macOS 26 用 AppleSpeechTranscriber,
+   否则用 WhisperEngine(模型 openai_whisper-tiny)。两路各一个实例,ASRConfig.speaker 分别为 .me / .remote。
+5. 错误与权限(F-3 再做完整引导页,F-1 只做最小处理):
+   - start 抛 ScribeError.permissionDenied(.screenRecording) → 菜单中显示「需要屏幕录制权限」
+     并提供「打开系统设置」;麦克风同理。
+   - 运行中 errors 流收到 permissionDenied → 显示同样提示,状态回到可重新开始。
+   - 单路转写出错(C-1 异常路径 4)→ 显示该路已停止,另一路继续。
+6. 架构:MVVM + @Observable,主 actor 更新 UI;中文文案放 String Catalog(Localizable.xcstrings);
+   每个界面有 Preview(Preview 中的 Mock 代码放在 Preview Content/ 或 *Previews.swift,
+   并用 #if DEBUG 包裹 import ScribeCoreTesting;CI 会检查)。
+7. 发布构建(Release)不得链接 ScribeCoreTesting。
+
+验收:
+- xcodebuild -project App/Scribe.xcodeproj -scheme Scribe -configuration Debug build 成功;
+  Release 配置同样能 build。
+- 单元测试 target(AppModel 用 Mock 驱动):开始 → 暂停 → 继续 → 停止状态正确;电平随 Mock 推送变化;
+  volatile → final 原位更新;permissionDenied 时显示权限提示。
+- 手测(附截图或说明):启动后菜单栏出现图标、无 Dock 图标;真实开始录制后两路电平都动、
+  Chrome 播放中文视频时有 remote 片段出现;停止后可再次开始。
+- python3 .github/scripts/check_testing_deps.py . 通过。
+要求:遵守全局约束;回复中列出变更文件、验证结果(含 xcodebuild 命令与结果)、已知限制。
+缺少接口(例如需要 SessionManager 暴露录制时长)时不要自造,提出变更请求并说明原因。
 ```
 
 ---
