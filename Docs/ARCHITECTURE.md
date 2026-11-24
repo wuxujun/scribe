@@ -68,3 +68,5 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 | 0-1 | 落地第 3 节接口，并按评审意见调整：`Transcriber.segments` 改为 `AsyncThrowingStream`；`start(sessionOrigin:)`；`feed(_ input: TimedBuffer)`；`CaptureEvent.permissionLost(PermissionStatus)`、`error(ScribeError)`；`TimedBuffer` 增加 public init；新增 PermissionState/PermissionKind/PermissionStatus、SessionState、ASREngineKind、ASRConfig（含 speaker）、ScribeError；ScribeSession 只依赖 ScribeCore。 |
 | 0-1.1 | Mock 拆分为独立 product `ScribeCoreTesting`（`MockCaptureService`、`MockTranscriber`、`TimedBuffer.silence`），各包 testTarget 预置依赖。 |
 | 0-1.2 | 新增 `AudioLevels` 与 `AudioCaptureService.levels`（两路 RMS 电平流，供 F-1）；新增 `SessionRecord`（对应 sessions 表，供 D-1/F-4）；`MockCaptureService` 支持 `.levels` 脚本步骤。**破坏性变更**：实现 `AudioCaptureService` 的类型须新增 `levels`。 |
+| 0-1.3 | CI 新增 `ScribeCoreTesting` 依赖检查（`.github/scripts/check_testing_deps.py`）：只允许 `.testTarget` 依赖；源码中只允许 `Tests/` 目录或 `#if DEBUG` 包裹的 Preview 文件（`Preview Content/` 或 `*Previews.swift`）import。 |
+| 0-2 验收 | `ScreenCaptureKitCapture` 通过(35 测试),收录 `Docs/capture-notes.md`;缓冲策略修订完成(39 测试):`remoteAudio` 1500 / `micAudio` 3000 / `events` 64,`.bufferingNewest`,可配置;设备重建后重置重采样器。**0-2 关闭。** |

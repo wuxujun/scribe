@@ -1,0 +1,716 @@
+import AVFoundation
+import CoreMedia
+import ScreenCaptureKit
+import os
+import ScribeCore
+
+/// `SCStream` 实例控制协议（包内内部协议，用于解耦与测试）。
+protocol SCStreamControlling: AnyObject, Sendable {
+    func addStreamOutput(_ output: SCStreamOutput, type: SCStreamOutputType, sampleHandlerQueue: DispatchQueue?) throws
+    func startCapture() async throws
+    func stopCapture() async throws
+}
+
+extension SCStream: SCStreamControlling, @unchecked @retroactive Sendable {}
+
+/// 基于 ScreenCaptureKit 的双路采集：单个 `SCStream` 同时输出系统声音（`.audio` → `remoteAudio`）
+/// 与麦克风（`.microphone` → `micAudio`，macOS 15+）。
+///
+/// - 输出格式：两路都统一为 16 kHz 单声道 Float32 非交错（`AVAudioFormat(standardFormatWithSampleRate:channels:)`）。
+///   系统声音由 `SCStreamConfiguration.sampleRate/channelCount` 直接产出；麦克风按设备原生格式输出，
+///   在处理 Task 中用 `AVAudioConverter` 重采样并混为单声道。
+/// - 时间戳：两路 `hostTime` 均由 sample buffer 的 PTS（主机时钟）换算为 mach ticks。
+/// - 画面：SCStream 必须有显示器内容，画面配置为 2×2、1 fps 并丢弃。
+/// - 电平：处理 Task 中累加能量，独立的电平 Task 按 `levelInterval`（默认 ~15 Hz）输出窗口 RMS。
+/// - 设备热插拔（任务 A-1）：监听默认输入/输出与设备列表变化，500 ms 防抖，自动重建 SCStream 并发 `deviceChanged`。
+///
+/// 线程约束：
+/// - SCStream 回调队列只把 `CMSampleBuffer` 包装后 `yield` 到内部流，不做拷贝、重采样或 RMS。
+/// - 每路一个处理 Task 负责拷贝、格式统一、电平累加并 `yield` 到公开流。
+/// - 控制方法（start/pause/resume/stop）按协议约定不得并发调用。
+public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unchecked Sendable {
+
+    /// 采集配置。
+    public struct Configuration: Sendable, Equatable {
+        /// 输出采样率，默认 16000。
+        public var sampleRate: Double
+        /// 输出声道数，默认 1。
+        public var channelCount: Int
+        /// 麦克风设备的 `AVCaptureDevice.uniqueID`；`nil` 表示系统默认麦克风。
+        public var microphoneDeviceID: String?
+        /// 电平输出间隔，默认 1/15 秒（约 15 Hz）。
+        public var levelInterval: Duration
+        /// 设备热插拔防抖时长，默认 500 毫秒（A-1）。
+        public var deviceChangeDebounceInterval: Duration
+        /// 运行中权限丢失检测周期，默认 2 秒（任务 A-3）。
+        public var permissionCheckInterval: Duration
+        /// 系统声音流（remoteAudio）缓冲区上限，默认 1500 个 buffer（每个约 20 ms，对应约 30 秒音频）。
+        /// 采用 `.bufferingNewest` 策略，下游消费不及时发生溢出时丢弃最旧数据以保证内存有界。
+        public var remoteAudioBufferLimit: Int
+        /// 麦克风流（micAudio）缓冲区上限，默认 3000 个 buffer（重采样后每个约 10.7 ms，对应约 30 秒音频）。
+        /// 采用 `.bufferingNewest` 策略，下游消费不及时发生溢出时丢弃最旧数据以保证内存有界。
+        public var micAudioBufferLimit: Int
+        /// 事件流（events）缓冲区上限，默认 64 个事件。
+        /// 采用 `.bufferingNewest` 策略，下游消费不及时发生溢出时丢弃最旧事件。
+        public var eventsBufferLimit: Int
+
+        /// 创建采集配置。
+        public init(sampleRate: Double = 16_000,
+                    channelCount: Int = 1,
+                    microphoneDeviceID: String? = nil,
+                    levelInterval: Duration = .milliseconds(66),
+                    deviceChangeDebounceInterval: Duration = .milliseconds(500),
+                    permissionCheckInterval: Duration = .seconds(2),
+                    remoteAudioBufferLimit: Int = 1500,
+                    micAudioBufferLimit: Int = 3000,
+                    eventsBufferLimit: Int = 64) {
+            self.sampleRate = sampleRate
+            self.channelCount = channelCount
+            self.microphoneDeviceID = microphoneDeviceID
+            self.levelInterval = levelInterval
+            self.deviceChangeDebounceInterval = deviceChangeDebounceInterval
+            self.permissionCheckInterval = permissionCheckInterval
+            self.remoteAudioBufferLimit = remoteAudioBufferLimit
+            self.micAudioBufferLimit = micAudioBufferLimit
+            self.eventsBufferLimit = eventsBufferLimit
+        }
+    }
+
+    // MARK: 公开流
+
+    /// 系统声音流（对方）。
+    ///
+    /// - 缓冲上限：由 `Configuration.remoteAudioBufferLimit` 配置，默认 1500。
+    /// - 时长换算：SCStream 每个 buffer 约 20 ms，1500 个 buffer 对应约 30 秒音频。
+    /// - 溢出策略：采用 `.bufferingNewest`，下游消费不及时溢出时丢弃最旧数据（drop oldest），保证内存有界。
+    public let remoteAudio: AsyncStream<TimedBuffer>
+
+    /// 麦克风音频流（我）。
+    ///
+    /// - 缓冲上限：由 `Configuration.micAudioBufferLimit` 配置，默认 3000。
+    /// - 时长换算：重采样后每个 buffer 约 10.7 ms，3000 个 buffer 对应约 30 秒音频。
+    /// - 溢出策略：采用 `.bufferingNewest`，下游消费不及时溢出时丢弃最旧数据（drop oldest），保证内存有界。
+    public let micAudio: AsyncStream<TimedBuffer>
+
+    /// 事件流（设备热插拔、权限丢失、运行时错误）。
+    ///
+    /// - 缓冲上限：由 `Configuration.eventsBufferLimit` 配置，默认 64。
+    /// - 溢出策略：采用 `.bufferingNewest`，下游消费不及时溢出时丢弃最旧事件（drop oldest）。
+    public let events: AsyncStream<CaptureEvent>
+
+    /// 两路音频电平流（RMS，10–20 Hz）。
+    public let levels: AsyncStream<AudioLevels>
+
+    private let remoteContinuation: AsyncStream<TimedBuffer>.Continuation
+    private let micContinuation: AsyncStream<TimedBuffer>.Continuation
+    private let eventsContinuation: AsyncStream<CaptureEvent>.Continuation
+    private let levelsContinuation: AsyncStream<AudioLevels>.Continuation
+
+    // MARK: 内部原始流（回调队列 → 处理 Task）
+
+    /// 包装 SCStream 回调给出的 sample buffer。CMSampleBuffer 本身不可变，回调后不再访问，所有权转移给处理 Task。
+    struct RawSample: @unchecked Sendable { let sampleBuffer: CMSampleBuffer }
+
+    /// 原始流上限：约 10 秒以上的音频。处理 Task 跟不上时丢最旧的，避免占满 SCK 的 buffer 池。
+    static let rawBufferLimit = 1024
+
+    private let rawRemote: AsyncStream<RawSample>
+    private let rawRemoteContinuation: AsyncStream<RawSample>.Continuation
+    private let rawMic: AsyncStream<RawSample>
+    private let rawMicContinuation: AsyncStream<RawSample>.Continuation
+
+    // MARK: 状态
+
+    private enum Phase { case idle, running, stopped }
+
+    private struct State {
+        var phase: Phase = .idle
+        var stream: SCStreamControlling?
+        var currentFilter: CaptureFilter?
+        var pumpTasks: [Task<Void, Never>] = []
+        var levelTask: Task<Void, Never>?
+        var monitorTask: Task<Void, Never>?
+        var permissionTask: Task<Void, Never>?
+        var isRebuilding: Bool = false
+        var pendingRebuild: Bool = false
+    }
+
+    /// 最近一次观察到的两路原生格式（转换前），用于诊断与实测记录。
+    public struct NativeFormats: Sendable, Equatable {
+        /// 系统声音原生格式描述。
+        public var remote: String?
+        /// 麦克风原生格式描述。
+        public var mic: String?
+    }
+
+    typealias StreamFactory = @Sendable (CaptureFilter, ScreenCaptureKitCapture) async throws -> SCStreamControlling
+
+    private let configuration: Configuration
+    private let permissions: CapturePermissionChecking
+    private let deviceMonitor: AudioDeviceMonitoring
+    private let debouncer: Debouncer
+    private let streamFactory: StreamFactory
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let paused = OSAllocatedUnfairLock(initialState: false)
+    private let nativeFormatsLock = OSAllocatedUnfairLock(initialState: NativeFormats())
+    private let normalizerResetFlags = OSAllocatedUnfairLock(initialState: (remote: false, mic: false))
+    private let droppedEventsCount = OSAllocatedUnfairLock(initialState: 0)
+    private let meter = LevelMeter()
+    private let logger = Logger(subsystem: "com.scribe.capture", category: "ScreenCaptureKitCapture")
+
+    let audioQueue = DispatchQueue(label: "com.scribe.capture.audio", qos: .userInteractive)
+    let micQueue = DispatchQueue(label: "com.scribe.capture.mic", qos: .userInteractive)
+    let screenQueue = DispatchQueue(label: "com.scribe.capture.screen", qos: .utility)
+
+    /// 仅供测试注入流可用性验证逻辑。
+    typealias DeviceValidator = @Sendable () async throws -> Void
+    var deviceValidatorForTesting: DeviceValidator?
+
+    /// 当前系统屏幕录制与麦克风权限快照（任务 A-3）。
+    public var permissionStatus: PermissionStatus { permissions.currentStatus() }
+
+    /// 最近一次观察到的两路原生格式（转换前）。
+    public var nativeFormats: NativeFormats { nativeFormatsLock.withLock { $0 } }
+
+    /// 创建采集服务。
+    /// - Parameters:
+    ///   - configuration: 采集配置。
+    ///   - permissions: 权限检查器，默认使用系统 API；测试可注入。
+    ///   - deviceMonitor: 设备热插拔监听器，默认使用系统 CoreAudio API；测试可注入。
+    public convenience init(configuration: Configuration = Configuration(),
+                            permissions: CapturePermissionChecking = SystemCapturePermissionChecker(),
+                            deviceMonitor: AudioDeviceMonitoring = CoreAudioDeviceMonitor()) {
+        self.init(configuration: configuration,
+                  permissions: permissions,
+                  deviceMonitor: deviceMonitor,
+                  streamFactory: Self.makeDefaultStreamFactory(configuration: configuration))
+    }
+
+    /// 仅供测试注入流工厂的初始化器。
+    init(configuration: Configuration = Configuration(),
+         permissions: CapturePermissionChecking = SystemCapturePermissionChecker(),
+         deviceMonitor: AudioDeviceMonitoring = CoreAudioDeviceMonitor(),
+         streamFactory: @escaping StreamFactory) {
+        self.configuration = configuration
+        self.permissions = permissions
+        self.deviceMonitor = deviceMonitor
+        self.debouncer = Debouncer(interval: configuration.deviceChangeDebounceInterval)
+        self.streamFactory = streamFactory
+        (remoteAudio, remoteContinuation) = AsyncStream.makeStream(
+            of: TimedBuffer.self,
+            bufferingPolicy: .bufferingNewest(configuration.remoteAudioBufferLimit))
+        (micAudio, micContinuation) = AsyncStream.makeStream(
+            of: TimedBuffer.self,
+            bufferingPolicy: .bufferingNewest(configuration.micAudioBufferLimit))
+        (events, eventsContinuation) = AsyncStream.makeStream(
+            of: CaptureEvent.self,
+            bufferingPolicy: .bufferingNewest(configuration.eventsBufferLimit))
+        (levels, levelsContinuation) = AsyncStream.makeStream(
+            of: AudioLevels.self,
+            bufferingPolicy: .bufferingNewest(32))
+        (rawRemote, rawRemoteContinuation) = AsyncStream.makeStream(
+            of: RawSample.self,
+            bufferingPolicy: .bufferingNewest(Self.rawBufferLimit))
+        (rawMic, rawMicContinuation) = AsyncStream.makeStream(
+            of: RawSample.self,
+            bufferingPolicy: .bufferingNewest(Self.rawBufferLimit))
+        super.init()
+    }
+
+    // MARK: AudioCaptureService
+
+    public func start(filter: CaptureFilter) async throws {
+        switch state.withLock({ $0.phase }) {
+        case .idle: break
+        case .running: throw ScribeError.underlying("capture already started")
+        case .stopped: throw ScribeError.underlying("capture instance was stopped and cannot be restarted")
+        }
+
+        // 1. 权限预检：不在库内弹出屏幕录制授权框，由引导页（F-3）处理。
+        guard permissions.screenRecordingState() == .granted else {
+            throw ScribeError.permissionDenied(.screenRecording)
+        }
+        switch permissions.microphoneState() {
+        case .granted: break
+        case .notDetermined:
+            guard await permissions.requestMicrophoneAccess() else {
+                throw ScribeError.permissionDenied(.microphone)
+            }
+        case .denied, .restricted:
+            throw ScribeError.permissionDenied(.microphone)
+        }
+
+        // 2. 流配置与启动
+        let stream = try await streamFactory(filter, self)
+        try await stream.startCapture()
+
+        // 3. 处理与电平 Task（启动前到达的 sample 已缓冲在原始流中）
+        let remotePump = makePump(raw: rawRemote, output: remoteContinuation, source: .remote)
+        let micPump = makePump(raw: rawMic, output: micContinuation, source: .mic)
+        let levelTask = makeLevelTask()
+
+        // 4. 监听设备热插拔（任务 A-1）
+        deviceMonitor.startMonitoring()
+        let monitorTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            for await _ in self.deviceMonitor.deviceChanges {
+                self.debouncer.debounce { [weak self] in
+                    await self?.rebuildStreamForDeviceChange()
+                }
+            }
+        }
+
+        // 5. 监听运行中权限状态（任务 A-3）
+        let permInterval = configuration.permissionCheckInterval
+        let permChecker = permissions
+        let permissionTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: permInterval)
+                guard !Task.isCancelled else { break }
+                guard let self, self.state.withLock({ $0.phase == .running }) else { break }
+
+                let status = permChecker.currentStatus()
+                if !status.isFullyGranted {
+                    self.logger.warning("permission lost during capture: \(String(describing: status), privacy: .public)")
+                    self.emitEvent(.permissionLost(status))
+                    await self.stop()
+                    break
+                }
+            }
+        }
+
+        state.withLock {
+            $0.phase = .running
+            $0.stream = stream
+            $0.currentFilter = filter
+            $0.pumpTasks = [remotePump, micPump]
+            $0.levelTask = levelTask
+            $0.monitorTask = monitorTask
+            $0.permissionTask = permissionTask
+        }
+        logger.info("capture started (\(Int(self.configuration.sampleRate)) Hz, \(self.configuration.channelCount) ch)")
+    }
+
+    // MARK: 暂停与恢复 (任务 A-2)
+
+    public func pause() async {
+        paused.withLock { $0 = true }
+        _ = meter.drain()
+        logger.info("capture paused")
+    }
+
+    public func resume() async throws {
+        let currentPhase = state.withLock { $0.phase }
+        switch currentPhase {
+        case .idle:
+            throw ScribeError.underlying("capture is not running")
+        case .stopped:
+            throw ScribeError.underlying("capture instance was stopped and cannot be restarted")
+        case .running:
+            break
+        }
+
+        // 如果未处于暂停状态，幂等返回
+        guard paused.withLock({ $0 }) else { return }
+
+        // 1. 权限预检（暂停期间可能被用户在系统设置中撤销）
+        guard permissions.screenRecordingState() == .granted else {
+            let status = permissions.currentStatus()
+            emitEvent(.permissionLost(status))
+            throw ScribeError.permissionDenied(.screenRecording)
+        }
+        guard permissions.microphoneState() == .granted else {
+            let status = permissions.currentStatus()
+            emitEvent(.permissionLost(status))
+            throw ScribeError.permissionDenied(.microphone)
+        }
+
+        // 2. 设备可用性检查（设备可能在暂停期间断开）
+        try await checkDevicesAvailable()
+
+        // 3. 恢复推流
+        _ = meter.drain()
+        paused.withLock { $0 = false }
+        logger.info("capture resumed")
+    }
+
+    private func checkDevicesAvailable() async throws {
+        if let validator = deviceValidatorForTesting {
+            try await validator()
+            return
+        }
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            throw Self.mapStreamError(error)
+        }
+        guard content.displays.first != nil else {
+            throw ScribeError.deviceUnavailable("no display available for SCStream")
+        }
+    }
+
+    public func stop() async {
+        debouncer.cancel()
+        deviceMonitor.stopMonitoring()
+        let (stream, pumps, levelTask, monitorTask, permissionTask, wasStopped) = state.withLock { s in
+            let result = (s.stream, s.pumpTasks, s.levelTask, s.monitorTask, s.permissionTask, s.phase == .stopped)
+            s.phase = .stopped
+            s.stream = nil
+            s.pumpTasks = []
+            s.levelTask = nil
+            s.monitorTask = nil
+            s.permissionTask = nil
+            s.isRebuilding = false
+            s.pendingRebuild = false
+            return result
+        }
+        guard !wasStopped else { return }
+
+        monitorTask?.cancel()
+        permissionTask?.cancel()
+
+        if let stream {
+            do { try await stream.stopCapture() } catch {
+                logger.info("stopCapture error: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        // 结束原始流 → 处理 Task 冲刷剩余 buffer 后自行结束对应公开流。
+        rawRemoteContinuation.finish()
+        rawMicContinuation.finish()
+        for pump in pumps { await pump.value }
+        // 从未启动时没有处理 Task，需要在这里结束公开流（finish 可重复调用）。
+        remoteContinuation.finish()
+        micContinuation.finish()
+
+        levelTask?.cancel()
+        await levelTask?.value
+        levelsContinuation.finish()
+        eventsContinuation.finish()
+        normalizerResetFlags.withLock {
+            $0.remote = false
+            $0.mic = false
+        }
+        logger.info("capture stopped")
+    }
+
+    // MARK: 设备热插拔重建 (任务 A-1)
+
+    private func rebuildStreamForDeviceChange() async {
+        let shouldStart = state.withLock { s -> Bool in
+            guard s.phase == .running else { return false }
+            if s.isRebuilding {
+                s.pendingRebuild = true
+                return false
+            }
+            s.isRebuilding = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        while true {
+            await performRebuildOnce()
+
+            let hasPending = state.withLock { s -> Bool in
+                if !s.pendingRebuild || s.phase != .running {
+                    s.isRebuilding = false
+                    s.pendingRebuild = false
+                    return false
+                }
+                s.pendingRebuild = false
+                return true
+            }
+            if !hasPending {
+                break
+            }
+        }
+    }
+
+    private func performRebuildOnce() async {
+        let (filter, oldStream) = state.withLock { s in
+            (s.currentFilter, s.stream)
+        }
+        guard let filter else { return }
+
+        logger.info("rebuilding SCStream after audio device change...")
+
+        // 1. 停止旧 stream
+        if let oldStream {
+            do {
+                try await oldStream.stopCapture()
+            } catch {
+                logger.info("oldStream stopCapture error during rebuild: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        // 2. 检查是否在停止旧流期间被外部 stop()
+        let isRunning = state.withLock { $0.phase == .running }
+        guard isRunning else { return }
+
+        // 3. 构建并启动新 stream
+        do {
+            let newStream = try await streamFactory(filter, self)
+            try await newStream.startCapture()
+
+            let accepted = state.withLock { s -> Bool in
+                guard s.phase == .running else { return false }
+                s.stream = newStream
+                return true
+            }
+
+            if accepted {
+                logger.info("SCStream rebuilt successfully after device change")
+                normalizerResetFlags.withLock {
+                    $0.remote = true
+                    $0.mic = true
+                }
+                emitEvent(.deviceChanged)
+            } else {
+                try? await newStream.stopCapture()
+            }
+        } catch {
+            logger.error("failed to rebuild SCStream: \(String(describing: error), privacy: .public)")
+            emitEvent(.error(Self.mapStreamError(error)))
+        }
+    }
+
+    private static func makeDefaultStreamFactory(configuration: Configuration) -> StreamFactory {
+        return { filter, capture in
+            let content: SCShareableContent
+            do {
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            } catch {
+                throw Self.mapStreamError(error)
+            }
+            guard let display = content.displays.first else {
+                throw ScribeError.deviceUnavailable("no display available for SCStream")
+            }
+            let contentFilter: SCContentFilter
+            switch filter {
+            case .allSystemAudio:
+                contentFilter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+            case .apps(let bundleIDs):
+                // A-4 正式实现；此处按 bundle ID 选取运行中的应用（未实测）。
+                let apps = content.applications.filter { bundleIDs.contains($0.bundleIdentifier) }
+                guard !apps.isEmpty else {
+                    throw ScribeError.deviceUnavailable("none of the requested apps are running")
+                }
+                contentFilter = SCContentFilter(display: display, including: apps, exceptingWindows: [])
+            }
+
+            let config = SCStreamConfiguration()
+            config.width = 2
+            config.height = 2
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 1) // 1 fps
+            config.queueDepth = 3
+            config.showsCursor = false
+            config.capturesAudio = true
+            config.sampleRate = Int(configuration.sampleRate)
+            config.channelCount = configuration.channelCount
+            config.excludesCurrentProcessAudio = true
+            config.captureMicrophone = true
+            if let deviceID = configuration.microphoneDeviceID {
+                config.microphoneCaptureDeviceID = deviceID
+            }
+
+            let stream = SCStream(filter: contentFilter, configuration: config, delegate: capture)
+            try stream.addStreamOutput(capture, type: .screen, sampleHandlerQueue: capture.screenQueue)
+            try stream.addStreamOutput(capture, type: .audio, sampleHandlerQueue: capture.audioQueue)
+            try stream.addStreamOutput(capture, type: .microphone, sampleHandlerQueue: capture.micQueue)
+            return stream
+        }
+    }
+
+    // MARK: 处理 Task
+
+    private func makePump(raw: AsyncStream<RawSample>,
+                          output: AsyncStream<TimedBuffer>.Continuation,
+                          source: LevelMeter.Source) -> Task<Void, Never> {
+        let meter = meter
+        let paused = paused
+        let logger = logger
+        let nativeFormatsLock = nativeFormatsLock
+        let normalizerResetFlags = normalizerResetFlags
+        let sampleRate = configuration.sampleRate
+        let channels = AVAudioChannelCount(configuration.channelCount)
+        let sourceName = source == .remote ? "remoteAudio" : "micAudio"
+        return Task.detached(priority: .userInitiated) {
+            let normalizer = AudioFormatNormalizer(sampleRate: sampleRate, channels: channels)
+            var lastFormat: AVAudioFormat?
+            var errorCount = 0
+            var droppedCount = 0
+            var wasPaused = false
+
+            func yieldToOutput(_ buffer: TimedBuffer) {
+                if case .dropped = output.yield(buffer) {
+                    droppedCount += 1
+                    if droppedCount == 1 || droppedCount % 100 == 0 {
+                        logger.warning("\(sourceName, privacy: .public) buffer dropped by consumer (count: \(droppedCount, privacy: .public))")
+                    }
+                }
+            }
+
+            for await sample in raw {
+                let isPausedNow = paused.withLock({ $0 })
+                if isPausedNow {
+                    wasPaused = true
+                    continue
+                }
+                let needsResetFromRebuild = normalizerResetFlags.withLock { flags -> Bool in
+                    switch source {
+                    case .remote:
+                        let r = flags.remote
+                        flags.remote = false
+                        return r
+                    case .mic:
+                        let m = flags.mic
+                        flags.mic = false
+                        return m
+                    }
+                }
+                if wasPaused || needsResetFromRebuild {
+                    wasPaused = false
+                    normalizer.reset()
+                }
+                do {
+                    let hostTime = SampleBufferConversion.hostTime(of: sample.sampleBuffer)
+                    let pcm = try SampleBufferConversion.pcmBuffer(from: sample.sampleBuffer)
+                    if lastFormat.map({ !AudioFormatNormalizer.isSameLayout($0, pcm.format) }) ?? true {
+                        lastFormat = pcm.format
+                        let text = Self.describe(pcm.format)
+                        nativeFormatsLock.withLock {
+                            switch source {
+                            case .remote: $0.remote = text
+                            case .mic: $0.mic = text
+                            }
+                        }
+                        logger.info("\(source == .remote ? "remote" : "mic", privacy: .public) native format: \(text, privacy: .public)")
+                    }
+                    guard let normalized = try normalizer.normalize(pcm, hostTime: hostTime) else { continue }
+                    meter.add(normalized.buffer, source: source)
+                    yieldToOutput(normalized)
+                } catch {
+                    errorCount += 1
+                    if errorCount <= 5 || errorCount % 100 == 0 {
+                        logger.error("dropping audio buffer (\(errorCount)): \(String(describing: error), privacy: .public)")
+                    }
+                }
+            }
+            // 冲刷重采样器滞留的尾部音频（约数十毫秒），保证停止时尾句不丢。
+            if let tail = try? normalizer.flush(), !paused.withLock({ $0 }) {
+                meter.add(tail.buffer, source: source)
+                yieldToOutput(tail)
+            }
+            output.finish()
+        }
+    }
+
+    private func makeLevelTask() -> Task<Void, Never> {
+        let meter = meter
+        let paused = paused
+        let continuation = levelsContinuation
+        let interval = configuration.levelInterval
+        return Task.detached(priority: .utility) {
+            // 按绝对截止时间调度，避免「sleep + 处理耗时」累积漂移（实测相对 sleep 只有 ~13.5 Hz）。
+            let clock = ContinuousClock()
+            var deadline = clock.now
+            while !Task.isCancelled {
+                deadline += interval
+                if deadline < clock.now { deadline = clock.now }
+                try? await Task.sleep(until: deadline, clock: clock)
+                if Task.isCancelled { break }
+                let (remote, mic) = meter.drain()
+                if paused.withLock({ $0 }) { continue }
+                continuation.yield(AudioLevels(remote: remote, mic: mic, hostTime: mach_absolute_time()))
+            }
+        }
+    }
+
+    // MARK: 工具
+
+    /// 发送事件并检查丢弃（限频日志）。
+    func emitEvent(_ event: CaptureEvent) {
+        if case .dropped = eventsContinuation.yield(event) {
+            let count = droppedEventsCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if count == 1 || count % 100 == 0 {
+                logger.warning("events dropped by consumer (count: \(count, privacy: .public))")
+            }
+        }
+    }
+
+    static func describe(_ format: AVAudioFormat) -> String {
+        let type: String
+        switch format.commonFormat {
+        case .pcmFormatFloat32: type = "Float32"
+        case .pcmFormatFloat64: type = "Float64"
+        case .pcmFormatInt16: type = "Int16"
+        case .pcmFormatInt32: type = "Int32"
+        default: type = "other"
+        }
+        return "\(Int(format.sampleRate)) Hz, \(format.channelCount) ch, \(type), \(format.isInterleaved ? "interleaved" : "non-interleaved")"
+    }
+
+    /// 把 ScreenCaptureKit 错误映射为 `ScribeError`。
+    static func mapStreamError(_ error: Error) -> ScribeError {
+        if let scribe = error as? ScribeError { return scribe }
+        let nsError = error as NSError
+        if nsError.domain == SCStreamErrorDomain {
+            switch SCStreamError.Code(rawValue: nsError.code) {
+            case .userDeclined?:
+                return .permissionDenied(.screenRecording)
+            case .noCaptureSource?, .noDisplayList?, .noWindowList?:
+                return .deviceUnavailable(nsError.localizedDescription)
+            default:
+                break
+            }
+        }
+        return .underlying("\(nsError.domain) \(nsError.code): \(nsError.localizedDescription)")
+    }
+}
+
+// MARK: - SCStreamOutput
+
+extension ScreenCaptureKitCapture: SCStreamOutput {
+    /// 回调队列：只做包装与 yield。
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        feedRawSample(sampleBuffer, of: type)
+    }
+
+    /// 内部原始流输入分发（供回调队列及单元测试注入使用）。
+    func feedRawSample(_ sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        switch type {
+        case .audio:
+            rawRemoteContinuation.yield(RawSample(sampleBuffer: sampleBuffer))
+        case .microphone:
+            rawMicContinuation.yield(RawSample(sampleBuffer: sampleBuffer))
+        case .screen:
+            break
+        @unknown default:
+            break
+        }
+    }
+}
+
+// MARK: - SCStreamDelegate
+
+extension ScreenCaptureKitCapture: SCStreamDelegate {
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        // 如果不是当前活跃的 stream（例如已被旧流停止或替换），则忽略
+        let isCurrentStream = state.withLock { ($0.stream as? SCStream) === stream }
+        guard isCurrentStream else {
+            logger.info("ignoring error from non-active stream: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+
+        let mapped = Self.mapStreamError(error)
+        logger.error("stream stopped with error: \(String(describing: mapped), privacy: .public)")
+        if case .permissionDenied = mapped {
+            emitEvent(.permissionLost(permissions.currentStatus()))
+        } else {
+            emitEvent(.error(mapped))
+        }
+    }
+}

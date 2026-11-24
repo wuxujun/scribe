@@ -28,6 +28,11 @@ jobs:
             Packages/*/.build
           key: spm-${{ runner.os }}-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}
 
+      - name: Check ScribeCoreTesting is test-only
+        run: |
+          python3 .github/scripts/check_testing_deps.py --self-test
+          python3 .github/scripts/check_testing_deps.py .
+
       - name: Workspace build & link test
         run: |
           swift build

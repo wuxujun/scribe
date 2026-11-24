@@ -18,6 +18,14 @@ let package = Package(
                 .product(name: "ScribeCore", package: "ScribeCore"),
             ]
         ),
+        // 0-2 验收用命令行 demo：`swift run CaptureDemo [秒数]`，默认 10 秒。
+        .executableTarget(
+            name: "CaptureDemo",
+            dependencies: [
+                "ScribeCapture",
+                .product(name: "ScribeCore", package: "ScribeCore"),
+            ]
+        ),
         .testTarget(
             name: "ScribeCaptureTests",
             dependencies: [
