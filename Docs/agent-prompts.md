@@ -288,3 +288,90 @@ C-1 已验收(12 测试)。以下改进不阻塞,建议在开始 C-2 前顺手�
    错误类型;如希望统一为 ScribeError,提出变更请求而不是自行修改 ScribeCore。
 验收:swift test 通过;不改变现有行为。
 ```
+
+---
+
+## C-2 · Agent-C · 双路片段合并(2026-11-24)
+
+```
+你是 Scribe 项目的 Agent-C。
+先阅读仓库根目录 AGENTS.md、Scribe-Agent分工文档.md 4.4 节、Docs/capture-notes.md(采集延迟实测)、
+Docs/ARCHITECTURE.md(线程模型与 C-1 约定)。
+任务:C-2 SegmentMerger:把 me / remote 两路 Segment 合并为单一有序流
+范围:只修改 Packages/ScribeSession/。
+输入:ScribeCore 的 Segment、Speaker;C-1 的 SessionManager(meSegments / remoteSegments)。
+不得依赖 ScribeCapture、ScribeASR。
+
+已知事实(设计依据,来自 0-2 / 0-3 实测与实现):
+- 两路转写器共用同一个 sessionOrigin,Segment.start/end 已在同一时间轴上,Merger 不做时间换算。
+- 采集回调延迟:remote 平均约 80 ms、最大约 150 ms;mic 平均约 13 ms、最大约 48 ms。
+- 转写延迟远大于采集延迟:WhisperEngine 每 3 秒切块后才推理,final 片段会晚到数秒,且没有 volatile;
+  AppleSpeechTranscriber 持续输出 volatile,最终输出同 id 的 final。
+- 因此「到达顺序」≠「时间顺序」,两路之间可能乱序数秒,同一路内部按 start 基本有序但不保证。
+
+输出:
+1. 合并结果类型(定义在 ScribeSession 内),至少能表达:
+   - upsert(Segment):新增或按 id 原位替换(volatile 更新、volatile→final);
+   - 可选 remove(id):volatile 被丢弃时通知 UI(如引擎放弃草稿)。
+   在文档注释写明 UI 与存储各自应如何消费(存储只处理 isFinal == true)。
+2. SegmentMerger(actor 或带锁的 final class,二选一并说明理由):
+   - volatile:立即透传(upsert),不进入排序缓冲,便于 UI 实时显示草稿。
+   - final:进入排序缓冲,按 (start, speaker, id) 排序后输出;同 id 的 final 替换之前的 volatile。
+   - 输出时机(水位线):为每一路维护「已知进度」(该路收到的最大 end,含 volatile);
+     水位线 = 仍活跃的各路进度的最小值;缓冲中 start ≤ 水位线 − toleranceWindow 的 final 可以输出。
+   - 单路沉默:某一路超过 toleranceWindow 没有任何片段(按注入的 Clock 计时),不再阻塞水位线;
+     重新出现片段后恢复参与。另设 maxHoldDuration(默认 5 秒,按 Clock 计时):缓冲中的 final
+     停留超过该时长强制输出,保证有界延迟。
+   - 迟到:某个 final 的 start 早于已输出的最后一个 final 时,不重排已输出内容,直接 upsert 输出,
+     并记录 lateCount(可观测,用于调参)。
+   - 去重:同 id 的 final 重复到达时只保留最后一次(upsert 语义天然满足,但要有测试)。
+   - 结束冲刷:某一路的流结束(正常或出错)视为该路不再阻塞;两路都结束时按顺序冲刷全部缓冲后结束输出流。
+   - 参数可配置:toleranceWindow 默认 1.5 秒、maxHoldDuration 默认 5 秒,文档注释标注「待实测」
+     (B-2 滑动窗口与 0-4 评测后由 Agent-0 校准)。
+   - 缓冲有界:排序缓冲上限(如 512 条),溢出时强制输出最旧的,并记录日志;不丢 final。
+3. 接入 SessionManager:新增 mergedSegments 流(元素为第 1 条的结果类型),由内部 Task 消费
+   meSegments / remoteSegments 驱动 Merger;保留原有两路流不变(C-3 和调试可能需要)。
+   单路转写器出错时(C-1 异常路径 4),该路视为结束,另一路照常合并。
+4. 为 C-3 预留扩展点:Merger 输出前经过一个可注入的过滤步骤(默认直通),C-3 的串音去重接在这里。
+   本任务不实现去重。
+5. 时间逻辑使用注入的 Clock(C-1 的 clock 参数在这里落地);测试中自行实现可手动推进的测试时钟,
+   不得使用真实 sleep。
+
+顺带完成「C-1 后续」中的 1、2、4、5 条(文档注释与便捷 init 说明);第 3 条(clock)由本任务落地。
+
+验收(每条都要有测试,且没有任何测试会挂起):
+- 乱序:remote 的 final 比 me 的 final 晚到 3 秒,但 start 更早 → 输出按 start 排序。
+- 交叠:两路时间区间重叠的 final 都输出,顺序按 (start, speaker, id) 稳定。
+- 单路沉默:只有一路有输出时,final 在 toleranceWindow 后按时输出,不会无限等待另一路。
+- volatile → final:同 id 先 upsert volatile,再 upsert final;final 只输出一次。
+- 迟到:超过窗口的迟到 final 仍会输出,lateCount 增加。
+- maxHoldDuration:推进测试时钟超过该时长,缓冲中的 final 被强制输出。
+- 结束冲刷:两路流结束后,缓冲全部按序输出,mergedSegments 正常结束。
+- 单路出错:一路以错误结束,另一路继续合并,最终正常结束。
+- SessionManager 集成:用 MockCaptureService + 两个 MockTranscriber 跑完整会话,mergedSegments 有序且完整。
+- cd Packages/ScribeSession && swift test 通过;仓库根目录 swift test 通过;
+  python3 .github/scripts/check_testing_deps.py . 通过。
+要求:遵守全局约束;回复中列出变更文件、验证结果、已知限制,以及你对 toleranceWindow / maxHoldDuration
+默认值的看法(可结合 Whisper 3 秒切块分析,未实测的写「未实测」)。
+需要变更 ScribeCore 时(例如希望合并结果类型放进 Core 供 App/Storage 共用),不要自行修改,提出变更请求并说明原因。
+```
+
+---
+
+## C-2 后续 · Agent-C · 调参与日志(可与 C-3 一起做,2026-11-24)
+
+```
+你是 Scribe 项目的 Agent-C。范围:只修改 Packages/ScribeSession/。
+C-2 已验收(25 测试)。以下改进不阻塞,建议在 C-3 开始前完成:
+1. 拆分沉默阈值:目前 toleranceWindow 同时用作「乱序容忍」和「单路沉默判定」。
+   WhisperEngine 每 3 秒切块再推理,两次 final 之间常超过 1.5 秒且没有 volatile,
+   会被判为沉默 → 另一路的 final 先输出 → Whisper 的 final 随后到达被记为迟到。
+   新增 SegmentMergerConfiguration.silenceTimeout(默认 4.0 秒,文档注释标注「待实测,
+   与 Whisper 切块时长 + 推理耗时相关」),单路沉默判定改用它;toleranceWindow 只用于水位线。
+   加测试:一路每 3 秒才出一个 final(无 volatile)时,另一路的 final 不会被提前输出,lateCount 为 0。
+2. 日志:SegmentMerger 中的 print 改为 os.Logger(分工文档 §2 第 8 条),溢出日志限频;
+   只记录 id 与时间,不记录文本。
+3. 输出流 output 为 .unbounded:Apple 引擎的 volatile 几乎逐字更新,在文档注释写明消费方必须持续消费;
+   或改为 volatile 允许按 id 合并(同 id 未被消费的旧 volatile 可被新 volatile 覆盖),二选一并说明。
+验收:swift test 通过;新增第 1 条的测试;现有测试行为不变。
+```

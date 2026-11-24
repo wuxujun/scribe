@@ -22,11 +22,16 @@ private final class FeedGate: @unchecked Sendable {
 /// - 构造器注入 `AudioCaptureService` 以及两路 `Transcriber` 工厂（`me` 与 `remote`）。
 /// - 每次会话启动新建转写与采集实例，协调生命周期与状态回滚。
 /// - 启动时获取 `sessionOrigin`（mach absolute ticks）并同步给两路转写器，统一时间基准。
-/// - 对外暴露状态流、两路 Segment 流、levels 电平流、错误流与 CaptureEvent 事件流。
+/// - 对外暴露状态流、两路 Segment 流、合并后的有序片段流 mergedSegments、levels 电平流、错误流与 CaptureEvent 事件流。
 /// - 暴露当前会话元数据 `SessionRecord`（开始时创建，结束时填充 `endedAt`）。
 /// - 停止时保证停止前已送入的音频产生的 final 片段全部输出（尾句不丢）。
 /// - 运行期单路转写器出错时该路停止产出并抛错，另一路不受影响继续运行，不中断会话。
 /// - 权限丢失或恢复失败时自动收尾，保存已产生片段并填入结束时间。
+///
+/// 约定：
+/// - 一个 `SessionManager` 实例只服务一次会话；一旦进入 `done` 状态，所有对外流均已结束，不能再次 `start`；
+///   App 层每次开始新的录制必须新建 `SessionManager` 实例。
+/// - 工厂参数的作用是：当在 `preparing` 阶段启动失败回滚回到 `idle` 后，若需重试启动，可通过工厂重新取得全新的采集与转写实例。
 ///
 /// 线程约束：`actor` 隔离，保证状态转移与资源生命周期的线程安全；音频转发任务只做转发不阻塞。
 public actor SessionManager {
@@ -56,15 +61,26 @@ public actor SessionManager {
     public let states: AsyncStream<SessionState>
 
     /// 本地麦克风（我）的转写片段流。
+    /// - 缓冲策略：使用 `.unbounded`。因为转写片段数据量小且不可丢失，消费方为 UI 与存储，必须持续消费。
     public let meSegments: AsyncThrowingStream<Segment, Error>
 
     /// 远端系统音频（对方）的转写片段流。
+    /// - 缓冲策略：使用 `.unbounded`。因为转写片段数据量小且不可丢失，消费方为 UI 与存储，必须持续消费。
     public let remoteSegments: AsyncThrowingStream<Segment, Error>
+
+    /// 双路合并后的片段变更流（有序，由内部 `SegmentMerger` 驱动）。
+    /// - 元素类型为 `MergedSegmentMutation`（包含 `.upsert` 与 `.remove`），已按时间戳 `(start, speaker, id)` 排序输出，
+    ///   处理了 volatile 草稿原位替换、单路沉默超时释放、迟到片段保全与双路结束冲刷。
+    public let mergedSegments: AsyncStream<MergedSegmentMutation>
 
     /// 两路音频 RMS 电平流（透传自采集服务）。
     public let levels: AsyncStream<AudioLevels>
 
     /// 运行期错误流。
+    /// - 元素类型为 `Error`，其中混有两类错误：
+    ///   1. `SessionError`（如非法的状态转换、会话已终结等）；
+    ///   2. `ScribeError`（如麦克风/屏幕录制权限拒绝、设备不可用、引擎不可用或底层错误）。
+    ///   如未来希望对外统一为 `ScribeError`，应由 Agent-0 发起接口变更流程，而不是自行修改 ScribeCore。
     public let errors: AsyncStream<Error>
 
     /// 采集事件流（设备变更、非致命错误、权限丢失等通知）。
@@ -75,10 +91,13 @@ public actor SessionManager {
     private let remoteTranscriberFactory: TranscriberFactory
     private let machTimeProvider: MachTimeProvider
     private let clock: any Clock<Duration>
+    private let filter: any MergedSegmentFilter
+    private let mergerConfiguration: SegmentMergerConfiguration
 
     private let statesContinuation: AsyncStream<SessionState>.Continuation
     private let meContinuation: AsyncThrowingStream<Segment, Error>.Continuation
     private let remoteContinuation: AsyncThrowingStream<Segment, Error>.Continuation
+    private let mergedContinuation: AsyncStream<MergedSegmentMutation>.Continuation
     private let levelsContinuation: AsyncStream<AudioLevels>.Continuation
     private let errorContinuation: AsyncStream<Error>.Continuation
     private let eventsContinuation: AsyncStream<CaptureEvent>.Continuation
@@ -86,6 +105,7 @@ public actor SessionManager {
     private var captureService: AudioCaptureService?
     private var meTranscriber: Transcriber?
     private var remoteTranscriber: Transcriber?
+    private var segmentMerger: SegmentMerger?
 
     private let meGate = FeedGate()
     private let remoteGate = FeedGate()
@@ -95,6 +115,7 @@ public actor SessionManager {
     private var audioWatcherTask: Task<Void, Never>?
     private var meSegmentTask: Task<Void, Never>?
     private var remoteSegmentTask: Task<Void, Never>?
+    private var mergedPumpTask: Task<Void, Never>?
     private var captureEventTask: Task<Void, Never>?
     private var levelsTask: Task<Void, Never>?
 
@@ -104,19 +125,25 @@ public actor SessionManager {
     ///   - meTranscriberFactory: 我方（麦克风）转写器工厂。
     ///   - remoteTranscriberFactory: 对方（系统声音）转写器工厂。
     ///   - machTimeProvider: mach ticks 提供者，默认 `mach_absolute_time()`。
-    ///   - clock: 时间逻辑时钟，默认 `ContinuousClock()`。
+    ///   - clock: 时间逻辑时钟，默认 `ContinuousClock()`；传入内部 `SegmentMerger` 用于水位线、单路沉默与最大停留计算。
+    ///   - filter: 合并片段过滤器（供 C-3 串音去重等后处理逻辑注入，默认直通）。
+    ///   - mergerConfiguration: 片段合并器配置，默认 1.5 秒容忍窗口、5.0 秒最大滞留。
     public init(
         captureServiceFactory: @escaping CaptureServiceFactory,
         meTranscriberFactory: @escaping TranscriberFactory,
         remoteTranscriberFactory: @escaping TranscriberFactory,
         machTimeProvider: @escaping MachTimeProvider = { mach_absolute_time() },
-        clock: any Clock<Duration> = ContinuousClock()
+        clock: any Clock<Duration> = ContinuousClock(),
+        filter: any MergedSegmentFilter = PassthroughSegmentFilter(),
+        mergerConfiguration: SegmentMergerConfiguration = .init()
     ) {
         self.captureServiceFactory = captureServiceFactory
         self.meTranscriberFactory = meTranscriberFactory
         self.remoteTranscriberFactory = remoteTranscriberFactory
         self.machTimeProvider = machTimeProvider
         self.clock = clock
+        self.filter = filter
+        self.mergerConfiguration = mergerConfiguration
 
         (self.states, self.statesContinuation) = AsyncStream.makeStream(
             of: SessionState.self,
@@ -130,6 +157,10 @@ public actor SessionManager {
         (self.remoteSegments, self.remoteContinuation) = AsyncThrowingStream.makeStream(
             of: Segment.self,
             throwing: Error.self,
+            bufferingPolicy: .unbounded
+        )
+        (self.mergedSegments, self.mergedContinuation) = AsyncStream.makeStream(
+            of: MergedSegmentMutation.self,
             bufferingPolicy: .unbounded
         )
         (self.levels, self.levelsContinuation) = AsyncStream.makeStream(
@@ -149,48 +180,62 @@ public actor SessionManager {
     }
 
     /// 使用采集实例与两个转写器工厂创建会话管理器。
+    /// - Note: 传入的是固定采集实例，启动失败回滚会 stop 该实例，之后重试必然失败。仅适合单次尝试与测试，生产代码请使用全工厂版 init。
     /// - Parameters:
     ///   - captureService: 音频采集服务实例。
     ///   - meTranscriberFactory: 我方（麦克风）转写器工厂。
     ///   - remoteTranscriberFactory: 对方（系统声音）转写器工厂。
     ///   - machTimeProvider: mach ticks 提供者，默认 `mach_absolute_time()`。
     ///   - clock: 时间逻辑时钟，默认 `ContinuousClock()`。
+    ///   - filter: 合并片段过滤器，默认直通。
+    ///   - mergerConfiguration: 片段合并器配置。
     public init(
         captureService: AudioCaptureService,
         meTranscriberFactory: @escaping TranscriberFactory,
         remoteTranscriberFactory: @escaping TranscriberFactory,
         machTimeProvider: @escaping MachTimeProvider = { mach_absolute_time() },
-        clock: any Clock<Duration> = ContinuousClock()
+        clock: any Clock<Duration> = ContinuousClock(),
+        filter: any MergedSegmentFilter = PassthroughSegmentFilter(),
+        mergerConfiguration: SegmentMergerConfiguration = .init()
     ) {
         self.init(
             captureServiceFactory: { captureService },
             meTranscriberFactory: meTranscriberFactory,
             remoteTranscriberFactory: remoteTranscriberFactory,
             machTimeProvider: machTimeProvider,
-            clock: clock
+            clock: clock,
+            filter: filter,
+            mergerConfiguration: mergerConfiguration
         )
     }
 
     /// 使用现存实例直接创建会话管理器（便捷构造器，用于单次会话与测试）。
+    /// - Note: 传入的是固定实例，启动失败回滚会 stop/finish 它们，之后重试必然失败。仅适合单次尝试与测试，生产代码请使用全工厂版 init。
     /// - Parameters:
     ///   - captureService: 音频采集服务。
     ///   - meTranscriber: 我方转写器。
     ///   - remoteTranscriber: 对方转写器。
     ///   - machTimeProvider: mach ticks 提供者，默认 `mach_absolute_time()`。
     ///   - clock: 时间逻辑时钟，默认 `ContinuousClock()`。
+    ///   - filter: 合并片段过滤器，默认直通。
+    ///   - mergerConfiguration: 片段合并器配置。
     public init(
         captureService: AudioCaptureService,
         meTranscriber: Transcriber,
         remoteTranscriber: Transcriber,
         machTimeProvider: @escaping MachTimeProvider = { mach_absolute_time() },
-        clock: any Clock<Duration> = ContinuousClock()
+        clock: any Clock<Duration> = ContinuousClock(),
+        filter: any MergedSegmentFilter = PassthroughSegmentFilter(),
+        mergerConfiguration: SegmentMergerConfiguration = .init()
     ) {
         self.init(
             captureServiceFactory: { captureService },
             meTranscriberFactory: { meTranscriber },
             remoteTranscriberFactory: { remoteTranscriber },
             machTimeProvider: machTimeProvider,
-            clock: clock
+            clock: clock,
+            filter: filter,
+            mergerConfiguration: mergerConfiguration
         )
     }
 
@@ -202,10 +247,12 @@ public actor SessionManager {
         audioWatcherTask?.cancel()
         meSegmentTask?.cancel()
         remoteSegmentTask?.cancel()
+        mergedPumpTask?.cancel()
         captureEventTask?.cancel()
         levelsTask?.cancel()
         meContinuation.finish()
         remoteContinuation.finish()
+        mergedContinuation.finish()
         statesContinuation.finish()
         errorContinuation.finish()
         levelsContinuation.finish()
@@ -292,10 +339,21 @@ public actor SessionManager {
         self.remoteTranscriber = remote
         self.captureService = capture
 
+        // 创建双路片段合并器并启动输出泵送 Task
+        let merger = SegmentMerger(configuration: mergerConfiguration, filter: self.filter, clock: clock)
+        self.segmentMerger = merger
+
+        let mergedContinuation = self.mergedContinuation
+        mergedPumpTask = Task {
+            for await mutation in merger.output {
+                mergedContinuation.yield(mutation)
+            }
+        }
+
         // 启动两路音频转发 Task
         startAudioPumps(capture: capture, me: me, remote: remote)
 
-        // 启动片段输出监听 Task
+        // 启动片段输出监听 Task（同时喂入 SegmentMerger）
         startSegmentListeners(me: me, remote: remote)
 
         // 启动采集事件监听 Task
@@ -376,6 +434,9 @@ public actor SessionManager {
         if let captureToStop {
             await captureToStop.stop()
         }
+        mergedPumpTask?.cancel()
+        mergedPumpTask = nil
+        self.segmentMerger = nil
         self.sessionOrigin = nil
         self.currentRecord = nil
         self.meTranscriber = nil
@@ -411,16 +472,21 @@ public actor SessionManager {
         await meTranscriber?.finish()
         await remoteTranscriber?.finish()
 
-        // 4. 等两路 segments 流结束
+        // 4. 等两路 segments 监听 Task 结束（它们结束时会通知 SegmentMerger trackDidFinish / trackDidFail）
         _ = await meSegmentTask?.result
         _ = await remoteSegmentTask?.result
         meSegmentTask = nil
         remoteSegmentTask = nil
 
-        // 5. 填 endedAt
+        // 5. 等待 SegmentMerger 冲刷完毕后 output 结束，进而 mergedPumpTask 结束
+        _ = await mergedPumpTask?.result
+        mergedPumpTask = nil
+        self.segmentMerger = nil
+
+        // 6. 填 endedAt
         currentRecord?.endedAt = Date()
 
-        // 6. 状态进入 done
+        // 7. 状态进入 done
         transition(to: .done)
         finishContinuations()
     }
@@ -428,6 +494,7 @@ public actor SessionManager {
     private func finishContinuations() {
         meContinuation.finish()
         remoteContinuation.finish()
+        mergedContinuation.finish()
         statesContinuation.finish()
         errorContinuation.finish()
         levelsContinuation.finish()
@@ -471,16 +538,20 @@ public actor SessionManager {
 
     private func startSegmentListeners(me: Transcriber, remote: Transcriber) {
         let meContinuation = self.meContinuation
+        let merger = self.segmentMerger
         meSegmentTask = Task { [weak self] in
             do {
                 for try await segment in me.segments {
                     meContinuation.yield(segment)
+                    await merger?.feed(segment)
                 }
                 meContinuation.finish()
+                await merger?.trackDidFinish(speaker: .me)
             } catch {
                 if let self {
                     await self.handleTranscriberRuntimeError(speaker: .me, error: error)
                 }
+                await merger?.trackDidFail(speaker: .me, error: error)
             }
         }
 
@@ -489,12 +560,15 @@ public actor SessionManager {
             do {
                 for try await segment in remote.segments {
                     remoteContinuation.yield(segment)
+                    await merger?.feed(segment)
                 }
                 remoteContinuation.finish()
+                await merger?.trackDidFinish(speaker: .remote)
             } catch {
                 if let self {
                     await self.handleTranscriberRuntimeError(speaker: .remote, error: error)
                 }
+                await merger?.trackDidFail(speaker: .remote, error: error)
             }
         }
     }

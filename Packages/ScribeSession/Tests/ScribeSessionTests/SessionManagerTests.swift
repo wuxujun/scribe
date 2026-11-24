@@ -604,4 +604,103 @@ final class SessionManagerTests: XCTestCase {
         let doneState = await manager.state
         XCTAssertEqual(doneState, .done)
     }
+
+    /// 验证 SessionManager 集成：用 MockCaptureService + 两个 MockTranscriber 跑完整会话，mergedSegments 有序且完整。
+    func testMergedSegmentsFullSessionIntegration() async throws {
+        let meScript = [
+            Segment(speaker: .me, start: 2.0, end: 3.0, text: "我稍后说的一句", isFinal: true)
+        ]
+        let remoteId = UUID()
+        let remoteScript = [
+            Segment(id: remoteId, speaker: .remote, start: 0.5, end: 1.0, text: "对方先说的草稿", isFinal: false),
+            Segment(id: remoteId, speaker: .remote, start: 0.5, end: 1.2, text: "对方先说的定稿", isFinal: true)
+        ]
+
+        let capture = MockCaptureService(script: [
+            .mic(.silence(frames: 160, hostTime: 101)),
+            .remote(.silence(frames: 160, hostTime: 102))
+        ])
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me), script: meScript)
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote), script: remoteScript)
+
+        let testClock = TestClock()
+        let manager = SessionManager(
+            captureService: capture,
+            meTranscriber: me,
+            remoteTranscriber: remote,
+            clock: testClock
+        )
+
+        let mergedStream = await manager.mergedSegments
+        let consumerTask = Task {
+            try await self.collect(mergedStream)
+        }
+
+        try await manager.start()
+        try await manager.stop()
+
+        let results = try await consumerTask.value
+        XCTAssertEqual(results.count, 3)
+
+        // 1. remote volatile 草稿
+        XCTAssertEqual(results[0].segment?.id, remoteId)
+        XCTAssertEqual(results[0].segment?.text, "对方先说的草稿")
+        XCTAssertFalse(results[0].isFinal)
+
+        // 2. remote final（start=0.5）早于 me final（start=2.0）
+        XCTAssertEqual(results[1].segment?.id, remoteId)
+        XCTAssertEqual(results[1].segment?.text, "对方先说的定稿")
+        XCTAssertTrue(results[1].isFinal)
+        XCTAssertEqual(results[1].segment?.start, 0.5)
+
+        // 3. me final（start=2.0）
+        XCTAssertEqual(results[2].segment?.speaker, .me)
+        XCTAssertEqual(results[2].segment?.text, "我稍后说的一句")
+        XCTAssertTrue(results[2].isFinal)
+        XCTAssertEqual(results[2].segment?.start, 2.0)
+    }
+
+    /// 验证单路转写器出错时，该路转写流虽然中断，但另一路继续合并，最终正常结束。
+    func testMergedSegmentsSingleTranscriberErrorContinues() async throws {
+        let capture = MockCaptureService(script: [
+            .mic(.silence(frames: 160, hostTime: 201)),
+            .remote(.silence(frames: 160, hostTime: 202))
+        ])
+        let me = MockTranscriber(
+            config: ASRConfig(engine: .whisper, speaker: .me)
+        )
+        // remote 正常产出
+        let remoteScript = [
+            Segment(speaker: .remote, start: 1.0, end: 2.0, text: "对方正常片段", isFinal: true)
+        ]
+        let remote = MockTranscriber(
+            config: ASRConfig(engine: .whisper, speaker: .remote),
+            script: remoteScript
+        )
+
+        let manager = SessionManager(
+            captureService: capture,
+            meTranscriber: me,
+            remoteTranscriber: remote
+        )
+
+        let mergedStream = await manager.mergedSegments
+        let consumerTask = Task {
+            try await self.collect(mergedStream) as [MergedSegmentMutation]
+        }
+
+        try await manager.start()
+
+        // 模拟 me 运行期故障
+        me.fail(ScribeError.underlying("me crashed"))
+
+        // 等待错误传播与 remote 产出
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try await manager.stop()
+
+        let results = try await consumerTask.value
+        XCTAssertEqual(results.count, 1)
+        XCTAssertEqual(results[0].segment?.text, "对方正常片段")
+        XCTAssertTrue(results[0].isFinal)
+    }
 }
