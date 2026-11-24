@@ -70,20 +70,55 @@
 
 ```
 你是 Scribe 项目的 Agent-C。
-先阅读仓库根目录 AGENTS.md 与 Scribe-Agent分工文档.md 4.4 节。
+先阅读仓库根目录 AGENTS.md 与 Scribe-Agent分工文档.md 4.4 节,再阅读 Docs/capture-notes.md(采集实测)。
 任务:C-1 SessionManager 状态机
 范围:只修改 Packages/ScribeSession/。
-输入:ScribeCore 中的 SessionState、AudioCaptureService、Transcriber、Segment、ScribeError;测试用 ScribeCoreTesting 的 MockCaptureService、MockTranscriber。
+输入:ScribeCore 中的 SessionState、SessionRecord、AudioCaptureService、Transcriber、Segment、
+AudioLevels、CaptureEvent、PermissionStatus、ScribeError;测试用 ScribeCoreTesting 的
+MockCaptureService、MockTranscriber(含 startError / finishError / fail(_:))。
+不得依赖 ScribeCapture、ScribeASR(具体实现由 App 层注入)。
+
 输出:
-- SessionManager(actor):idle→preparing→recording⇄paused→finishing→done;非法转换抛 ScribeError(或包内定义的转换错误,需在回复中说明)。
-- 通过构造器注入一个 AudioCaptureService 与两个 Transcriber(me / remote),不得引用具体引擎类型。
-- 开始时取一个 sessionOrigin(mach ticks),传给两个转写器的 start(sessionOrigin:)。
-- 每路一个 Task:for await remoteAudio/micAudio → 对应 transcriber.feed;停止时先 stop 采集,再 finish 两个转写器,保证尾句不丢。
-- 对外暴露状态流与两路(或合并前的)Segment 流;合并留给 C-2。
+- SessionManager(actor):idle→preparing→recording⇄paused→finishing→done;非法转换抛错
+  (可在包内定义 SessionError,或使用 ScribeError.underlying,在回复中说明选择)。
+- 构造器注入:一个 AudioCaptureService,以及两个 Transcriber 的工厂(me / remote)。
+  每次会话新建采集与转写实例:三者都是一次性的(stop / finish 后不可重启)。
+- 开始:取 sessionOrigin = mach_absolute_time(),先 start 两个转写器,再 start 采集;
+  任一步失败 → 回滚已启动的部分(stop 采集、finish 转写器),状态回到 idle 并抛出原错误。
+- 每路一个 Task:for await remoteAudio / micAudio → 对应 transcriber.feed(只转发,不做计算)。
+- 对外暴露:状态流、两路 Segment 流(合并留给 C-2)、levels 透传、错误/事件流;
+  当前会话的 SessionRecord(开始时生成,结束时填 endedAt)。
+- 停止:stop 采集 → 等两路转发 Task 结束 → finish 两个转写器 → 等两路 segments 流结束 → done。
+  保证停止前已送入的音频产生的 final 片段全部输出(尾句不丢)。
 - 时间相关逻辑注入 Clock,测试不使用真实 sleep。
-验收:用 Mock 驱动完整生命周期;非法状态转换抛错并有测试;停止时 finish 之前推送的片段全部可收到;转写器运行期出错时状态与错误可观察。
-要求:遵守全局约束;完成后运行 swift build && swift test,并在回复中列出变更文件、验证结果、已知限制。
-需要变更 ScribeCore 时,不要自行修改,提出变更请求并说明原因。
+
+必须处理的异常路径(来自 0-2 / 0-3 实测与实现):
+1. 采集运行中发出 .permissionLost(status) 后会自行 stop(),三个音频流结束,实例不可再用。
+   SessionManager 收到后:finish 两个转写器、保留已产出的片段、SessionRecord 填 endedAt,
+   状态进入 done,并通过错误流抛出 ScribeError.permissionDenied(对应权限)
+   (屏幕录制未授权时 PermissionStatus 为 .notDetermined,统一视为屏幕录制权限缺失)。
+   不要自动重试;新会话需新建采集实例,由 F-3 引导用户授权后再开始。
+2. .deviceChanged 是采集已自动重建成功的通知,只转发给 UI,不改变状态。
+   .error(ScribeError) 为非致命错误,转发即可;若随后音频流结束,按第 1 条的方式收尾。
+3. 转写器 start 失败时,其 segments 流会以同一错误结束;按「开始失败回滚」处理。
+4. 转写器运行期出错时 segments 流以 ScribeError 结束,之后 feed 被丢弃。
+   该路停止产出,另一路继续;通过错误流报告,不中断会话(会话可继续录另一路,
+   由 UI 决定是否停止)。在回复中说明这一选择。
+5. pause:调用采集 pause(采集侧不再输出 buffer 与电平);转写器不 finish。
+   resume 失败(权限或设备丢失)→ 按第 1 条收尾。
+6. 采集上游 buffer 有界(remote 约 30 秒、mic 约 30 秒),转写器内部也有界;
+   SessionManager 不再额外缓冲,转发 Task 不得阻塞。
+
+验收:
+- Mock 驱动完整生命周期:idle→preparing→recording→paused→recording→finishing→done。
+- 非法状态转换抛错并有测试(至少:idle 时 pause、recording 时 start、done 后 resume)。
+- 停止时,finish 之前推送的片段全部可收到。
+- 上面异常路径 1、3、4、5 各至少一个测试(MockCaptureService 推送 .event(.permissionLost(...)) 后 stop;
+  MockTranscriber(startError:) / fail(_:));没有任何测试会挂起(给 for-await 加超时保护)。
+- cd Packages/ScribeSession && swift test 通过;仓库根目录 swift test 通过;
+  python3 .github/scripts/check_testing_deps.py . 通过。
+要求:遵守全局约束;回复中列出变更文件、验证结果、已知限制。
+需要变更 ScribeCore 时(例如需要 MockCaptureService 支持模拟"流结束"),不要自行修改,提出变更请求并说明原因。
 ```
 
 ## D-1 · Agent-D · 存储
@@ -179,4 +214,77 @@
 python3 .github/scripts/check_testing_deps.py . 通过。
 回复:变更文件、验证结果、已知限制。
 需要变更 ScribeCore 时,不要自行修改,提出变更请求并说明原因。
+```
+
+---
+
+## 0-3 修订 · Agent-B · 转写引擎缺陷(2026-11-23)
+
+```
+你是 Scribe 项目的 Agent-B。
+任务:0-3 修订:修复 WhisperEngine / AppleSpeechTranscriber 的缺陷
+范围:只修改 Packages/ScribeASR/。
+背景:0-3 主体完成,18 个测试通过(2 个按设计跳过)。ASRDemo 实测两个引擎都能输出中文:
+- Whisper(tiny):"<|startoftranscript|><|zh|><|transcribe|><|0.00|>欢迎使用于音转文字应用<|2.40|><|endoftext|>"
+- AppleSpeech:11 条 volatile 后 1 条 final,"欢迎使用语音拽文字应用",id 稳定
+以下问题需要修复后才能验收。
+
+必须修复:
+1. Whisper 输出包含特殊 token。DecodingOptions 设置 skipSpecialTokens = true(字段名以所用
+   WhisperKit 1.1.x 源码为准),并在写入 Segment.text 前兜底去除形如 <|...|> 的 token。
+   加测试:后端返回含特殊 token 的文本时,Segment.text 只剩正文。
+2. start 失败后流不会结束。两个引擎都先标记 isStarted,再做语言检查/模型加载;失败抛错后
+   segments 流永不结束,finish() 也直接返回,消费者(C-1)会永久挂起。
+   修复:start 抛错前以同一个 ScribeError 结束 segments 流(finish(throwing:)),并把状态置为已结束;
+   之后 feed 被忽略、finish 立即返回。加测试:start 失败后 for try await segments 会抛出该错误。
+3. Whisper 运行期错误后继续堆积。transcribeChunk 抛错后处理循环退出,但内部 buffer 流未关闭,
+   之后 feed 进来的数据无限堆积。修复:出错时关闭 buffer 流并标记已结束,后续 feed 直接丢弃。
+   加测试:出错后 feed 不再入队(可通过可观测计数或注入验证)。
+4. 内部流无上限(违反分工文档 §2 第 5 条)。两个引擎内部的 TimedBuffer 流、Apple 的
+   AnalyzerInput 流改为 .bufferingNewest(n),约 30 秒音频(上限可在 init 中配置,给出默认值),
+   丢弃时用 os.Logger 限频记录。segments 输出流可以保持无界(数据量小且不能丢),
+   但要在文档注释中写明理由。
+
+建议修复:
+5. WhisperKitConfig 的 verbose 改为 false、logLevel 降到 .error 或 .none,避免转写文本进入日志
+   (AGENTS.md 第 1 节第 10 条)。
+6. AudioConverter.convert 每个 buffer 新建 AVAudioConverter,输入非 16 kHz 时会在 buffer 边界
+   丢失重采样状态。改为每个引擎实例复用一个转换器(按输入格式缓存,格式变化时重建)。
+7. isLocaleSupported 只要语言码相同就算支持,zh-TW 会被当成 zh-CN。改为优先精确匹配
+   (语言 + 地区/文字),必要时再按语言回退,并在文档注释写明规则。
+8. 补齐所有 public 声明的文档注释(WhisperTranscribing、WhisperKitBackend、config、modelName、
+   modelFolder、timeConverter、AppleSpeechRunnerProtocol 等)。
+
+不在本次范围(后续任务处理,不要现在做):滑动窗口与重叠去重(B-2)、Whisper 的 volatile 输出(B-3)、
+简繁统一(B-4)、热词(B-5)、识别准确率(0-4)。
+
+验收:
+- cd Packages/ScribeASR && swift test 全部通过(允许按设计跳过的 live 测试)
+- swift run ASRDemo --whisper-only 输出的文本不含 <|...|>
+- swift run ASRDemo --apple-only 仍有 volatile → final 且 id 稳定
+- 仓库根目录 swift test 通过;python3 .github/scripts/check_testing_deps.py . 通过
+回复:变更文件、验证结果(附两段 demo 输出)、已知限制。
+需要变更 ScribeCore 时,不要自行修改,提出变更请求并说明原因。
+```
+
+---
+
+## C-1 后续 · Agent-C · 小改进(可与 C-2 一起做,2026-11-24)
+
+```
+你是 Scribe 项目的 Agent-C。范围:只修改 Packages/ScribeSession/。
+C-1 已验收(12 测试)。以下改进不阻塞,建议在开始 C-2 前顺手完成:
+1. 在 SessionManager 的文档注释写明:一个实例只服务一次会话;done 后所有对外流已结束,
+   不能再 start;App 每次录制新建 SessionManager。工厂的作用是「启动失败回到 idle 后重试」时
+   取得新的采集/转写实例。
+2. init(captureService:meTranscriber:remoteTranscriber:) 与 init(captureService:...Factory:)
+   传入的是固定实例:启动失败回滚会 stop/finish 它们,之后重试必然失败。在文档注释中注明
+   「仅适合单次尝试与测试」,生产代码使用全工厂版 init。
+3. clock 参数目前未使用。C-2 的乱序容忍窗口需要它;若 C-2 不在 SessionManager 内使用,
+   删除该参数,避免误导。
+4. meSegments / remoteSegments 使用 .unbounded:在文档注释写明理由(片段数据量小且不能丢,
+   消费方为 UI 与存储,必须持续消费)。
+5. errors 流的元素类型是 Error,其中混有 SessionError 与 ScribeError。在文档注释列出可能出现的
+   错误类型;如希望统一为 ScribeError,提出变更请求而不是自行修改 ScribeCore。
+验收:swift test 通过;不改变现有行为。
 ```

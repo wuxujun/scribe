@@ -70,3 +70,5 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 | 0-1.2 | 新增 `AudioLevels` 与 `AudioCaptureService.levels`（两路 RMS 电平流，供 F-1）；新增 `SessionRecord`（对应 sessions 表，供 D-1/F-4）；`MockCaptureService` 支持 `.levels` 脚本步骤。**破坏性变更**：实现 `AudioCaptureService` 的类型须新增 `levels`。 |
 | 0-1.3 | CI 新增 `ScribeCoreTesting` 依赖检查（`.github/scripts/check_testing_deps.py`）：只允许 `.testTarget` 依赖；源码中只允许 `Tests/` 目录或 `#if DEBUG` 包裹的 Preview 文件（`Preview Content/` 或 `*Previews.swift`）import。 |
 | 0-2 验收 | `ScreenCaptureKitCapture` 通过(35 测试),收录 `Docs/capture-notes.md`;缓冲策略修订完成(39 测试):`remoteAudio` 1500 / `micAudio` 3000 / `events` 64,`.bufferingNewest`,可配置;设备重建后重置重采样器。**0-2 关闭。** |
+| 0-3 验收 | WhisperEngine + AppleSpeechTranscriber 通过(23 测试,2 个 live 测试按设计跳过);修订完成:特殊 token 过滤、start 失败结束流、运行期错误关闭输入、内部流有界、WhisperKit 日志降级、转换器复用、locale 精确匹配。待 Apple 引擎修订后实测确认。**0-3 关闭。** |
+| C-1 验收 | `SessionManager`(actor)通过(12 测试),覆盖完整生命周期、非法转换、尾句不丢、异常路径 1/3/4/5、设备事件转发。约定:一个 SessionManager 只服务一次会话(done 后对外流全部结束),App 每次录制新建实例。**C-1 关闭。** 后续小改进:见 agent-prompts.md「C-1 后续」。 |
