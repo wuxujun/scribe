@@ -88,3 +88,4 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 | E-2 验收 | TranscriptFormatter / Chunker / RobustJSONParser / MeetingPostProcessor(摘要 map-reduce、待办带来源时间戳、逐片段翻译 id 对应)、版本化 Prompts、进度与取消。**E-2 关闭。** |
 | F-3 验收 | 权限引导窗口与 ViewModel(三种状态、自动刷新、缺权限自动弹出)。**F-3 关闭(真机手测待补)。** |
 | F-2 验收 | NSPanel 字幕窗(非激活、跨 Space、全屏辅助、点击穿透、透明度、位置持久化);接入 ASRFactory 与 SessionRecorder(Application Support/Scribe/scribe.sqlite);Preview 改用 PreviewStubs。App 共 27 测试。**F-2 关闭(真机手测待补)。** |
+| E-3 验收 | `TranscriptCleaner`(本地规则 `LocalDisfluencyCleaner` 与 LLM 两种模式,默认关闭)、`CleaningSafetyGuard`(编辑距离 > 30%、数字 / 英文变化、长度异常 → 回退原文)、`CleanedSegment` 同时保留原文与清理结果,不修改 `Segment`;22 组对照样例。ScribeAI 共 82 测试。**E-3 关闭。** 后续:本地规则的疑问句判定过宽(见 agent-prompts.md「E-3 后续」)。 |
