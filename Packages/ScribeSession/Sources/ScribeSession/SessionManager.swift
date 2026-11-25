@@ -68,9 +68,12 @@ public actor SessionManager {
     /// - 缓冲策略：使用 `.unbounded`。因为转写片段数据量小且不可丢失，消费方为 UI 与存储，必须持续消费。
     public let remoteSegments: AsyncThrowingStream<Segment, Error>
 
-    /// 双路合并后的片段变更流（有序，由内部 `SegmentMerger` 驱动）。
+    /// 双路合并后的片段变更流（有序，由内部 `SegmentMerger` 与 `CrosstalkFilter` 驱动）。
     /// - 元素类型为 `MergedSegmentMutation`（包含 `.upsert` 与 `.remove`），已按时间戳 `(start, speaker, id)` 排序输出，
-    ///   处理了 volatile 草稿原位替换、单路沉默超时释放、迟到片段保全与双路结束冲刷。
+    ///   处理了 volatile 草稿原位替换、外放串音回声去重与撤销、单路沉默超时释放、迟到片段保全与双路结束冲刷。
+    /// - 缓冲策略：使用 `.unbounded`。由于转写引擎（特别是 Apple SpeechAnalyzer）在输出 volatile 草稿时频率极高（几乎逐字推送），
+    ///   且 final 片段作为核心业务数据绝不可丢失，若使用有界丢弃缓冲可能导致关键 final 丢失或草稿更新顺序错乱。
+    ///   因此采用无界流设计，消费方（如 App UI 与 SessionRecorder）必须持续消费该流；UI 层在收到变更后应按 `id` 原位快速更新草稿展示，避免在消费侧造成积压。
     public let mergedSegments: AsyncStream<MergedSegmentMutation>
 
     /// 两路音频 RMS 电平流（透传自采集服务）。
@@ -119,22 +122,36 @@ public actor SessionManager {
     private var captureEventTask: Task<Void, Never>?
     private var levelsTask: Task<Void, Never>?
 
+    /// 串音去重过滤器（若使用的为 CrosstalkFilter 则返回，否则为 nil）。
+    public var crosstalkFilter: CrosstalkFilter? {
+        filter as? CrosstalkFilter
+    }
+
+    /// 串音去重已丢弃片段计数。
+    public var crosstalkDroppedCount: Int {
+        get async {
+            await crosstalkFilter?.droppedCount ?? 0
+        }
+    }
+
     /// 使用采集工厂与两个转写器工厂创建会话管理器。
     /// - Parameters:
     ///   - captureServiceFactory: 采集服务工厂。
     ///   - meTranscriberFactory: 我方（麦克风）转写器工厂。
     ///   - remoteTranscriberFactory: 对方（系统声音）转写器工厂。
     ///   - machTimeProvider: mach ticks 提供者，默认 `mach_absolute_time()`。
-    ///   - clock: 时间逻辑时钟，默认 `ContinuousClock()`；传入内部 `SegmentMerger` 用于水位线、单路沉默与最大停留计算。
-    ///   - filter: 合并片段过滤器（供 C-3 串音去重等后处理逻辑注入，默认直通）。
-    ///   - mergerConfiguration: 片段合并器配置，默认 1.5 秒容忍窗口、5.0 秒最大滞留。
+    ///   - clock: 时间逻辑时钟，默认 `ContinuousClock()`；传入内部 `SegmentMerger` 与 `CrosstalkFilter`。
+    ///   - crosstalkConfiguration: 串音去重过滤器配置，默认启用（戴耳机时可通过设置关闭）。
+    ///   - filter: 自定义合并片段过滤器；若提供则使用该过滤器，否则默认使用基于 `crosstalkConfiguration` 与 `clock` 构建的 `CrosstalkFilter`。
+    ///   - mergerConfiguration: 片段合并器配置，默认 1.5 秒容忍窗口、4.0 秒沉默超时、5.0 秒最大滞留。
     public init(
         captureServiceFactory: @escaping CaptureServiceFactory,
         meTranscriberFactory: @escaping TranscriberFactory,
         remoteTranscriberFactory: @escaping TranscriberFactory,
         machTimeProvider: @escaping MachTimeProvider = { mach_absolute_time() },
         clock: any Clock<Duration> = ContinuousClock(),
-        filter: any MergedSegmentFilter = PassthroughSegmentFilter(),
+        crosstalkConfiguration: CrosstalkFilterConfiguration = .init(),
+        filter: (any MergedSegmentFilter)? = nil,
         mergerConfiguration: SegmentMergerConfiguration = .init()
     ) {
         self.captureServiceFactory = captureServiceFactory
@@ -142,7 +159,7 @@ public actor SessionManager {
         self.remoteTranscriberFactory = remoteTranscriberFactory
         self.machTimeProvider = machTimeProvider
         self.clock = clock
-        self.filter = filter
+        self.filter = filter ?? CrosstalkFilter(configuration: crosstalkConfiguration, clock: clock)
         self.mergerConfiguration = mergerConfiguration
 
         (self.states, self.statesContinuation) = AsyncStream.makeStream(
@@ -187,7 +204,8 @@ public actor SessionManager {
     ///   - remoteTranscriberFactory: 对方（系统声音）转写器工厂。
     ///   - machTimeProvider: mach ticks 提供者，默认 `mach_absolute_time()`。
     ///   - clock: 时间逻辑时钟，默认 `ContinuousClock()`。
-    ///   - filter: 合并片段过滤器，默认直通。
+    ///   - crosstalkConfiguration: 串音去重过滤器配置。
+    ///   - filter: 自定义合并片段过滤器。
     ///   - mergerConfiguration: 片段合并器配置。
     public init(
         captureService: AudioCaptureService,
@@ -195,7 +213,8 @@ public actor SessionManager {
         remoteTranscriberFactory: @escaping TranscriberFactory,
         machTimeProvider: @escaping MachTimeProvider = { mach_absolute_time() },
         clock: any Clock<Duration> = ContinuousClock(),
-        filter: any MergedSegmentFilter = PassthroughSegmentFilter(),
+        crosstalkConfiguration: CrosstalkFilterConfiguration = .init(),
+        filter: (any MergedSegmentFilter)? = nil,
         mergerConfiguration: SegmentMergerConfiguration = .init()
     ) {
         self.init(
@@ -204,6 +223,7 @@ public actor SessionManager {
             remoteTranscriberFactory: remoteTranscriberFactory,
             machTimeProvider: machTimeProvider,
             clock: clock,
+            crosstalkConfiguration: crosstalkConfiguration,
             filter: filter,
             mergerConfiguration: mergerConfiguration
         )
@@ -217,7 +237,8 @@ public actor SessionManager {
     ///   - remoteTranscriber: 对方转写器。
     ///   - machTimeProvider: mach ticks 提供者，默认 `mach_absolute_time()`。
     ///   - clock: 时间逻辑时钟，默认 `ContinuousClock()`。
-    ///   - filter: 合并片段过滤器，默认直通。
+    ///   - crosstalkConfiguration: 串音去重过滤器配置。
+    ///   - filter: 自定义合并片段过滤器。
     ///   - mergerConfiguration: 片段合并器配置。
     public init(
         captureService: AudioCaptureService,
@@ -225,7 +246,8 @@ public actor SessionManager {
         remoteTranscriber: Transcriber,
         machTimeProvider: @escaping MachTimeProvider = { mach_absolute_time() },
         clock: any Clock<Duration> = ContinuousClock(),
-        filter: any MergedSegmentFilter = PassthroughSegmentFilter(),
+        crosstalkConfiguration: CrosstalkFilterConfiguration = .init(),
+        filter: (any MergedSegmentFilter)? = nil,
         mergerConfiguration: SegmentMergerConfiguration = .init()
     ) {
         self.init(
@@ -234,6 +256,7 @@ public actor SessionManager {
             remoteTranscriberFactory: { remoteTranscriber },
             machTimeProvider: machTimeProvider,
             clock: clock,
+            crosstalkConfiguration: crosstalkConfiguration,
             filter: filter,
             mergerConfiguration: mergerConfiguration
         )
@@ -447,11 +470,11 @@ public actor SessionManager {
 
     /// 统一收尾流程（正常停止、权限丢失、恢复失败、底层音频流结束）。
     private func performTeardown(error: Error?) async {
-        guard state == .recording || state == .paused else { return }
-        if let error {
+        if let error, self.lastError == nil {
             self.lastError = error
             self.errorContinuation.yield(error)
         }
+        guard state == .recording || state == .paused else { return }
         transition(to: .finishing)
 
         audioWatcherTask?.cancel()

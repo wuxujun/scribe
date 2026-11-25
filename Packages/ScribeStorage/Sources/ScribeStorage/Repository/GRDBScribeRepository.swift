@@ -1,6 +1,9 @@
 import Foundation
 import GRDB
+import OSLog
 import ScribeCore
+
+private let logger = Logger(subsystem: "com.scribe.storage", category: "GRDBScribeRepository")
 
 /// 基于 GRDB 实现的 Scribe 数据库仓储。
 public final class GRDBScribeRepository: ScribeRepository {
@@ -175,8 +178,9 @@ public final class GRDBScribeRepository: ScribeRepository {
         }
     }
 
-    // MARK: - ValueObservation
+    // MARK: - ValueObservation (GRDB Specific)
 
+    /// 观察所有会话变化（GRDB 原生 AsyncValueObservation）。
     public func observeAllSessions() -> AsyncValueObservation<[SessionRecord]> {
         ValueObservation.tracking { db in
             try SessionRecord
@@ -185,24 +189,7 @@ public final class GRDBScribeRepository: ScribeRepository {
         }.values(in: database)
     }
 
-    public func observeSessionsStream() -> AsyncStream<[SessionRecord]> {
-        AsyncStream { continuation in
-            let observation = observeAllSessions()
-            let task = Task {
-                do {
-                    for try await sessions in observation {
-                        continuation.yield(sessions)
-                    }
-                } catch {
-                    continuation.finish()
-                }
-            }
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
-        }
-    }
-
+    /// 观察指定会话的片段变化（GRDB 原生 AsyncValueObservation）。
     public func observeSegments(forSession sessionId: UUID) -> AsyncValueObservation<[Segment]> {
         ValueObservation.tracking { db in
             let stored = try StoredSegment
@@ -213,8 +200,29 @@ public final class GRDBScribeRepository: ScribeRepository {
         }.values(in: database)
     }
 
+    // MARK: - Observation Streams (ScribeRepository)
+
+    public func observeSessionsStream() -> AsyncStream<[SessionRecord]> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let observation = observeAllSessions()
+            let task = Task {
+                do {
+                    for try await sessions in observation {
+                        continuation.yield(sessions)
+                    }
+                } catch {
+                    logger.error("Failed observing sessions: \(error.localizedDescription, privacy: .public)")
+                    continuation.finish()
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
     public func observeSegmentsStream(forSession sessionId: UUID) -> AsyncStream<[Segment]> {
-        AsyncStream { continuation in
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let observation = observeSegments(forSession: sessionId)
             let task = Task {
                 do {
@@ -222,12 +230,94 @@ public final class GRDBScribeRepository: ScribeRepository {
                         continuation.yield(segments)
                     }
                 } catch {
+                    logger.error("Failed observing segments for session \(sessionId.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
                     continuation.finish()
                 }
             }
             continuation.onTermination = { _ in
                 task.cancel()
             }
+        }
+    }
+
+    // MARK: - Async Operations (Off Main Thread)
+
+    public func insertSessionAsync(_ session: SessionRecord) async throws {
+        try await database.write { db in
+            try session.insert(db)
+        }
+    }
+
+    public func updateSessionAsync(_ session: SessionRecord) async throws {
+        try await database.write { db in
+            try session.update(db)
+        }
+    }
+
+    public func saveSessionAsync(_ session: SessionRecord) async throws {
+        try await database.write { db in
+            try session.save(db)
+        }
+    }
+
+    public func deleteSessionAsync(id: UUID) async throws {
+        try await database.write { db in
+            _ = try SessionRecord.deleteOne(db, key: id.uuidString)
+        }
+    }
+
+    public func fetchSessionAsync(id: UUID) async throws -> SessionRecord? {
+        try await database.read { db in
+            try SessionRecord.fetchOne(db, key: id.uuidString)
+        }
+    }
+
+    public func fetchAllSessionsAsync() async throws -> [SessionRecord] {
+        try await database.read { db in
+            try SessionRecord
+                .order(SessionRecord.Columns.startedAt.desc)
+                .fetchAll(db)
+        }
+    }
+
+    public func saveSegmentAsync(_ segment: Segment, forSession sessionId: UUID) async throws {
+        guard segment.isFinal else {
+            throw StorageError.nonFinalSegmentRejected(segment.id)
+        }
+        try await database.write { db in
+            let stored = StoredSegment(sessionId: sessionId, segment: segment)
+            try stored.save(db)
+        }
+    }
+
+    public func saveSegmentsAsync(_ segments: [Segment], forSession sessionId: UUID) async throws {
+        for segment in segments {
+            guard segment.isFinal else {
+                throw StorageError.nonFinalSegmentRejected(segment.id)
+            }
+        }
+
+        try await database.write { db in
+            for segment in segments {
+                let stored = StoredSegment(sessionId: sessionId, segment: segment)
+                try stored.save(db)
+            }
+        }
+    }
+
+    public func deleteSegmentAsync(id: UUID) async throws {
+        try await database.write { db in
+            _ = try StoredSegment.deleteOne(db, key: id.uuidString)
+        }
+    }
+
+    public func fetchSegmentsAsync(forSession sessionId: UUID) async throws -> [Segment] {
+        try await database.read { db in
+            let stored = try StoredSegment
+                .filter(StoredSegment.Columns.sessionId == sessionId.uuidString)
+                .order(StoredSegment.Columns.start.asc)
+                .fetchAll(db)
+            return stored.map(\.asSegment)
         }
     }
 }

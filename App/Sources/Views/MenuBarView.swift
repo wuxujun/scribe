@@ -16,7 +16,7 @@ public struct MenuBarView: View {
 
             if let permissionKind = model.permissionAlertKind {
                 PermissionsBannerView(kind: permissionKind) {
-                    model.openSystemSettings()
+                    model.showPermissionsGuide()
                 }
             }
 
@@ -45,6 +45,11 @@ public struct MenuBarView: View {
 
             // 最近合并片段预览
             recentSegmentsSection
+
+            Divider()
+
+            // 悬浮字幕窗控制项
+            subtitleControlsSection
 
             Divider()
 
@@ -123,6 +128,74 @@ public struct MenuBarView: View {
                 .frame(maxHeight: 180)
             }
         }
+    }
+
+    private var subtitleControlsSection: some View {
+        @Bindable var subtitleVM = model.subtitleViewModel
+
+        return VStack(spacing: 8) {
+            HStack {
+                Label(NSLocalizedString("悬浮字幕窗", comment: ""), systemImage: "captions.bubble")
+                    .font(.caption.bold())
+                    .foregroundColor(.secondary)
+
+                Spacer()
+
+                Button(action: {
+                    model.subtitleViewModel.toggleVisibility()
+                }) {
+                    Text(model.subtitleViewModel.isVisible ? NSLocalizedString("隐藏", comment: "") : NSLocalizedString("显示", comment: ""))
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            // 点击穿透状态与恢复入口
+            if model.subtitleViewModel.isClickThrough {
+                Button(action: {
+                    model.subtitleViewModel.isClickThrough = false
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hand.tap.fill")
+                        Text(NSLocalizedString("恢复字幕窗交互 (当前点击穿透中)", comment: ""))
+                    }
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .controlSize(.small)
+            } else {
+                HStack {
+                    Toggle(isOn: $subtitleVM.isClickThrough) {
+                        Text(NSLocalizedString("开启点击穿透（忽略鼠标）", comment: ""))
+                            .font(.caption)
+                    }
+                    .toggleStyle(.checkbox)
+
+                    Spacer()
+                }
+            }
+
+            // 透明度调节滑动条
+            HStack(spacing: 8) {
+                Text(NSLocalizedString("透明度", comment: ""))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                Slider(value: $subtitleVM.opacity, in: 0.2...1.0)
+                    .controlSize(.mini)
+                Text("\(Int(model.subtitleViewModel.opacity * 100))%")
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                    .frame(width: 36, alignment: .trailing)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.35))
+        )
     }
 
     private var footerSection: some View {

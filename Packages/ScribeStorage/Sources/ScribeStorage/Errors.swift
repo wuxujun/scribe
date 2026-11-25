@@ -1,7 +1,7 @@
 import Foundation
 
 /// Scribe 存储层相关错误定义。
-public enum StorageError: Error, LocalizedError, Equatable {
+public enum StorageError: Error, LocalizedError, Equatable, Sendable {
     /// 拒绝保存非 final 片段（Storage 仅保存 isFinal == true 的片段）。
     case nonFinalSegmentRejected(UUID)
     /// 未找到指定的会话。

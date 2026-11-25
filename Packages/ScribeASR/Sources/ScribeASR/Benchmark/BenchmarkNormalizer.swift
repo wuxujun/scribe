@@ -1,0 +1,110 @@
+import Foundation
+
+/// 评测文本归一化工具。
+///
+/// 遵循 0-4 评测要求：
+/// 1. 简繁统一（使用 ChineseScriptNormalizer 将繁体中文港台异体字转为简体）；
+/// 2. 全角转半角（全角英文字母、数字转为 ASCII 标准字符）；
+/// 3. 英文小写化；
+/// 4. 去除所有标点符号与特殊符号（涵盖中英文标点、CJK 符号等）；
+/// 5. 去除所有空白字符（空格、Tab、换行、零宽字符等）。
+public enum BenchmarkNormalizer: Sendable {
+    /// 对输入文本执行全流程归一化。
+    /// - Parameters:
+    ///   - text: 输入文本。
+    ///   - scriptNormalizer: 简繁规范化器（默认 ChineseScriptNormalizer.shared）。
+    /// - Returns: 归一化后的连续字符文本。
+    public static func normalize(
+        _ text: String,
+        scriptNormalizer: any ChineseScriptNormalizing = ChineseScriptNormalizer.shared
+    ) -> String {
+        guard !text.isEmpty else { return "" }
+
+        // 1. 简繁统一（繁体 -> 简体）
+        let simplified = scriptNormalizer.normalize(text)
+
+        // 2. 遍历字符，处理全角转半角、过滤空白与标点、英文小写
+        var result = ""
+        result.reserveCapacity(simplified.count)
+
+        for scalar in simplified.unicodeScalars {
+            var val = scalar.value
+
+            // 全角大写字母 0xFF21-0xFF3A (Ａ-Ｚ) -> 半角 0x0041-0x005A (A-Z)
+            if val >= 0xFF21 && val <= 0xFF3A {
+                val = val - 0xFF21 + 0x0041
+            }
+            // 全角小写字母 0xFF41-0xFF5A (ａ-ｚ) -> 半角 0x0061-0x007A (a-z)
+            else if val >= 0xFF41 && val <= 0xFF5A {
+                val = val - 0xFF41 + 0x0061
+            }
+            // 全角数字 0xFF10-0xFF19 (０-９) -> 半角 0x0030-0x0039 (0-9)
+            else if val >= 0xFF10 && val <= 0xFF19 {
+                val = val - 0xFF10 + 0x0030
+            }
+
+            guard let convertedScalar = UnicodeScalar(val) else { continue }
+            let char = Character(convertedScalar)
+
+            // 过滤空白字符（空格、制表符、换行、回车、全角空格、零宽字符）
+            if char.isWhitespace || char.isNewline || isZeroWidthOrSpace(convertedScalar) {
+                continue
+            }
+
+            // 过滤标点符号与特殊字符
+            if isPunctuationOrSymbol(char, scalar: convertedScalar) {
+                continue
+            }
+
+            // 英文转小写并追加
+            for lowerChar in char.lowercased() {
+                result.append(lowerChar)
+            }
+        }
+
+        return result
+    }
+
+    /// 判断是否为零宽字符或全角/特殊空白
+    private static func isZeroWidthOrSpace(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        // 0x3000: 全角空格 IDEOGRAPHIC SPACE
+        // 0x200B: ZERO WIDTH SPACE
+        // 0x200C: ZERO WIDTH NON-JOINER
+        // 0x200D: ZERO WIDTH JOINER
+        // 0xFEFF: ZERO WIDTH NO-BREAK SPACE
+        return v == 0x3000 || v == 0x200B || v == 0x200C || v == 0x200D || v == 0xFEFF || v == 0x00A0
+    }
+
+    /// 判断字符是否为中英文标点或特殊符号
+    private static func isPunctuationOrSymbol(_ char: Character, scalar: UnicodeScalar) -> Bool {
+        if char.isPunctuation || char.isSymbol || char.isMathSymbol {
+            return true
+        }
+
+        let v = scalar.value
+        // CJK 标点符号集 (0x3000 - 0x303F)
+        if v >= 0x3000 && v <= 0x303F {
+            return true
+        }
+        // 全角半角符号集 (0xFF00 - 0xFFEF) 中除去已被转换为数字字母的部分
+        if (v >= 0xFF01 && v <= 0xFF0F) ||
+           (v >= 0xFF1A && v <= 0xFF20) ||
+           (v >= 0xFF3B && v <= 0xFF40) ||
+           (v >= 0xFF5B && v <= 0xFF65) ||
+           (v >= 0xFFE0 && v <= 0xFFEE) {
+            return true
+        }
+        // 中文常见扩展标点：省略号、破折号、引号等
+        // 0x2010 - 0x2027 (Hyphens, Dashes, Quotes, Ellipsis)
+        if v >= 0x2010 && v <= 0x2027 {
+            return true
+        }
+        // 0x2030 - 0x205E (General Punctuation)
+        if v >= 0x2030 && v <= 0x205E {
+            return true
+        }
+
+        return false
+    }
+}

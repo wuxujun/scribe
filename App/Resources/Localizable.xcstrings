@@ -1,35 +1,145 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
-    "开始录制" : {
+    "悬浮字幕窗" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "开始录制"
+            "value" : "悬浮字幕窗"
           }
         }
       }
     },
-    "暂停" : {
+    "恢复字幕窗交互 (当前点击穿透中)" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂停"
+            "value" : "恢复字幕窗交互 (当前点击穿透中)"
           }
         }
       }
     },
-    "继续" : {
+    "开启点击穿透（忽略鼠标）" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "继续"
+            "value" : "开启点击穿透（忽略鼠标）"
+          }
+        }
+      }
+    },
+    "透明度" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "透明度"
+          }
+        }
+      }
+    },
+    "Scribe 字幕" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scribe 字幕"
+          }
+        }
+      }
+    },
+    "等待语音转写输入..." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待语音转写输入..."
+          }
+        }
+      }
+    },
+    "Scribe 权限引导" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scribe 权限引导"
+          }
+        }
+      }
+    },
+    "Scribe 是一款纯离线的 Mac 实时语音转文字应用。为了在本地捕获系统声音与麦克风音频，需要以下两项系统权限。所有数据仅在您的 Mac 本地处理，绝不上传到任何服务器。" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scribe 是一款纯离线的 Mac 实时语音转文字应用。为了在本地捕获系统声音与麦克风音频，需要以下两项系统权限。所有数据仅在您的 Mac 本地处理，绝不上传到任何服务器。"
+          }
+        }
+      }
+    },
+    "Scribe 需要屏幕录制与系统音频捕获权限，以便实时转写会议对方的声音。" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scribe 需要屏幕录制与系统音频捕获权限，以便实时转写会议对方的声音。"
+          }
+        }
+      }
+    },
+    "Scribe 需要麦克风权限，以便实时转写您的发言声音。" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scribe 需要麦克风权限，以便实时转写您的发言声音。"
+          }
+        }
+      }
+    },
+    "关闭" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
+          }
+        }
+      }
+    },
+    "受系统限制" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "受系统限制"
+          }
+        }
+      }
+    },
+    "受系统策略限制，需管理员解除限制" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "受系统策略限制，需管理员解除限制"
           }
         }
       }
@@ -45,17 +155,6 @@
         }
       }
     },
-    "空闲" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "空闲"
-          }
-        }
-      }
-    },
     "准备中" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -67,35 +166,13 @@
         }
       }
     },
-    "录制中" : {
+    "刷新状态" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "录制中"
-          }
-        }
-      }
-    },
-    "已暂停" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已暂停"
-          }
-        }
-      }
-    },
-    "结束中" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "结束中"
+            "value" : "刷新状态"
           }
         }
       }
@@ -111,35 +188,101 @@
         }
       }
     },
-    "麦克风 (我)" : {
+    "已拒绝" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "麦克风 (我)"
+            "value" : "已拒绝"
           }
         }
       }
     },
-    "系统声音 (对方)" : {
+    "已授权" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "系统声音 (对方)"
+            "value" : "已授权"
           }
         }
       }
     },
-    "实时转写预览" : {
+    "已暂停" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "实时转写预览"
+            "value" : "已暂停"
+          }
+        }
+      }
+    },
+    "开始使用" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开始使用"
+          }
+        }
+      }
+    },
+    "开始录制" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开始录制"
+          }
+        }
+      }
+    },
+    "打开权限引导" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开权限引导"
+          }
+        }
+      }
+    },
+    "打开系统设置" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开系统设置"
+          }
+        }
+      }
+    },
+    "所有必要权限均已授权！您可以开始使用 Scribe 进行实时转写。" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有必要权限均已授权！您可以开始使用 Scribe 进行实时转写。"
+          }
+        }
+      }
+    },
+    "提示：在 macOS 系统设置中授权屏幕录制后，系统可能需要重启应用才能完全生效。" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提示：在 macOS 系统设置中授权屏幕录制后，系统可能需要重启应用才能完全生效。"
           }
         }
       }
@@ -155,6 +298,72 @@
         }
       }
     },
+    "暂停" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂停"
+          }
+        }
+      }
+    },
+    "未授权" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未授权"
+          }
+        }
+      }
+    },
+    "欢迎使用 Scribe" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "欢迎使用 Scribe"
+          }
+        }
+      }
+    },
+    "求授权" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请求授权"
+          }
+        }
+      }
+    },
+    "请求授权" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请求授权"
+          }
+        }
+      }
+    },
+    "屏幕与系统音频录制" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "屏幕与系统音频录制"
+          }
+        }
+      }
+    },
     "实时" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -162,6 +371,127 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "实时"
+          }
+        }
+      }
+    },
+    "实时转写预览" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实时转写预览"
+          }
+        }
+      }
+    },
+    "结束中" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "结束中"
+          }
+        }
+      }
+    },
+    "继续" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继续"
+          }
+        }
+      }
+    },
+    "系统声音 (对方)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系统声音 (对方)"
+          }
+        }
+      }
+    },
+    "系统声音转写已停止，麦克风继续" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系统声音转写已停止，麦克风继续"
+          }
+        }
+      }
+    },
+    "用于捕获系统声音（对方发言）。Scribe 仅在本地分析音频流以生成文字，不会记录或保存您的屏幕画面，亦不会上传任何数据。" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于捕获系统声音（对方发言）。Scribe 仅在本地分析音频流以生成文字，不会记录或保存您的屏幕画面，亦不会上传任何数据。"
+          }
+        }
+      }
+    },
+    "用于捕获您的说话声音以生成文字。所有音频仅在本地进行语音识别，严格保护您的隐私，绝不上传。" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于捕获您的说话声音以生成文字。所有音频仅在本地进行语音识别，严格保护您的隐私，绝不上传。"
+          }
+        }
+      }
+    },
+    "空闲" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "空闲"
+          }
+        }
+      }
+    },
+    "退出 Scribe" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出 Scribe"
+          }
+        }
+      }
+    },
+    "重新启动 Scribe" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新启动 Scribe"
+          }
+        }
+      }
+    },
+    "录制中" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "录制中"
           }
         }
       }
@@ -188,13 +518,24 @@
         }
       }
     },
-    "打开系统设置" : {
+    "麦克风" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开系统设置"
+            "value" : "麦克风"
+          }
+        }
+      }
+    },
+    "麦克风 (我)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "麦克风 (我)"
           }
         }
       }
@@ -206,28 +547,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "麦克风转写已停止，系统声音继续"
-          }
-        }
-      }
-    },
-    "系统声音转写已停止，麦克风继续" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "系统声音转写已停止，麦克风继续"
-          }
-        }
-      }
-    },
-    "退出 Scribe" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "退出 Scribe"
           }
         }
       }

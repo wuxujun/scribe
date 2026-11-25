@@ -109,10 +109,19 @@ struct ASRDemoMain {
                 engine: .whisper,
                 speaker: .remote
             )
+            // ASRDemo 为离线音频文件测试；开启 enableInterimResults 验证 volatile 与 final 两类输出
+            let audioDuration = Double(pcmBuffer.frameLength) / pcmBuffer.format.sampleRate
+            let whisperOptions = WhisperEngineOptions(
+                backlogDropThreshold: max(15.0, audioDuration + 10.0),
+                enableInterimResults: true,
+                interimInterval: 0.8,
+                minInterimAudioDuration: 0.5
+            )
             let whisperEngine = WhisperEngine(
                 config: whisperConfig,
                 modelName: whisperFolder != nil ? nil : whisperModel,
-                modelFolder: whisperFolder
+                modelFolder: whisperFolder,
+                options: whisperOptions
             )
             do {
                 print("Starting WhisperEngine...")
@@ -121,12 +130,31 @@ struct ASRDemoMain {
                     var count = 0
                     for try await seg in whisperEngine.segments {
                         count += 1
-                        print(String(format: "[Whisper] [%.2fs - %.2fs] %@", seg.start, seg.end, seg.text))
+                        print(String(format: "[Whisper] [%.2fs - %.2fs] (final: %@) [id:%@] %@", seg.start, seg.end, seg.isFinal ? "Y" : "N", String(seg.id.uuidString.prefix(8)), seg.text))
                     }
                     return count
                 }
-                print("Feeding audio buffer...")
-                whisperEngine.feed(timedBuffer)
+                print("Feeding audio stream in 0.5s chunks...")
+                let timeConverter = TimeConverter()
+                let chunkFrames = Int(pcmBuffer.format.sampleRate * 0.5)
+                var offset = 0
+                var chunkIdx = 0
+                while offset < Int(pcmBuffer.frameLength) {
+                    let len = min(chunkFrames, Int(pcmBuffer.frameLength) - offset)
+                    if let chunkBuf = AVAudioPCMBuffer(pcmFormat: pcmBuffer.format, frameCapacity: AVAudioFrameCount(len)) {
+                        chunkBuf.frameLength = AVAudioFrameCount(len)
+                        if let src = pcmBuffer.floatChannelData, let dst = chunkBuf.floatChannelData {
+                            for ch in 0..<Int(pcmBuffer.format.channelCount) {
+                                dst[ch].update(from: src[ch].advanced(by: offset), count: len)
+                            }
+                        }
+                        let chunkHostTime = sessionOrigin + timeConverter.secondsToTicks(Double(chunkIdx) * 0.5)
+                        whisperEngine.feed(TimedBuffer(buffer: chunkBuf, hostTime: chunkHostTime))
+                        try? await Task.sleep(nanoseconds: 60_000_000)
+                    }
+                    offset += len
+                    chunkIdx += 1
+                }
                 print("Finishing WhisperEngine...")
                 await whisperEngine.finish()
                 let count = try await whisperCollector.value

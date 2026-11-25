@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 @testable import Scribe
+import ScribeCapture
 import ScribeCore
 import ScribeCoreTesting
 import ScribeSession
@@ -30,10 +31,14 @@ final class AppModelTests: XCTestCase {
         let capture = MockCaptureService()
         let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
         let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
 
-        let model = AppModel(sessionManagerFactory: {
-            SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
-        })
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
 
         XCTAssertEqual(model.sessionState, .idle)
         XCTAssertTrue(model.canStart)
@@ -78,10 +83,14 @@ final class AppModelTests: XCTestCase {
         ])
         let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
         let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
 
-        let model = AppModel(sessionManagerFactory: {
-            SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
-        })
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
 
         await model.start()
         try await waitForCondition {
@@ -130,15 +139,19 @@ final class AppModelTests: XCTestCase {
             script: [volatileSegment, finalSegment]
         )
         let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
 
-        let model = AppModel(sessionManagerFactory: {
-            SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
-        })
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
 
         await model.start()
 
-        // 等待 final 片段到达并原位替换
-        try await waitForCondition {
+        // 等待 final 片段到达并原位替换（单路无对端输入时需等待 C-2 沉默超时 4.0s + 容忍窗口 1.5s 后冲刷）
+        try await waitForCondition(timeoutSeconds: 6.5) {
             model.recentSegments.count == 1 && model.recentSegments.first?.isFinal == true
         }
 
@@ -154,15 +167,76 @@ final class AppModelTests: XCTestCase {
         await model.stop()
     }
 
-    /// 验证启动时遇到 permissionDenied 抛出时显示权限提示且回到 idle。
+    /// 验证点击开始录制时，若缺少权限则自动弹出引导窗口且不启动会话。
+    func testStartWithoutPermissionsOpensGuideWindow() async throws {
+        let checker = MockPermissionChecker(screenRecording: .notDetermined, microphone: .granted)
+        let windowManager = MockPermissionsWindowManager()
+        var factoryCalled = false
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                factoryCalled = true
+                fatalError("Should not create session manager when permissions are missing")
+            },
+            permissionChecker: checker,
+            windowManager: windowManager
+        )
+
+        await model.start()
+
+        XCTAssertFalse(factoryCalled, "缺少权限时不得调用 SessionManager 工厂")
+        XCTAssertEqual(model.permissionAlertKind, .screenRecording)
+        XCTAssertEqual(model.sessionState, .idle)
+        XCTAssertEqual(windowManager.showCallCount, 1, "必须自动弹出权限引导窗口")
+    }
+
+    /// 验证应用启动初检缺少权限时自动唤起引导窗口。
+    func testCheckInitialPermissionsOpensGuideWhenMissing() {
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .notDetermined)
+        let windowManager = MockPermissionsWindowManager()
+
+        let model = AppModel(
+            permissionChecker: checker,
+            windowManager: windowManager
+        )
+
+        model.checkInitialPermissions()
+
+        XCTAssertEqual(model.permissionAlertKind, .microphone)
+        XCTAssertEqual(windowManager.showCallCount, 1)
+    }
+
+    /// 验证应用启动初检全部授权时不弹出引导窗口。
+    func testCheckInitialPermissionsDoesNotOpenGuideWhenAllGranted() {
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+        let windowManager = MockPermissionsWindowManager()
+
+        let model = AppModel(
+            permissionChecker: checker,
+            windowManager: windowManager
+        )
+
+        model.checkInitialPermissions()
+
+        XCTAssertNil(model.permissionAlertKind)
+        XCTAssertEqual(windowManager.showCallCount, 0)
+    }
+
+    /// 验证运行中启动层遇到 permissionDenied 抛出时显示权限提示、打开引导窗口且回到 idle。
     func testStartPermissionDenied() async throws {
         let capture = MockCaptureService(startError: .permissionDenied(.screenRecording))
         let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
         let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+        let windowManager = MockPermissionsWindowManager()
 
-        let model = AppModel(sessionManagerFactory: {
-            SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
-        })
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker,
+            windowManager: windowManager
+        )
 
         await model.start()
 
@@ -173,19 +247,26 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.permissionAlertKind, .screenRecording)
         XCTAssertEqual(model.sessionState, .idle)
         XCTAssertTrue(model.canStart)
+        XCTAssertGreaterThanOrEqual(windowManager.showCallCount, 1)
     }
 
-    /// 验证运行中收到 permissionLost 事件时显示权限提示并正常结束收尾。
+    /// 验证运行中收到 permissionLost 事件时显示权限提示、打开引导窗口并正常结束收尾。
     func testRuntimePermissionLostEvent() async throws {
         let capture = MockCaptureService(script: [
             .event(.permissionLost(PermissionStatus(screenRecording: .denied, microphone: .granted)))
         ])
         let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
         let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+        let windowManager = MockPermissionsWindowManager()
 
-        let model = AppModel(sessionManagerFactory: {
-            SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
-        })
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker,
+            windowManager: windowManager
+        )
 
         await model.start()
 
@@ -195,5 +276,6 @@ final class AppModelTests: XCTestCase {
 
         XCTAssertEqual(model.permissionAlertKind, .screenRecording)
         XCTAssertEqual(model.sessionState, .idle)
+        XCTAssertGreaterThanOrEqual(windowManager.showCallCount, 1)
     }
 }

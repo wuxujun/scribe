@@ -1,5 +1,5 @@
 {
-  "originHash" : "69966dda8e8f9ffd507274c40a52856b383b00abd90bd49a3467632bdfea8eaa",
+  "originHash" : "c7505bfd2810d46a7c29691d207bd889379e28ba4d072130f7177e84e4e281ec",
   "pins" : [
     {
       "identity" : "argmax-oss-swift",
@@ -8,6 +8,15 @@
       "state" : {
         "revision" : "1bbc57cb7fe6410248a685b1c5a3c6d56adc2ed4",
         "version" : "1.1.1"
+      }
+    },
+    {
+      "identity" : "opencc-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/doggy8088/opencc-swift.git",
+      "state" : {
+        "revision" : "ecca455d7d8b9ca797d47f399461847143947b51",
+        "version" : "0.1.3"
       }
     },
     {

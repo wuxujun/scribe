@@ -1,11 +1,20 @@
 import Foundation
-import GRDB
 import ScribeCore
 
 /// Scribe 数据库访问仓储协议，定义会话、片段、热词与设置的增删改查。
 ///
 /// 约束：
 /// - 转写片段仅保存 `isFinal == true` 的记录；非 final 片段尝试写入时抛出 `StorageError.nonFinalSegmentRejected`。
+///
+/// ## 线程与调用规范
+/// - `ScribeRepository` 的同步读写方法（如 `insertSession`, `saveSegment`, `saveSegments`）
+///   直接调用底层数据库事务锁，如果在 `@MainActor`（主线程）上调用可能会阻塞 UI 渲染与事件循环。
+/// - **推荐调用方式**：
+///   1. 实时录制转写链路：务必使用 `SessionRecorder`（Actor）。它在独立 Actor 隔离上下文中以单个事务批量落盘，
+///      保证不阻塞转写流水线和主线程。
+///   2. UI 界面或主线程调用：优先使用 `*Async` 异步接口（如 `insertSessionAsync`, `fetchAllSessionsAsync`），
+///      这些方法在后台执行数据库操作并挂起等待，绝不阻塞主线程。
+///   3. 或在独立的后台 `Task.detached` / `actor` 中调用同步接口。
 public protocol ScribeRepository: Sendable {
     // MARK: - Sessions
     /// 插入新会话。
@@ -56,13 +65,94 @@ public protocol ScribeRepository: Sendable {
     /// 设置或清除指定 key 的配置值（值为 nil 时删除）。
     func setSettingValue(_ value: String?, forKey key: String) throws
 
-    // MARK: - ValueObservation
-    /// 观察所有会话变化（AsyncValueObservation）。
-    func observeAllSessions() -> AsyncValueObservation<[SessionRecord]>
-    /// 观察所有会话变化（AsyncStream 封装）。
+    // MARK: - ValueObservation Streams
+    /// 观察所有会话变化（AsyncStream 封装，缓存策略为 .bufferingNewest(1)）。
     func observeSessionsStream() -> AsyncStream<[SessionRecord]>
-    /// 观察指定会话的片段变化（AsyncValueObservation）。
-    func observeSegments(forSession sessionId: UUID) -> AsyncValueObservation<[Segment]>
-    /// 观察指定会话的片段变化（AsyncStream 封装）。
+    /// 观察指定会话的片段变化（AsyncStream 封装，缓存策略为 .bufferingNewest(1)）。
     func observeSegmentsStream(forSession sessionId: UUID) -> AsyncStream<[Segment]>
+
+    // MARK: - Async Operations (Off Main Thread)
+    /// 异步插入新会话。
+    func insertSessionAsync(_ session: SessionRecord) async throws
+    /// 异步更新已有会话。
+    func updateSessionAsync(_ session: SessionRecord) async throws
+    /// 异步保存会话（插入或更新）。
+    func saveSessionAsync(_ session: SessionRecord) async throws
+    /// 异步删除会话。
+    func deleteSessionAsync(id: UUID) async throws
+    /// 异步查询会话。
+    func fetchSessionAsync(id: UUID) async throws -> SessionRecord?
+    /// 异步查询所有会话。
+    func fetchAllSessionsAsync() async throws -> [SessionRecord]
+    /// 异步保存单个片段。
+    func saveSegmentAsync(_ segment: Segment, forSession sessionId: UUID) async throws
+    /// 异步批量保存片段。
+    func saveSegmentsAsync(_ segments: [Segment], forSession sessionId: UUID) async throws
+    /// 异步删除单个片段。
+    func deleteSegmentAsync(id: UUID) async throws
+    /// 异步查询指定会话的所有片段。
+    func fetchSegmentsAsync(forSession sessionId: UUID) async throws -> [Segment]
+}
+
+// MARK: - Default Async Implementations
+extension ScribeRepository {
+    public func insertSessionAsync(_ session: SessionRecord) async throws {
+        try await Task.detached {
+            try self.insertSession(session)
+        }.value
+    }
+
+    public func updateSessionAsync(_ session: SessionRecord) async throws {
+        try await Task.detached {
+            try self.updateSession(session)
+        }.value
+    }
+
+    public func saveSessionAsync(_ session: SessionRecord) async throws {
+        try await Task.detached {
+            try self.saveSession(session)
+        }.value
+    }
+
+    public func deleteSessionAsync(id: UUID) async throws {
+        try await Task.detached {
+            try self.deleteSession(id: id)
+        }.value
+    }
+
+    public func fetchSessionAsync(id: UUID) async throws -> SessionRecord? {
+        try await Task.detached {
+            try self.fetchSession(id: id)
+        }.value
+    }
+
+    public func fetchAllSessionsAsync() async throws -> [SessionRecord] {
+        try await Task.detached {
+            try self.fetchAllSessions()
+        }.value
+    }
+
+    public func saveSegmentAsync(_ segment: Segment, forSession sessionId: UUID) async throws {
+        try await Task.detached {
+            try self.saveSegment(segment, forSession: sessionId)
+        }.value
+    }
+
+    public func saveSegmentsAsync(_ segments: [Segment], forSession sessionId: UUID) async throws {
+        try await Task.detached {
+            try self.saveSegments(segments, forSession: sessionId)
+        }.value
+    }
+
+    public func deleteSegmentAsync(id: UUID) async throws {
+        try await Task.detached {
+            try self.deleteSegment(id: id)
+        }.value
+    }
+
+    public func fetchSegmentsAsync(forSession sessionId: UUID) async throws -> [Segment] {
+        try await Task.detached {
+            try self.fetchSegments(forSession: sessionId)
+        }.value
+    }
 }

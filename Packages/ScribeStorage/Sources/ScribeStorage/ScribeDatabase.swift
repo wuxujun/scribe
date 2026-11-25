@@ -8,12 +8,15 @@ public final class ScribeDatabase: Sendable {
     public let writer: any DatabaseWriter
     /// 仓储接口。
     public let repository: ScribeRepository
+    /// 全文检索服务。
+    public let searchService: SearchService
 
     /// 使用现有的 DatabaseWriter 初始化 ScribeDatabase 并执行迁移。
     public init(writer: any DatabaseWriter) throws {
         self.writer = writer
         try ScribeStorageMigrator.migrate(writer)
         self.repository = GRDBScribeRepository(database: writer)
+        self.searchService = GRDBSearchService(database: writer)
     }
 
     /// 创建标准数据库配置：开启外键约束与递归触发器。

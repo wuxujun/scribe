@@ -25,6 +25,9 @@ let package = Package(
             dependencies: [
                 "ScribeStorage",
                 .product(name: "ScribeCoreTesting", package: "ScribeCore"),
+            ],
+            resources: [
+                .process("Resources")
             ]
         ),
     ],

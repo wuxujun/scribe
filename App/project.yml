@@ -14,6 +14,8 @@ packages:
     path: ../Packages/ScribeASR
   ScribeSession:
     path: ../Packages/ScribeSession
+  ScribeStorage:
+    path: ../Packages/ScribeStorage
 targets:
   Scribe:
     type: application
@@ -43,6 +45,8 @@ targets:
         product: ScribeASR
       - package: ScribeSession
         product: ScribeSession
+      - package: ScribeStorage
+        product: ScribeStorage
 
   ScribeTests:
     type: bundle.unit-test

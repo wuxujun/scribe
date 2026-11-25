@@ -1,0 +1,113 @@
+import Foundation
+
+/// WhisperEngine 的运行参数配置。
+///
+/// 包含滑动窗口、能量 VAD、积压丢弃等可配置项。
+/// 默认参数已标注「待实测」，后续可通过真实会议与环境评测数据进一步微调。
+public struct WhisperEngineOptions: Sendable, Equatable {
+    /// 滑动窗口总时长（秒）。
+    ///
+    /// 默认 5.0 秒（待实测）。
+    /// 理由：兼顾 Whisper 的上下文理解能力与实时响应延迟。过短（如 <2s）会损失语言模型上下文，过长（如 >10s）会显著增加首字延迟。
+    public var windowDuration: TimeInterval
+
+    /// 相邻窗口的重叠时长（秒）。
+    ///
+    /// 默认 1.0 秒（待实测）。
+    /// 理由：中文正常语速下 1.0 秒约包含 3~5 个汉字，足以覆盖窗口边界被切断的词语或短句，供重叠去重算法进行前后缀比对。
+    public var overlapDuration: TimeInterval
+
+    /// 能量 VAD 计算帧时长（秒）。
+    ///
+    /// 默认 0.03 秒（30 ms）（待实测）。
+    /// 理由：音频信号短时平稳假设的标准帧长（20~30 ms），在 16 kHz 采样率下对应 480 个采样点。
+    public var vadFrameDuration: TimeInterval
+
+    /// 能量 VAD 判定为静音的均方根能量（RMS）阈值（0.0 ... 1.0）。
+    ///
+    /// 默认 0.02（待实测）。
+    /// 理由：标准 16 kHz Float32 录音中，背景底噪 RMS 通常在 0.001~0.015 之间，清晰人声发音 RMS 通常在 0.05~0.3 之间。
+    public var vadSilenceRMSThreshold: Float
+
+    /// 连续静音达到此时长（秒）时，触发提前切窗推理。
+    ///
+    /// 默认 0.6 秒（待实测）。
+    /// 理由：人声交谈中正常的句间或分句停顿通常为 0.5~0.8 秒。0.6 秒停顿通常表示一个完整短句或分句已结束，提前切窗可减少感知延迟。
+    public var vadSilenceDurationThreshold: TimeInterval
+
+    /// 待处理音频积压时长上限（秒）。
+    ///
+    /// 默认 15.0 秒（待实测）。
+    /// 理由：当系统负载过高或推理速度低于实时率时，若积压超过 15 秒，实时转写已失去实际交互意义，丢弃最旧音频能帮助引擎迅速跟上当前实时进度。
+    public var backlogDropThreshold: TimeInterval
+
+    /// 是否开启窗口内中间推理并输出 volatile（isFinal = false）草稿片段。
+    ///
+    /// 默认 `false`。
+    /// 理由：Whisper 模型属于重量级密集计算，中间推理需要多次对当前窗口累积音频执行前向传播。
+    /// 对于低配设备（如 Intel Mac、基础款 Apple Silicon 芯片或使用较大模型时），频繁中间推理会增加 CPU/GPU 负载并引起发热。
+    /// 默认关闭以优先保障基础转写的稳定与低负载；高配设备或需要打字机式实时字幕效果的场景可显式开启。
+    public var enableInterimResults: Bool
+
+    /// 触发中间推理的累积音频间隔（秒）。
+    ///
+    /// 默认 1.0 秒（待实测）。
+    /// 理由：1.0 秒既能提供感知自然的打字机流式更新（人眼感知延迟 ~1 秒），
+    /// 又不至于因过于频繁（如 0.2~0.5s）对 CoreML/ANE 造成极端压力，避免引发推理积压。
+    public var interimInterval: TimeInterval
+
+    /// 触发中间推理所需的最小累积音频时长（秒）。
+    ///
+    /// 默认 0.5 秒（待实测）。
+    /// 理由：音频少于 0.5 秒时人声有效信息量极少，容易产生幻觉或识别出错误字符，且无明显交互收益。
+    public var minInterimAudioDuration: TimeInterval
+
+    /// 是否启用中文简繁统一（转为简体）。
+    /// - nil: 自动模式（根据 ASRConfig.locale 判定，zh-CN / zh 等转为简体，zh-TW / zh-HK 等繁体区域保持原样）；
+    /// - true: 强制启用；
+    /// - false: 强制关闭。
+    public var enableScriptNormalization: Bool?
+
+    /// 初始化 Whisper 引擎配置。
+    /// - Parameters:
+    ///   - windowDuration: 滑动窗口总时长（秒），默认 5.0 秒。
+    ///   - overlapDuration: 窗口重叠时长（秒），默认 1.0 秒。
+    ///   - vadFrameDuration: VAD 帧长（秒），默认 0.03 秒。
+    ///   - vadSilenceRMSThreshold: 静音 RMS 阈值，默认 0.02。
+    ///   - vadSilenceDurationThreshold: 连续静音触发提前切窗时长（秒），默认 0.6 秒。
+    ///   - backlogDropThreshold: 积压丢弃阈值（秒），默认 15.0 秒。
+    ///   - enableInterimResults: 是否开启中间推理输出 volatile 草稿，默认 false。
+    ///   - interimInterval: 中间推理触发间隔（秒），默认 1.0 秒。
+    ///   - minInterimAudioDuration: 中间推理最小累积音频时长（秒），默认 0.5 秒。
+    ///   - enableScriptNormalization: 是否启用简繁归一化至简体（nil 自动，true 开启，false 关闭）。
+    public init(
+        windowDuration: TimeInterval = 5.0,
+        overlapDuration: TimeInterval = 1.0,
+        vadFrameDuration: TimeInterval = 0.03,
+        vadSilenceRMSThreshold: Float = 0.02,
+        vadSilenceDurationThreshold: TimeInterval = 0.6,
+        backlogDropThreshold: TimeInterval = 15.0,
+        enableInterimResults: Bool = false,
+        interimInterval: TimeInterval = 1.0,
+        minInterimAudioDuration: TimeInterval = 0.5,
+        enableScriptNormalization: Bool? = nil
+    ) {
+        let validWindow = max(0.5, windowDuration)
+        let validOverlap = max(0.0, min(overlapDuration, validWindow * 0.8))
+        self.windowDuration = validWindow
+        self.overlapDuration = validOverlap
+        self.vadFrameDuration = max(0.01, vadFrameDuration)
+        self.vadSilenceRMSThreshold = max(0.0001, vadSilenceRMSThreshold)
+        self.vadSilenceDurationThreshold = max(0.1, vadSilenceDurationThreshold)
+        self.backlogDropThreshold = max(validWindow, backlogDropThreshold)
+        self.enableInterimResults = enableInterimResults
+        self.interimInterval = max(0.2, interimInterval)
+        self.minInterimAudioDuration = max(0.1, minInterimAudioDuration)
+        self.enableScriptNormalization = enableScriptNormalization
+    }
+
+    /// 滑动窗口步长（秒）= 窗口总时长 - 重叠时长。
+    public var stepDuration: TimeInterval {
+        max(0.1, windowDuration - overlapDuration)
+    }
+}

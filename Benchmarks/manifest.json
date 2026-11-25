@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "description": "0-4 中文识别评测素材清单。audio 放在 Benchmarks/audio/,reference 为人工校对的简体文本。",
+  "items": [
+    {
+      "id": "meeting-01",
+      "audio": "audio/meeting-01.wav",
+      "reference": "audio/meeting-01.txt",
+      "scene": "meeting",
+      "notes": "会议:2–3 人讨论,有人打断、语速快",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "meeting-02",
+      "audio": "audio/meeting-02.wav",
+      "reference": "audio/meeting-02.txt",
+      "scene": "meeting",
+      "notes": "会议:腾讯会议/Zoom 远端声音录制(经过压缩)",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "meeting-03",
+      "audio": "audio/meeting-03.wav",
+      "reference": "audio/meeting-03.txt",
+      "scene": "meeting",
+      "notes": "会议:单人汇报,含数字、日期、金额",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "video-01",
+      "audio": "audio/video-01.wav",
+      "reference": "audio/video-01.txt",
+      "scene": "video",
+      "notes": "视频:新闻播报,标准普通话",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "video-02",
+      "audio": "audio/video-02.wav",
+      "reference": "audio/video-02.txt",
+      "scene": "video",
+      "notes": "视频:访谈/播客,口语化、有口癖",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "bgm-01",
+      "audio": "audio/bgm-01.wav",
+      "reference": "audio/bgm-01.txt",
+      "scene": "bgm",
+      "notes": "背景音乐:有背景音乐的视频解说",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "bgm-02",
+      "audio": "audio/bgm-02.wav",
+      "reference": "audio/bgm-02.txt",
+      "scene": "bgm",
+      "notes": "背景音乐:嘈杂环境(咖啡馆、街道)",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "mixed-01",
+      "audio": "audio/mixed-01.wav",
+      "reference": "audio/mixed-01.txt",
+      "scene": "mixed",
+      "notes": "中英混说:技术讨论(API、Swift、deadline 等)",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "mixed-02",
+      "audio": "audio/mixed-02.wav",
+      "reference": "audio/mixed-02.txt",
+      "scene": "mixed",
+      "notes": "中英混说:产品/商务用语(Q3、KPI、OKR)",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "names-01",
+      "audio": "audio/names-01.wav",
+      "reference": "audio/names-01.txt",
+      "scene": "names",
+      "notes": "专有名词:人名、公司名、产品名密集",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "accent-01",
+      "audio": "audio/accent-01.wav",
+      "reference": "audio/accent-01.txt",
+      "scene": "accent",
+      "notes": "可选:带口音的普通话",
+      "duration_sec": null,
+      "speakers": null
+    },
+    {
+      "id": "long-01",
+      "audio": "audio/long-01.wav",
+      "reference": "audio/long-01.txt",
+      "scene": "long",
+      "notes": "可选:10 分钟以上长音频(验证滑动窗口与去重)",
+      "duration_sec": null,
+      "speakers": null
+    }
+  ]
+}

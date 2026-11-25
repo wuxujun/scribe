@@ -99,12 +99,12 @@ final class SegmentMergerTests: XCTestCase {
         XCTAssertEqual(results[1].segment?.id, id2)
     }
 
-    /// 3. 单路沉默验收：只有一路有输出时，final 在 toleranceWindow 后按时输出，不会无限等待另一路。
+    /// 3. 单路沉默验收：只有一路有输出时，final 在 silenceTimeout 后按时输出，不会无限等待另一路。
     func testSingleTrackSilenceEmitsAfterToleranceWindow() async throws {
         let clock = TestClock()
-        // toleranceWindow = 1.0 秒
+        // toleranceWindow = 1.0 秒, silenceTimeout = 1.0 秒
         let merger = SegmentMerger(
-            configuration: SegmentMergerConfiguration(toleranceWindow: 1.0, maxHoldDuration: 5.0),
+            configuration: SegmentMergerConfiguration(toleranceWindow: 1.0, silenceTimeout: 1.0, maxHoldDuration: 5.0),
             clock: clock
         )
 
@@ -422,5 +422,56 @@ final class SegmentMergerTests: XCTestCase {
         XCTAssertEqual(results.count, 1)
         XCTAssertEqual(results[0].segment?.speaker, .me)
         XCTAssertEqual(results[0].segment?.text, "我说的")
+    }
+
+    /// 12. C-2 后续第 1 条验收：Whisper 每 3 秒切块输出 final（无 volatile），默认 silenceTimeout 4.0 秒下不会被提前判为沉默，另一路的 final 不会被提前输出，两路合并后 lateCount 为 0。
+    func testThreeSecondFinalsDoNotTriggerPrematureSilenceAndLateCountIsZero() async throws {
+        let clock = TestClock()
+        // 默认 silenceTimeout 为 4.0 秒，toleranceWindow 为 1.5 秒
+        let merger = SegmentMerger(
+            configuration: SegmentMergerConfiguration(toleranceWindow: 1.5, silenceTimeout: 4.0, maxHoldDuration: 10.0),
+            clock: clock
+        )
+
+        let consumerTask = Task {
+            try await self.collect(merger.output)
+        }
+
+        // t=0s: remote 产出第一个 3 秒 chunk [0.0, 3.0]
+        let r1 = Segment(speaker: .remote, start: 0.0, end: 3.0, text: "对方第一句", isFinal: true)
+        await merger.feed(r1)
+
+        // t=1.0s: me 产出 [2.0, 2.5]
+        clock.advance(by: .seconds(1))
+        let m1 = Segment(speaker: .me, start: 2.0, end: 2.5, text: "我的一句插话", isFinal: true)
+        await merger.feed(m1)
+
+        // t=2.0s: 距离 remote 上次活跃过去 2.0 秒（< silenceTimeout 4.0 秒），remote 未被判为沉默！
+        // me 片段（start=2.0）不应被提前强制输出
+        clock.advance(by: .seconds(1))
+        await merger.tick()
+
+        let bufferedCountAt2s = await merger.bufferedCount
+        // r1 与 m1 均仍在缓冲中
+        XCTAssertGreaterThanOrEqual(bufferedCountAt2s, 1)
+
+        // t=3.0s: remote 经过 3 秒推理后产出下一个 chunk，假设由于滑动窗口重叠，第二个 chunk 的 start 为 1.8（晚于 r1，但早于 m1）
+        clock.advance(by: .seconds(1))
+        let r2 = Segment(speaker: .remote, start: 1.8, end: 4.5, text: "对方第二句", isFinal: true)
+        await merger.feed(r2)
+
+        // 验证此时 lateCount 仍为 0！因为 m1 没有被提前错误输出
+        let lateCount = await merger.lateCount
+        XCTAssertEqual(lateCount, 0)
+
+        await merger.trackDidFinish(speaker: .me)
+        await merger.trackDidFinish(speaker: .remote)
+
+        let results = try await consumerTask.value
+        XCTAssertEqual(results.count, 3)
+        // 排序严格按 start：r1(0.0) -> r2(1.8) -> m1(2.0)
+        XCTAssertEqual(results[0].segment?.text, "对方第一句")
+        XCTAssertEqual(results[1].segment?.text, "对方第二句")
+        XCTAssertEqual(results[2].segment?.text, "我的一句插话")
     }
 }

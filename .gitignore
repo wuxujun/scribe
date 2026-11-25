@@ -11,3 +11,6 @@ Packages/*/.swiftpm/
 *.wav
 *.m4a
 Models/
+# 0-4 评测素材与结果(不提交)
+Benchmarks/audio/
+Benchmarks/results/

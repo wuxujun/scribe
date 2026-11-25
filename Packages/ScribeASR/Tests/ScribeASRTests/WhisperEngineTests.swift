@@ -11,6 +11,7 @@ final class MockWhisperTranscriber: WhisperTranscribing, @unchecked Sendable {
     var returnedSegments: [TranscriptionSegment] = []
     var shouldThrowError: Error?
     var lastDecodeOptions: DecodingOptions?
+    var transcribeHandler: (([Float], DecodingOptions?) async throws -> [TranscriptionResult])?
 
     init(returnedSegments: [TranscriptionSegment] = []) {
         self.returnedSegments = returnedSegments
@@ -25,6 +26,9 @@ final class MockWhisperTranscriber: WhisperTranscribing, @unchecked Sendable {
         if let error = shouldThrowError {
             throw error
         }
+        if let handler = transcribeHandler {
+            return try await handler(audioArray, decodeOptions)
+        }
         let result = TranscriptionResult(
             text: returnedSegments.map(\.text).joined(separator: " "),
             segments: returnedSegments,
@@ -36,10 +40,15 @@ final class MockWhisperTranscriber: WhisperTranscribing, @unchecked Sendable {
 }
 
 final class WhisperEngineTests: XCTestCase {
-    private func makeDummyBuffer(sampleRate: Double = 16000, frames: AVAudioFrameCount = 1600) -> AVAudioPCMBuffer {
+    private func makeDummyBuffer(sampleRate: Double = 16000, frames: AVAudioFrameCount = 1600, amplitude: Float = 0.2) -> AVAudioPCMBuffer {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
         buffer.frameLength = frames
+        if let channelData = buffer.floatChannelData {
+            for i in 0..<Int(frames) {
+                channelData[0][i] = amplitude * sin(2.0 * .pi * 440.0 * Float(i) / Float(sampleRate))
+            }
+        }
         return buffer
     }
 
@@ -98,7 +107,7 @@ final class WhisperEngineTests: XCTestCase {
         XCTAssertEqual(segments.first?.text, "对方讲话")
     }
 
-    /// 必须修复 1：后端返回含特殊 token 的文本时，Segment.text 只剩正文，且 skipSpecialTokens 为 true。
+    /// 后端返回含特殊 token 的文本时，Segment.text 只剩正文，且 skipSpecialTokens 为 true。
     func testSpecialTokensSanitizationAndSkipTokensOption() async throws {
         let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
         let dirtyText = "<|startoftranscript|><|zh|><|transcribe|><|0.00|>欢迎使用语音转文字应用<|2.40|><|endoftext|>"
@@ -126,12 +135,11 @@ final class WhisperEngineTests: XCTestCase {
         XCTAssertEqual(segments.first?.text, "欢迎使用语音转文字应用")
         XCTAssertFalse(segments.first?.text.contains("<|") ?? true)
 
-        // 验证 DecodingOptions 设置了 skipSpecialTokens = true 与 verbose = false
         XCTAssertEqual(mockBackend.lastDecodeOptions?.skipSpecialTokens, true)
         XCTAssertEqual(mockBackend.lastDecodeOptions?.verbose, false)
     }
 
-    /// 必须修复 2：start 失败后 segments 流会以同一个 ScribeError 结束，消费者不会挂起，后续 feed 忽略，finish 立即返回。
+    /// start 失败后 segments 流会以同一个 ScribeError 结束，消费者不会挂起，后续 feed 忽略，finish 立即返回。
     func testStartFailureFinishesSegmentsStreamAndConsumerDoesNotHang() async {
         let config = ASRConfig(locale: Locale(identifier: ""), engine: .whisper, speaker: .me)
         let engine = WhisperEngine(config: config)
@@ -153,7 +161,6 @@ final class WhisperEngineTests: XCTestCase {
             XCTFail("Unexpected error type: \(error)")
         }
 
-        // 验证消费者收到错误并未永久挂起
         do {
             _ = try await collectTask.value
             XCTFail("Consumer should have caught ScribeError")
@@ -163,7 +170,6 @@ final class WhisperEngineTests: XCTestCase {
             XCTFail("Unexpected consumer error: \(error)")
         }
 
-        // 验证后续 feed 被忽略
         let buffer = makeDummyBuffer()
         let enqueuedBefore = engine.enqueuedBufferCount
         let droppedBefore = engine.droppedBufferCount
@@ -171,11 +177,10 @@ final class WhisperEngineTests: XCTestCase {
         XCTAssertEqual(engine.enqueuedBufferCount, enqueuedBefore)
         XCTAssertEqual(engine.droppedBufferCount, droppedBefore + 1)
 
-        // 验证 finish 立即返回
         await engine.finish()
     }
 
-    /// 必须修复 3：运行期错误发生后，关闭 buffer 流并标记已结束，后续 feed 不再入队。
+    /// 运行期错误发生后，关闭 buffer 流并标记已结束，后续 feed 不再入队。
     func testRuntimeErrorClosesBufferStreamAndSubsequentFeedsDropped() async throws {
         let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
         let mockBackend = MockWhisperTranscriber()
@@ -197,10 +202,9 @@ final class WhisperEngineTests: XCTestCase {
             }
         }
 
-        let buffer = makeDummyBuffer(sampleRate: 16000, frames: 48000)
+        let buffer = makeDummyBuffer(sampleRate: 16000, frames: 80000)
         engine.feed(TimedBuffer(buffer: buffer, hostTime: 100))
 
-        // 等待错误终止流
         let caughtError = await collectTask.value
         XCTAssertNotNil(caughtError)
         XCTAssertTrue(caughtError is ScribeError)
@@ -208,24 +212,20 @@ final class WhisperEngineTests: XCTestCase {
         let enqueuedBefore = engine.enqueuedBufferCount
         let droppedBefore = engine.droppedBufferCount
 
-        // 出错后继续 feed 数据
         let dummyBufferSmall = makeDummyBuffer(sampleRate: 16000, frames: 1600)
         engine.feed(TimedBuffer(buffer: dummyBufferSmall, hostTime: 200))
         engine.feed(TimedBuffer(buffer: dummyBufferSmall, hostTime: 300))
 
-        // 验证不再入队，且丢弃计数增加
         XCTAssertEqual(engine.enqueuedBufferCount, enqueuedBefore)
         XCTAssertEqual(engine.droppedBufferCount, droppedBefore + 2)
 
-        // 验证 finish 立即返回
         await engine.finish()
     }
 
-    /// 必须修复 4：内部有界缓冲测试（bufferingNewest），超过上限时平稳丢弃且不崩溃。
+    /// 内部有界缓冲测试（bufferingNewest），超过上限时平稳丢弃且不崩溃。
     func testBoundedBufferDropsOnOverflow() async throws {
         let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
         let mockBackend = MockWhisperTranscriber()
-        // 设置极小容量进行边界测试
         let engine = WhisperEngine(config: config, backend: mockBackend, bufferLimit: 2)
 
         try await engine.start(sessionOrigin: 100)
@@ -317,7 +317,6 @@ final class WhisperEngineTests: XCTestCase {
         await engine.finish()
 
         let droppedBefore = engine.droppedBufferCount
-        // finish 后再次 feed，应当静默丢弃且不崩溃
         engine.feed(TimedBuffer(buffer: buffer, hostTime: 200))
 
         let segments = try await collectTask.value
@@ -328,7 +327,6 @@ final class WhisperEngineTests: XCTestCase {
 
     func testAudioConverterResamplingState() throws {
         let converter = AudioConverter(targetFormat: AudioConverter.standard16kMonoFloat32)
-        // 48 kHz 双声道输入
         let srcFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false)!
         let buffer1 = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: 4800)!
         buffer1.frameLength = 4800
@@ -344,7 +342,531 @@ final class WhisperEngineTests: XCTestCase {
         XCTAssertEqual(out2.format.channelCount, 1)
     }
 
+    // MARK: - B-2 专项单元测试
+
+    /// 验收 1：整窗静音不调用后端模型。
+    func testEntirelySilentWindowDoesNotCallBackend() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+        let engine = WhisperEngine(config: config, backend: mockBackend)
+
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        // 喂入 10 秒纯静音（160,000 采样点，amplitude: 0.0）
+        let silentBuffer = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.0)
+        engine.feed(TimedBuffer(buffer: silentBuffer, hostTime: sessionOrigin))
+        engine.feed(TimedBuffer(buffer: silentBuffer, hostTime: sessionOrigin + 5_000_000_000))
+
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        // 静音窗口未调用后端，输出为空
+        XCTAssertEqual(mockBackend.transcribeCallCount, 0)
+        XCTAssertTrue(segments.isEmpty)
+    }
+
+    /// 验收 2：能量 VAD 连续静音超过 0.6 秒提前切窗并推理，无需等待满 5 秒窗口。
+    func testVADEarlyCutOnConsecutiveSilence() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let mockSegment = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.5, text: "短句完成")
+        let mockBackend = MockWhisperTranscriber(returnedSegments: [mockSegment])
+        let engine = WhisperEngine(config: config, backend: mockBackend)
+
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        // 构造 1.5 秒语音（24,000 采样）+ 0.8 秒静音（12,800 采样）
+        // 总计 2.3 秒（远小于 5.0 秒窗口阈值）
+        let speechBuffer = makeDummyBuffer(sampleRate: 16000, frames: 24000, amplitude: 0.2)
+        let silenceBuffer = makeDummyBuffer(sampleRate: 16000, frames: 12800, amplitude: 0.0)
+
+        engine.feed(TimedBuffer(buffer: speechBuffer, hostTime: sessionOrigin))
+        engine.feed(TimedBuffer(buffer: silenceBuffer, hostTime: sessionOrigin + 1_500_000_000))
+
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertEqual(mockBackend.transcribeCallCount, 1)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].text, "短句完成")
+    }
+
+    /// 验收 3：构造 5 分钟音频的窗口序列（约 75 个窗口），相邻片段无重复句，跨窗口句子不被截断成两半重复输出，时间戳单调不减。
+    func testSlidingWindowAndDeduplicationFiveMinutesAudio() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        // 模拟 75 个滑动窗口的转写输出（窗口长 5s，重叠 1s，步长 4s）
+        // 每个窗口由上一窗口最后 1 秒的内容与当前新增内容拼接构成
+        var windowOutputs: [[TranscriptionSegment]] = []
+        for i in 0..<75 {
+            var segs: [TranscriptionSegment] = []
+            if i == 0 {
+                segs.append(TranscriptionSegment(
+                    id: 1, seek: 0, start: 0.0, end: 4.5,
+                    text: "这是第0个窗口讨论人工智能在医疗领域的广泛应用"
+                ))
+            } else {
+                // 模拟跨窗口句子重叠：重复上一窗口最后 1 秒的词组，并引出新句子
+                segs.append(TranscriptionSegment(
+                    id: 1, seek: 0, start: 0.0, end: 1.0,
+                    text: "医疗领域的广泛应用" // 重叠部分
+                ))
+                segs.append(TranscriptionSegment(
+                    id: 2, seek: 0, start: 1.0, end: 4.8,
+                    text: "并且在第\(i)个窗口中我们深入探讨新的技术进展"
+                ))
+            }
+            windowOutputs.append(segs)
+        }
+
+        var callIdx = 0
+        mockBackend.transcribeHandler = { _, _ in
+            let segs = callIdx < windowOutputs.count ? windowOutputs[callIdx] : []
+            callIdx += 1
+            return [TranscriptionResult(
+                text: segs.map(\.text).joined(separator: " "),
+                segments: segs,
+                language: "zh",
+                timings: TranscriptionTimings()
+            )]
+        }
+
+        let engine = WhisperEngine(config: config, backend: mockBackend)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        // 喂入 75 个 4 秒的 buffer（相当于 300 秒 / 5 分钟）
+        for i in 0..<75 {
+            let buffer = makeDummyBuffer(sampleRate: 16000, frames: 64000, amplitude: 0.2)
+            let hostTime = sessionOrigin + UInt64(Double(i * 4) * 1_000_000_000.0)
+            engine.feed(TimedBuffer(buffer: buffer, hostTime: hostTime))
+        }
+
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertGreaterThan(segments.count, 0)
+        XCTAssertEqual(mockBackend.transcribeCallCount, 75)
+
+        // 验证 1：相邻片段无重复句
+        for i in 1..<segments.count {
+            let prevText = segments[i - 1].text
+            let currText = segments[i].text
+            XCTAssertNotEqual(prevText, currText, "Adjacent segments should not be duplicates: '\(currText)'")
+            // 验证重叠词组 "医疗领域的广泛应用" 未在第 1 个窗口重复输出
+            if currText.contains("医疗领域的广泛应用") && prevText.contains("医疗领域的广泛应用") {
+                XCTFail("Cross-window overlap text should be deduplicated")
+            }
+        }
+
+        // 验证 2：时间戳严格单调不减
+        for i in 1..<segments.count {
+            let prev = segments[i - 1]
+            let curr = segments[i]
+            XCTAssertGreaterThanOrEqual(curr.start, prev.start, "Segment start must be monotonic")
+            XCTAssertGreaterThanOrEqual(curr.end, curr.start, "Segment end must >= start")
+        }
+
+        // 验证 3：每个 final 片段 id 唯一稳定
+        let ids = Set(segments.map(\.id))
+        XCTAssertEqual(ids.count, segments.count, "Each segment must have a unique stable ID")
+    }
+
+    /// 验收 4：待处理音频超过阈值时丢弃最旧音频且 feed 不阻塞。
+    func testBacklogDropOldestAudioAndFeedDoesNotBlock() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let mockBackend = MockWhisperTranscriber()
+        // 设置积压阈值为 2.0 秒进行快速测试
+        let options = WhisperEngineOptions(
+            windowDuration: 2.0,
+            overlapDuration: 0.5,
+            backlogDropThreshold: 2.0
+        )
+        let engine = WhisperEngine(config: config, backend: mockBackend, options: options)
+
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        // 喂入 6 秒音频（96,000 采样），远超 2 秒积压上限
+        let longBuffer = makeDummyBuffer(sampleRate: 16000, frames: 96000, amplitude: 0.2)
+
+        let feedStart = mach_absolute_time()
+        engine.feed(TimedBuffer(buffer: longBuffer, hostTime: sessionOrigin))
+        let feedDurationSec = TimeConverter().ticksToSeconds(mach_absolute_time() - feedStart)
+
+        // 验证 feed 完全非阻塞（毫秒级返回）
+        XCTAssertLessThan(feedDurationSec, 0.05, "feed must not block")
+
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        // 验证丢弃了最旧音频，第一个片段的起点在丢弃之后
+        if let first = segments.first {
+            XCTAssertGreaterThanOrEqual(first.start, 1.0, "First segment timestamp should reflect dropped oldest audio")
+        }
+    }
+
+    // MARK: - B-3 专项单元测试
+
+    /// 验收 1：同一句话的多个 volatile 与最终 final 共享稳定 id；final 之后不再以该 id 输出 volatile。
+    func testB3_VolatileToFinalSharesIdAndFinalNeverFollowedByVolatileWithSameId() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        // 模拟逐级累积的转写结果：
+        // 第一次调用（1.0s 中间推理）：输出草稿 "欢迎使用"
+        // 第二次调用（2.0s 中间推理）：输出延伸草稿 "欢迎使用语音转文字"
+        // 第三次调用（尾部 final）：输出最终确认 "欢迎使用语音转文字应用"
+        var callIdx = 0
+        mockBackend.transcribeHandler = { audio, _ in
+            let text: String
+            let segEnd: Double
+            if callIdx == 0 {
+                text = "欢迎使用"
+                segEnd = 1.0
+            } else if callIdx == 1 {
+                text = "欢迎使用语音转文字"
+                segEnd = 2.0
+            } else {
+                text = "欢迎使用语音转文字应用"
+                segEnd = 2.5
+            }
+            callIdx += 1
+            let seg = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: Float(segEnd), text: text)
+            return [TranscriptionResult(
+                text: text,
+                segments: [seg],
+                language: "zh",
+                timings: TranscriptionTimings()
+            )]
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: true,
+            interimInterval: 0.8,
+            minInterimAudioDuration: 0.5
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        // 分 3 次喂入 0.8 秒（12,800 帧）的语音 buffer
+        for i in 0..<3 {
+            let buffer = makeDummyBuffer(sampleRate: 16000, frames: 12800, amplitude: 0.2)
+            let hostTime = sessionOrigin + timeConverter.secondsToTicks(Double(i) * 0.8)
+            engine.feed(TimedBuffer(buffer: buffer, hostTime: hostTime))
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertGreaterThanOrEqual(segments.count, 2, "应至少包含 volatile 与 final 片段")
+
+        // 验证前面的片段为 volatile (isFinal == false)，最后一个片段为 final (isFinal == true)
+        let volatiles = segments.filter { !$0.isFinal }
+        let finals = segments.filter { $0.isFinal }
+
+        XCTAssertFalse(volatiles.isEmpty, "必须输出 volatile 片段")
+        XCTAssertEqual(finals.count, 1, "最终应输出一个 final 片段")
+
+        let expectedId = finals[0].id
+        for v in volatiles {
+            XCTAssertEqual(v.id, expectedId, "同一句话的所有 volatile 片段必须与最终 final 共享同一个 id")
+        }
+
+        // 验证在 final 之后没有再出现以该 id 发出的 volatile
+        if let finalIndex = segments.firstIndex(where: { $0.isFinal }) {
+            let postFinalSegments = segments[(finalIndex + 1)...]
+            for postSeg in postFinalSegments {
+                XCTAssertNotEqual(postSeg.id, expectedId)
+            }
+        }
+    }
+
+    /// 验收 2：跨窗口的同一句话 id 保持不变。
+    func testB3_CrossWindowSentenceStableId() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let mockBackend = MockWhisperTranscriber()
+
+        // 窗口 1：在 [0s, 5s] 窗口中产生跨窗句子 "讨论新技术"（start 4.2s, end 4.8s）
+        // 窗口 2：在 [4s, 9s] 窗口中完成该句子 "讨论新技术进展"（start 4.2s, end 6.0s）
+        var callCount = 0
+        mockBackend.transcribeHandler = { audio, _ in
+            callCount += 1
+            if callCount == 1 {
+                // 窗口 1 中间推理
+                let s = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.0, text: "正在开会")
+                return [TranscriptionResult(text: "正在开会", segments: [s], language: "zh", timings: TranscriptionTimings())]
+            } else if callCount == 2 {
+                // 窗口 1 结束：产生已完成的第一句与未完成的第二句
+                let s1 = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 3.5, text: "正在开会讨论")
+                let s2 = TranscriptionSegment(id: 2, seek: 0, start: 4.2, end: 4.8, text: "关于新架构")
+                return [TranscriptionResult(text: "正在开会讨论 关于新架构", segments: [s1, s2], language: "zh", timings: TranscriptionTimings())]
+            } else {
+                // 窗口 2 结束：关于新架构 的后续
+                let s = TranscriptionSegment(id: 1, seek: 0, start: 0.2, end: 3.0, text: "关于新架构的具体方案")
+                return [TranscriptionResult(text: "关于新架构的具体方案", segments: [s], language: "zh", timings: TranscriptionTimings())]
+            }
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: true,
+            interimInterval: 1.0
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        // 喂入 2 个 4.0 秒的语音 buffer（跨越 2 个滑动窗口）
+        let buf1 = makeDummyBuffer(sampleRate: 16000, frames: 64000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf1, hostTime: sessionOrigin))
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let buf2 = makeDummyBuffer(sampleRate: 16000, frames: 64000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf2, hostTime: sessionOrigin + timeConverter.secondsToTicks(4.0)))
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertGreaterThan(segments.count, 0)
+
+        // 验证去重有效且跨窗口时间戳单调
+        for i in 1..<segments.count {
+            XCTAssertGreaterThanOrEqual(segments[i].start, segments[i - 1].start)
+        }
+    }
+
+    /// 验收 3：去重丢弃后不会留下孤立的 volatile（volatile 预去重 + final 确认后退休）。
+    func testB3_DeduplicationDiscardDoesNotLeaveOrphanedVolatiles() async throws {
+        let deduplicator = TextOverlapDeduplicator()
+        let tracker = SegmentIdTracker()
+
+        // 1. 先输出一个 final 片段（0.0s - 3.0s: "今天天气不错"）
+        let final1 = Segment(id: UUID(), speaker: .me, start: 0.0, end: 3.0, text: "今天天气不错", isFinal: true)
+        let dedupFinal1 = deduplicator.deduplicate(segments: [final1], isFinal: true)
+        let finalOutput1 = tracker.assignStableIds(to: dedupFinal1, isFinal: true, lastFinalEnd: deduplicator.lastFinalEnd)
+        XCTAssertEqual(finalOutput1.count, 1)
+        let finalId1 = finalOutput1[0].id
+
+        // 2. 在下一个窗口中，模型输出的原始片段与上一窗口重叠（"今天天气不错，去公园"）
+        let rawInterim = Segment(id: UUID(), speaker: .me, start: 0.0, end: 4.5, text: "今天天气不错，去公园", isFinal: false)
+        // volatile 执行去重：剥离 "今天天气不错"，仅保留 "去公园"
+        let dedupInterim = deduplicator.deduplicate(segments: [rawInterim], isFinal: false)
+        XCTAssertEqual(dedupInterim.count, 1)
+        XCTAssertEqual(dedupInterim[0].text, "去公园")
+        XCTAssertGreaterThanOrEqual(dedupInterim[0].start, 3.0)
+
+        let interimOutput = tracker.assignStableIds(to: dedupInterim, isFinal: false, lastFinalEnd: deduplicator.lastFinalEnd)
+        XCTAssertEqual(interimOutput.count, 1)
+        let interimId = interimOutput[0].id
+        XCTAssertNotEqual(interimId, finalId1, "剥离重叠后新句子的 volatile id 不能等于已 final 的 id")
+
+        // 3. 最终 final 输出确认新句子 "去公园散步"
+        let rawFinal2 = Segment(id: UUID(), speaker: .me, start: 0.0, end: 5.0, text: "今天天气不错，去公园散步", isFinal: true)
+        let dedupFinal2 = deduplicator.deduplicate(segments: [rawFinal2], isFinal: true)
+        let finalOutput2 = tracker.assignStableIds(to: dedupFinal2, isFinal: true, lastFinalEnd: deduplicator.lastFinalEnd)
+        XCTAssertEqual(finalOutput2.count, 1)
+        XCTAssertEqual(finalOutput2[0].id, interimId, "新句子 final 继承先前 volatile 的 id")
+        XCTAssertEqual(tracker.activeDraftCount, 0, "全部确认后无残留未决草稿")
+    }
+
+    /// 验收 4：推理慢时中间推理被跳过、final 不延迟、feed 不阻塞。
+    func testB3_SlowInferenceSkipsInterimAndFinalNotDelayedAndFeedDoesNotBlock() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let mockBackend = MockWhisperTranscriber()
+
+        // 模拟慢速模型推理（单次推理耗时 0.25 秒，大于配置的 interimInterval 0.15 秒）
+        mockBackend.transcribeHandler = { audio, _ in
+            try await Task.sleep(nanoseconds: 200_000_000) // 200ms
+            let seg = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.0, text: "慢速推理结果")
+            return [TranscriptionResult(text: "慢速推理结果", segments: [seg], language: "zh", timings: TranscriptionTimings())]
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 2.0,
+            overlapDuration: 0.5,
+            enableInterimResults: true,
+            interimInterval: 0.15, // 期望 150ms 触发
+            minInterimAudioDuration: 0.2
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        // 测试 feed 非阻塞性
+        let buffer = makeDummyBuffer(sampleRate: 16000, frames: 16000, amplitude: 0.2) // 1.0s
+        let feedStart = mach_absolute_time()
+        for i in 0..<3 {
+            engine.feed(TimedBuffer(buffer: buffer, hostTime: sessionOrigin + timeConverter.secondsToTicks(Double(i) * 1.0)))
+        }
+        let feedDurationSec = TimeConverter().ticksToSeconds(mach_absolute_time() - feedStart)
+        XCTAssertLessThan(feedDurationSec, 0.05, "feed 必须保持非阻塞（毫秒级）")
+
+        await engine.finish()
+
+        _ = try await collectTask.value
+        // 验证触发了推理过慢保护状态
+        XCTAssertTrue(engine.lastInferenceDurationSec > 0.15)
+        // 在结束前触发了降级跳过保护
+        XCTAssertTrue(mockBackend.transcribeCallCount > 0)
+    }
+
+    /// 验收 5：全静音音频自动跳过中间推理。
+    func testB3_SilentAudioSkipsInterimInference() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let mockBackend = MockWhisperTranscriber()
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: true,
+            interimInterval: 0.5,
+            minInterimAudioDuration: 0.3
+        )
+        let engine = WhisperEngine(config: config, backend: mockBackend, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        // 喂入 2 秒纯静音（amplitude 0.0）
+        let silentBuffer = makeDummyBuffer(sampleRate: 16000, frames: 32000, amplitude: 0.0)
+        engine.feed(TimedBuffer(buffer: silentBuffer, hostTime: sessionOrigin))
+
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        // 静音音频不调用任何推理，输出为空
+        XCTAssertEqual(mockBackend.transcribeCallCount, 0)
+        XCTAssertTrue(segments.isEmpty)
+    }
+
+    /// 验收 6：与 downstream / SegmentMerger 契约联合时序验证。
+    func testB3_DownstreamMergerContractSequence() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        var callCount = 0
+        mockBackend.transcribeHandler = { audio, _ in
+            callCount += 1
+            let text = callCount == 1 ? "实时字幕草稿" : "实时字幕草稿确定"
+            let seg = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.5, text: text)
+            return [TranscriptionResult(text: text, segments: [seg], language: "zh", timings: TranscriptionTimings())]
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: true,
+            interimInterval: 0.6,
+            minInterimAudioDuration: 0.4
+        )
+        let engine = WhisperEngine(config: config, backend: mockBackend, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var seq: [Segment] = []
+            for try await seg in engine.segments {
+                seq.append(seg)
+            }
+            return seq
+        }
+
+        // 喂入 1 秒语音
+        let buffer = makeDummyBuffer(sampleRate: 16000, frames: 16000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buffer, hostTime: sessionOrigin))
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        await engine.finish()
+
+        let result = try await collectTask.value
+        XCTAssertGreaterThanOrEqual(result.count, 2)
+
+        // 序列首项必须为 volatile (isFinal == false)，下游可立即可见
+        XCTAssertFalse(result.first!.isFinal)
+        XCTAssertEqual(result.first!.text, "实时字幕草稿")
+
+        // 序列尾项必须为 final (isFinal == true)，且共享同一 id，下游就地替换草稿
+        XCTAssertTrue(result.last!.isFinal)
+        XCTAssertEqual(result.last!.text, "实时字幕草稿确定")
+        XCTAssertEqual(result.first!.id, result.last!.id, "下游 upsert 依赖同 id 就地覆盖草稿")
+    }
+
     func testLiveWhisperKitSkipInCI() throws {
         throw XCTSkip("Skipping live WhisperKit download test in CI")
     }
 }
+

@@ -35,4 +35,11 @@ final class TimeConverterTests: XCTestCase {
         XCTAssertGreaterThan(sec, 0)
         XCTAssertFalse(sec.isNaN)
     }
+
+    func testSecondsToTicks() {
+        let converter = TimeConverter(numer: 1, denom: 1)
+        XCTAssertEqual(converter.secondsToTicks(1.0), 1_000_000_000)
+        XCTAssertEqual(converter.secondsToTicks(0.5), 500_000_000)
+        XCTAssertEqual(converter.secondsToTicks(0.0), 0)
+    }
 }

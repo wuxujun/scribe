@@ -189,6 +189,8 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
     public let timeConverter: TimeConverter
     /// 内部音频缓冲容量上限（默认 1000）。
     public let bufferLimit: Int
+    /// 简繁文字规范化器。
+    public let scriptNormalizer: any ChineseScriptNormalizing
 
     /// 成功入队待处理的音频 buffer 计数（用于可观测性与测试验证）。
     public private(set) var enqueuedBufferCount: Int = 0
@@ -325,16 +327,23 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
     ///   - timeConverter: 时间戳转换器。
     ///   - runner: 可选的内部运行器（用于单元测试注入）。
     ///   - bufferLimit: 内部音频缓冲容量上限，默认为 1000。
+    ///   - enableScriptNormalization: 是否启用简繁归一化至简体（nil 时根据 config.locale 自动判定）。
+    ///   - scriptNormalizer: 可选的简繁规范化器（nil 时根据 enableScriptNormalization 自动配置）。
     public init(
         config: ASRConfig,
         timeConverter: TimeConverter = TimeConverter(),
         runner: (any AppleSpeechRunnerProtocol)? = nil,
-        bufferLimit: Int = 1000
+        bufferLimit: Int = 1000,
+        enableScriptNormalization: Bool? = nil,
+        scriptNormalizer: (any ChineseScriptNormalizing)? = nil
     ) {
         self.config = config
         self.timeConverter = timeConverter
         self.bufferLimit = max(1, bufferLimit)
         self.runner = runner ?? DefaultAppleSpeechRunner(bufferLimit: bufferLimit)
+
+        let shouldNormalize = enableScriptNormalization ?? ChineseScriptNormalizer.shouldNormalize(for: config.locale)
+        self.scriptNormalizer = scriptNormalizer ?? ChineseScriptNormalizer(isEnabled: shouldNormalize)
 
         var continuation: AsyncThrowingStream<Segment, Error>.Continuation!
         self._segmentsStream = AsyncThrowingStream<Segment, Error> { c in
@@ -411,6 +420,7 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
             let config = self.config
             let timeConverter = self.timeConverter
             let segContinuation = self._segmentsContinuation
+            let scriptNormalizer = self.scriptNormalizer
 
             self.processingTask = Task { [weak self] in
                 do {
@@ -420,7 +430,17 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
                         timeConverter: timeConverter,
                         bufferStream: bufferStream,
                         segmentSink: { segment in
-                            segContinuation.yield(segment)
+                            let normalizedText = scriptNormalizer.normalize(segment.text)
+                            let finalSeg = Segment(
+                                id: segment.id,
+                                speaker: segment.speaker,
+                                start: segment.start,
+                                end: segment.end,
+                                text: normalizedText,
+                                isFinal: segment.isFinal,
+                                confidence: segment.confidence
+                            )
+                            segContinuation.yield(finalSeg)
                         }
                     )
                 } catch {

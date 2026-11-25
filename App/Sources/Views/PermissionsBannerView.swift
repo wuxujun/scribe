@@ -1,14 +1,14 @@
 import ScribeCore
 import SwiftUI
 
-/// 权限警告横幅视图。
+/// 权限警告横幅视图（展示于菜单栏弹出视图顶部）。
 public struct PermissionsBannerView: View {
     public let kind: PermissionKind
-    public let onOpenSettings: () -> Void
+    public let onOpenGuide: () -> Void
 
-    public init(kind: PermissionKind, onOpenSettings: @escaping () -> Void) {
+    public init(kind: PermissionKind, onOpenGuide: @escaping () -> Void) {
         self.kind = kind
-        self.onOpenSettings = onOpenSettings
+        self.onOpenGuide = onOpenGuide
     }
 
     public var body: some View {
@@ -25,8 +25,8 @@ public struct PermissionsBannerView: View {
                 .font(.caption2)
                 .foregroundColor(.secondary)
 
-            Button(action: onOpenSettings) {
-                Text(NSLocalizedString("打开系统设置", comment: ""))
+            Button(action: onOpenGuide) {
+                Text(NSLocalizedString("打开权限引导", comment: ""))
                     .font(.caption2.bold())
             }
             .buttonStyle(.borderedProminent)
@@ -56,9 +56,9 @@ public struct PermissionsBannerView: View {
     private var messageText: String {
         switch kind {
         case .screenRecording:
-            return "Scribe 需要屏幕录制与系统音频捕获权限，以便实时转写会议对方的声音。"
+            return NSLocalizedString("Scribe 需要屏幕录制与系统音频捕获权限，以便实时转写会议对方的声音。", comment: "")
         case .microphone:
-            return "Scribe 需要麦克风权限，以便实时转写您的发言声音。"
+            return NSLocalizedString("Scribe 需要麦克风权限，以便实时转写您的发言声音。", comment: "")
         }
     }
 }

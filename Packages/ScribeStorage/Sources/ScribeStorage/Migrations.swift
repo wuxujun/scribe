@@ -63,6 +63,58 @@ public struct ScribeStorageMigrator: Sendable {
             """)
         }
 
+        // v2: 中文全文检索（D-3: unicode61 + CJK 按字分词方案）
+        migrator.registerMigration("v2_cjk_fts") { db in
+            // 1. 给 segments 表增加 cjk_text 存储列
+            try db.execute(sql: "ALTER TABLE segments ADD COLUMN cjk_text TEXT;")
+
+            // 2. 为已有数据填充 cjk_text 索引字段
+            let rows = try Row.fetchAll(db, sql: "SELECT rowid, text FROM segments")
+            for row in rows {
+                let rowid: Int64 = row["rowid"]
+                let text: String = row["text"]
+                let tokenized = CJKTokenizer.tokenize(text)
+                try db.execute(
+                    sql: "UPDATE segments SET cjk_text = ? WHERE rowid = ?",
+                    arguments: [tokenized, rowid]
+                )
+            }
+
+            // 3. 删除 v1 旧触发器与旧 FTS 虚拟表
+            try db.execute(sql: """
+                DROP TRIGGER IF EXISTS segments_ai;
+                DROP TRIGGER IF EXISTS segments_ad;
+                DROP TRIGGER IF EXISTS segments_au;
+                DROP TABLE IF EXISTS segments_fts;
+            """)
+
+            // 4. 重建 segments_fts 虚拟表与同步触发器
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE segments_fts USING fts5(
+                    cjk_text,
+                    content='segments',
+                    content_rowid='rowid',
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER segments_ai AFTER INSERT ON segments BEGIN
+                    INSERT INTO segments_fts(rowid, cjk_text) VALUES (new.rowid, coalesce(new.cjk_text, new.text));
+                END;
+
+                CREATE TRIGGER segments_ad AFTER DELETE ON segments BEGIN
+                    INSERT INTO segments_fts(segments_fts, rowid, cjk_text) VALUES('delete', old.rowid, coalesce(old.cjk_text, old.text));
+                END;
+
+                CREATE TRIGGER segments_au AFTER UPDATE ON segments BEGIN
+                    INSERT INTO segments_fts(segments_fts, rowid, cjk_text) VALUES('delete', old.rowid, coalesce(old.cjk_text, old.text));
+                    INSERT INTO segments_fts(rowid, cjk_text) VALUES (new.rowid, coalesce(new.cjk_text, new.text));
+                END;
+            """)
+
+            // 5. 将已有数据重新索引进 FTS
+            try db.execute(sql: "INSERT INTO segments_fts(segments_fts) VALUES('rebuild');")
+        }
+
         return migrator
     }
 

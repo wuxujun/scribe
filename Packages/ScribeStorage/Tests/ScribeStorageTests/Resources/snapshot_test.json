@@ -1,0 +1,41 @@
+{
+  "schemaVersion" : 1,
+  "segments" : [
+    {
+      "confidence" : 0.95,
+      "end" : 4.8,
+      "id" : "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+      "isFinal" : true,
+      "speaker" : "me",
+      "start" : 1.5,
+      "text" : "大家好，今天我们来评审 Scribe 的导出模块设计。"
+    },
+    {
+      "confidence" : 0.98,
+      "end" : 9,
+      "id" : "22222222-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+      "isFinal" : true,
+      "speaker" : "remote",
+      "start" : 5.2,
+      "text" : "收到，导出支持 TXT、Markdown、SRT、VTT 和 JSON 五种格式。"
+    },
+    {
+      "confidence" : 0.92,
+      "end" : 14.5,
+      "id" : "33333333-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+      "isFinal" : true,
+      "speaker" : "me",
+      "start" : 10,
+      "text" : "没错，字幕需要支持按标点拆行，时间按字数分配。"
+    }
+  ],
+  "session" : {
+    "audioPath" : "\/path\/to\/meeting.m4a",
+    "endedAt" : "2024-11-25T08:10:00Z",
+    "engine" : "whisper",
+    "id" : "11111111-2222-3333-4444-555555555555",
+    "startedAt" : "2024-11-25T08:00:00Z",
+    "summary" : "讨论了 Scribe 整体架构设计及导出功能需求。",
+    "title" : "Scribe 架构设计评审会议"
+  }
+}

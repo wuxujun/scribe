@@ -36,4 +36,13 @@ public struct TimeConverter: Sendable {
             return -ticksToSeconds(origin - target)
         }
     }
+
+    /// 将秒转换为 ticks。
+    public func secondsToTicks(_ seconds: TimeInterval) -> UInt64 {
+        guard timebase.numer > 0 else { return 0 }
+        guard seconds > 0 else { return 0 }
+        let nanos = seconds * 1_000_000_000.0
+        let ticks = nanos * Double(timebase.denom) / Double(timebase.numer)
+        return UInt64(ticks.rounded())
+    }
 }

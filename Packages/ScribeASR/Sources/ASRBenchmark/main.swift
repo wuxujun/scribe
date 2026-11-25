@@ -1,0 +1,154 @@
+import Foundation
+import ScribeASR
+import ScribeCore
+
+@main
+struct ASRBenchmarkMain {
+    static func main() async {
+        print("==================================================")
+        print("        Scribe ASRBenchmark 评测工具 (0-4)         ")
+        print("==================================================")
+
+        let args = CommandLine.arguments
+
+        var manifestPath = "Benchmarks/manifest.json"
+        var outputDir = "Benchmarks/results"
+        var selectedEngine = "all" // "whisper", "apple", "all"
+        var whisperModels = ["openai_whisper-tiny", "openai_whisper-base"]
+        var feedMode: BenchmarkFeedMode = .accelerated
+        var verbose = false
+
+        var i = 1
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--manifest", i + 1 < args.count {
+                i += 1
+                manifestPath = args[i]
+            } else if arg == "--output", i + 1 < args.count {
+                i += 1
+                outputDir = args[i]
+            } else if arg == "--engine", i + 1 < args.count {
+                i += 1
+                selectedEngine = args[i].lowercased()
+            } else if arg == "--models", i + 1 < args.count {
+                i += 1
+                whisperModels = args[i].split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+            } else if arg == "--mode", i + 1 < args.count {
+                i += 1
+                if args[i].lowercased() == "realtime" {
+                    feedMode = .realtime
+                } else {
+                    feedMode = .accelerated
+                }
+            } else if arg == "--verbose" {
+                verbose = true
+            } else if arg == "--help" || arg == "-h" {
+                printUsage()
+                return
+            }
+            i += 1
+        }
+
+        // 自动探测 manifestPath
+        var resolvedManifestURL = URL(fileURLWithPath: manifestPath)
+        if !FileManager.default.fileExists(atPath: resolvedManifestURL.path) {
+            let fallbackURL = URL(fileURLWithPath: "../../Benchmarks/manifest.json")
+            if FileManager.default.fileExists(atPath: fallbackURL.path) {
+                resolvedManifestURL = fallbackURL
+            }
+        }
+
+        guard FileManager.default.fileExists(atPath: resolvedManifestURL.path) else {
+            print("[错误] 未找到 manifest 文件: \(resolvedManifestURL.path)")
+            print("请确认 Benchmarks/manifest.json 是否存在，或使用 --manifest <path> 指定。")
+            return
+        }
+
+        print("Manifest 路径: \(resolvedManifestURL.path)")
+        let manifest: BenchmarkManifest
+        do {
+            manifest = try BenchmarkManifest.load(from: resolvedManifestURL)
+            print("成功加载清单，包含 \(manifest.items.count) 个评测素材条目。")
+        } catch {
+            print("[错误] 加载 manifest 失败: \(error)")
+            return
+        }
+
+        // 确定待评测的引擎目标
+        var targets: [BenchmarkEngineTarget] = []
+        if selectedEngine == "all" || selectedEngine == "whisper" {
+            for m in whisperModels {
+                targets.append(BenchmarkEngineTarget(engine: .whisper, whisperModel: m))
+            }
+        }
+        if selectedEngine == "all" || selectedEngine == "apple" || selectedEngine == "applespeech" {
+            targets.append(BenchmarkEngineTarget(engine: .appleSpeech))
+        }
+
+        print("评测目标引擎:")
+        for t in targets {
+            print(" - \(t.displayName)")
+        }
+        print("喂入模式: \(feedMode == .realtime ? "实时速率 (1.0x)" : "加速模式 (accelerated)")")
+
+        let manifestDir = resolvedManifestURL.deletingLastPathComponent()
+        let runner = BenchmarkRunner(
+            manifest: manifest,
+            manifestDir: manifestDir,
+            feedMode: feedMode
+        )
+
+        let report = await runner.run(targets: targets) { msg in
+            if verbose || msg.contains("[未实测]") || msg.contains("评测中") {
+                print(msg)
+            }
+        }
+
+        // 输出结果至 JSON
+        var resolvedOutputDir = URL(fileURLWithPath: outputDir)
+        if !FileManager.default.fileExists(atPath: resolvedOutputDir.path) {
+            let fallbackOut = URL(fileURLWithPath: "../../Benchmarks/results")
+            if FileManager.default.fileExists(atPath: fallbackOut.deletingLastPathComponent().path) {
+                resolvedOutputDir = fallbackOut
+            }
+        }
+        try? FileManager.default.createDirectory(at: resolvedOutputDir, withIntermediateDirectories: true)
+
+        let resultFilename = "benchmark_report_\(ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")).json"
+        let outputJSONURL = resolvedOutputDir.appendingPathComponent(resultFilename)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            let jsonData = try encoder.encode(report)
+            try jsonData.write(to: outputJSONURL)
+            print("\n[完成] 评测数据已保存至: \(outputJSONURL.path)")
+        } catch {
+            print("[警告] 无法保存评测 JSON: \(error)")
+        }
+
+        print("\n=== 评测报告概览 ===")
+        if report.isDryRunOrUntested {
+            print("⚠️ 注意: Benchmarks/audio/ 暂无音频素材，所有评测条目状态为「未实测」。")
+            print("评测框架与素材清单模板均已就绪。素材准备完毕后重新运行本工具即可输出完整实测数据。")
+        } else {
+            print("✅ 实测已完成，详细指标见 JSON 结果文件与 Docs/asr-benchmark.md。")
+        }
+        print("==================================================")
+    }
+
+    private static func printUsage() {
+        print("""
+        用法: swift run ASRBenchmark [选项]
+
+        选项:
+          --manifest <path>    指定 manifest.json 路径 (默认 Benchmarks/manifest.json)
+          --output <dir>       结果 JSON 输出目录 (默认 Benchmarks/results/)
+          --engine <kind>      指定评测引擎 (whisper, apple, all，默认 all)
+          --models <list>      指定 Whisper 模型 (逗号分隔，如 openai_whisper-tiny,openai_whisper-base)
+          --mode <mode>        音频喂入速率 (accelerated 或 realtime，默认 accelerated)
+          --verbose            输出详细执行日志
+          --help, -h           显示此帮助信息
+        """)
+    }
+}

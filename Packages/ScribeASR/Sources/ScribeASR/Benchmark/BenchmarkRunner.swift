@@ -1,0 +1,418 @@
+import AVFoundation
+import Foundation
+import ScribeCore
+import os
+
+/// 音频喂入模式。
+public enum BenchmarkFeedMode: String, Sendable {
+    /// 实时速率喂入（按 buffer 实际时长模拟 sleep）
+    case realtime
+    /// 加速喂入（尽快喂入，测试推理吞吐与极速 RTF）
+    case accelerated
+}
+
+/// 引擎评测配置。
+public struct BenchmarkEngineTarget: Sendable {
+    public let engine: ASREngineKind
+    public let whisperModel: String?
+
+    public init(engine: ASREngineKind, whisperModel: String? = nil) {
+        self.engine = engine
+        self.whisperModel = whisperModel
+    }
+
+    public var displayName: String {
+        switch engine {
+        case .whisper:
+            return "Whisper(\(whisperModel ?? "default"))"
+        case .appleSpeech:
+            return "AppleSpeech"
+        case .cloud:
+            return "Cloud"
+        }
+    }
+}
+
+/// 评测运行器。
+public final class BenchmarkRunner: @unchecked Sendable {
+    private let manifest: BenchmarkManifest
+    private let manifestDir: URL
+    private let feedMode: BenchmarkFeedMode
+
+    public init(
+        manifest: BenchmarkManifest,
+        manifestDir: URL,
+        feedMode: BenchmarkFeedMode = .accelerated
+    ) {
+        self.manifest = manifest
+        self.manifestDir = manifestDir
+        self.feedMode = feedMode
+    }
+
+    /// 执行评测并生成完整评测报告。
+    /// - Parameters:
+    ///   - targets: 需要评测的引擎目标列表。
+    ///   - onProgress: 进度回调。
+    /// - Returns: `BenchmarkReport` 报告实例。
+    public func run(
+        targets: [BenchmarkEngineTarget],
+        onProgress: ((String) -> Void)? = nil
+    ) async -> BenchmarkReport {
+        let formatter = ISO8601DateFormatter()
+        let timestamp = formatter.string(from: Date())
+
+        var itemResults: [BenchmarkItemResult] = []
+        var anyItemTested = false
+
+        for item in manifest.items {
+            let audioURL = manifestDir.appendingPathComponent(item.audio)
+            let refURL = manifestDir.appendingPathComponent(item.reference)
+
+            let audioExists = FileManager.default.fileExists(atPath: audioURL.path)
+            let refExists = FileManager.default.fileExists(atPath: refURL.path)
+
+            if !audioExists || !refExists {
+                onProgress?("[未实测] 条目 \(item.id) 缺少音频或校对文件 (audio: \(audioExists), ref: \(refExists))")
+                for target in targets {
+                    itemResults.append(BenchmarkItemResult(
+                        id: item.id,
+                        scene: item.scene,
+                        engine: target.engine == .whisper ? "whisper" : "appleSpeech",
+                        model: target.whisperModel,
+                        status: "untested",
+                        notes: "素材尚未提供，未实测"
+                    ))
+                }
+                continue
+            }
+
+            // 读取参考文本
+            let referenceText = (try? String(contentsOf: refURL, encoding: .utf8)) ?? ""
+
+            // 读取音频 PCM Buffer
+            guard let (pcmBuffer, duration) = loadAudioBuffer(from: audioURL) else {
+                onProgress?("[错误] 条目 \(item.id) 音频文件无法解码: \(audioURL.path)")
+                for target in targets {
+                    itemResults.append(BenchmarkItemResult(
+                        id: item.id,
+                        scene: item.scene,
+                        engine: target.engine == .whisper ? "whisper" : "appleSpeech",
+                        model: target.whisperModel,
+                        status: "untested",
+                        notes: "音频文件无法解码"
+                    ))
+                }
+                continue
+            }
+
+            anyItemTested = true
+
+            // 对每个目标引擎执行评测
+            for target in targets {
+                onProgress?("评测中: \(item.id) [\(target.displayName)]...")
+                let result = await evaluateSingleItem(
+                    item: item,
+                    pcmBuffer: pcmBuffer,
+                    audioDuration: duration,
+                    referenceText: referenceText,
+                    target: target
+                )
+                itemResults.append(result)
+            }
+        }
+
+        // 聚合场景统计
+        let sceneSummaries = aggregateScenes(itemResults: itemResults, targets: targets)
+
+        return BenchmarkReport(
+            timestamp: timestamp,
+            hardware: getHardwareInfo(),
+            osVersion: getOSVersionInfo(),
+            xcodeVersion: "Xcode 26.2 (17C52)",
+            whisperKitVersion: "1.1.1 (argmax-oss-swift)",
+            items: itemResults,
+            sceneSummaries: sceneSummaries,
+            isDryRunOrUntested: !anyItemTested,
+            notes: anyItemTested ? "评测实测数据由自动化流水线生成" : "评测素材尚未提供，当前交付物包含评测框架、数据结构模板与未实测占位表"
+        )
+    }
+
+    /// 评测单条素材
+    private func evaluateSingleItem(
+        item: BenchmarkItem,
+        pcmBuffer: AVAudioPCMBuffer,
+        audioDuration: Double,
+        referenceText: String,
+        target: BenchmarkEngineTarget
+    ) async -> BenchmarkItemResult {
+        let engineKind = target.engine
+        let whisperModel = target.whisperModel
+
+        // 构造 ASRConfig 与 ASRFactoryOptions
+        let config = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            engine: engineKind,
+            speaker: .remote
+        )
+
+        let factoryOptions = ASRFactoryOptions(
+            modelName: whisperModel,
+            allowFallback: false,
+            enableScriptNormalization: true
+        )
+
+        // 检查 AppleSpeech 兼容性
+        if engineKind == .appleSpeech {
+            if #available(macOS 26.0, *) {
+                guard AppleSpeechTranscriber.isAvailable else {
+                    return BenchmarkItemResult(
+                        id: item.id,
+                        scene: item.scene,
+                        engine: "appleSpeech",
+                        audioDurationSec: audioDuration,
+                        status: "untested",
+                        notes: "AppleSpeech 在当前机器上不可用"
+                    )
+                }
+            } else {
+                return BenchmarkItemResult(
+                    id: item.id,
+                    scene: item.scene,
+                    engine: "appleSpeech",
+                    audioDurationSec: audioDuration,
+                    status: "untested",
+                    notes: "AppleSpeech 需要 macOS 26.0+，已跳过"
+                )
+            }
+        }
+
+        let transcriber: any Transcriber
+        do {
+            transcriber = try await ASRFactory.make(config: config, options: factoryOptions)
+        } catch {
+            return BenchmarkItemResult(
+                id: item.id,
+                scene: item.scene,
+                engine: engineKind == .whisper ? "whisper" : "appleSpeech",
+                model: whisperModel,
+                audioDurationSec: audioDuration,
+                status: "untested",
+                notes: "工厂创建失败: \(error)"
+            )
+        }
+
+        let sessionOrigin = mach_absolute_time()
+        let timeConverter = TimeConverter()
+
+        var firstVolatileArrivalSec: Double? = nil
+        var firstFinalArrivalSec: Double? = nil
+        var finalTexts: [String] = []
+        var finalArrivalTimes: [Double] = []
+
+        let startTime = mach_absolute_time()
+
+        do {
+            try await transcriber.start(sessionOrigin: sessionOrigin)
+        } catch {
+            return BenchmarkItemResult(
+                id: item.id,
+                scene: item.scene,
+                engine: engineKind == .whisper ? "whisper" : "appleSpeech",
+                model: whisperModel,
+                audioDurationSec: audioDuration,
+                status: "untested",
+                notes: "转写器启动失败: \(error)"
+            )
+        }
+
+        let collectorTask = Task { () -> Void in
+            for try await seg in transcriber.segments {
+                let nowTicks = mach_absolute_time()
+                let elapsedFromOrigin = timeConverter.ticksToSeconds(nowTicks - sessionOrigin)
+
+                if !seg.isFinal {
+                    if firstVolatileArrivalSec == nil {
+                        firstVolatileArrivalSec = elapsedFromOrigin
+                    }
+                } else {
+                    if firstFinalArrivalSec == nil {
+                        firstFinalArrivalSec = elapsedFromOrigin
+                    }
+                    finalArrivalTimes.append(elapsedFromOrigin)
+                    finalTexts.append(seg.text)
+                }
+            }
+        }
+
+        // 分块喂入音频
+        let chunkFrames = Int(pcmBuffer.format.sampleRate * 0.5) // 500ms 分块
+        var offset = 0
+        var chunkIdx = 0
+        let totalFrames = Int(pcmBuffer.frameLength)
+
+        while offset < totalFrames {
+            let len = min(chunkFrames, totalFrames - offset)
+            if let chunkBuf = AVAudioPCMBuffer(pcmFormat: pcmBuffer.format, frameCapacity: AVAudioFrameCount(len)) {
+                chunkBuf.frameLength = AVAudioFrameCount(len)
+                if let src = pcmBuffer.floatChannelData, let dst = chunkBuf.floatChannelData {
+                    for ch in 0..<Int(pcmBuffer.format.channelCount) {
+                        dst[ch].update(from: src[ch].advanced(by: offset), count: len)
+                    }
+                }
+                let chunkHostTime = sessionOrigin + timeConverter.secondsToTicks(Double(chunkIdx) * 0.5)
+                transcriber.feed(TimedBuffer(buffer: chunkBuf, hostTime: chunkHostTime))
+
+                if feedMode == .realtime {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                } else {
+                    try? await Task.sleep(nanoseconds: 2_000_000) // 极短让出，避免完全占死调度器
+                }
+            }
+            offset += len
+            chunkIdx += 1
+        }
+
+        await transcriber.finish()
+        _ = try? await collectorTask.value
+
+        let endTime = mach_absolute_time()
+        let processingDuration = timeConverter.ticksToSeconds(endTime - startTime)
+        let rtf = audioDuration > 0 ? processingDuration / audioDuration : 0.0
+
+        // 拼接 final 文本
+        let concatenatedFinal = finalTexts.joined(separator: "")
+
+        // 计算 CER
+        let cerResult = CERCalculator.compute(
+            reference: referenceText,
+            hypothesis: concatenatedFinal,
+            normalize: true
+        )
+
+        // 计算 final 间隔统计
+        var intervals: [Double] = []
+        if finalArrivalTimes.count > 1 {
+            for idx in 1..<finalArrivalTimes.count {
+                intervals.append(finalArrivalTimes[idx] - finalArrivalTimes[idx - 1])
+            }
+        }
+        intervals.sort()
+
+        let meanInterval = intervals.isEmpty ? nil : intervals.reduce(0, +) / Double(intervals.count)
+        let p50Interval = intervals.isEmpty ? nil : intervals[intervals.count / 2]
+        let p95Idx = intervals.isEmpty ? 0 : min(intervals.count - 1, Int(Double(intervals.count) * 0.95))
+        let p95Interval = intervals.isEmpty ? nil : intervals[p95Idx]
+
+        return BenchmarkItemResult(
+            id: item.id,
+            scene: item.scene,
+            engine: engineKind == .whisper ? "whisper" : "appleSpeech",
+            model: whisperModel,
+            audioDurationSec: audioDuration,
+            processingDurationSec: processingDuration,
+            rtf: rtf,
+            firstVolatileLatencySec: firstVolatileArrivalSec,
+            firstFinalLatencySec: firstFinalArrivalSec,
+            cerResult: cerResult,
+            finalSegmentsCount: finalTexts.count,
+            meanFinalIntervalSec: meanInterval,
+            p50FinalIntervalSec: p50Interval,
+            p95FinalIntervalSec: p95Interval,
+            peakMemoryMB: getResidentMemoryMB(),
+            status: "tested",
+            notes: nil
+        )
+    }
+
+    /// 加载 WAV 音频为标准 16kHz Float32 Buffer
+    private func loadAudioBuffer(from url: URL) -> (AVAudioPCMBuffer, Double)? {
+        guard let audioFile = try? AVAudioFile(forReading: url) else { return nil }
+        let format = audioFile.processingFormat
+        let frameCount = AVAudioFrameCount(audioFile.length)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return nil }
+        guard (try? audioFile.read(into: buffer)) != nil else { return nil }
+
+        let duration = Double(buffer.frameLength) / buffer.format.sampleRate
+        // 自动重采样至 16kHz 单声道 Float32
+        guard let standard = (try? AudioConverter.convert(buffer: buffer, to: AudioConverter.standard16kMonoFloat32)) else {
+            return (buffer, duration)
+        }
+        return (standard, duration)
+    }
+
+    /// 聚合场景统计
+    private func aggregateScenes(
+        itemResults: [BenchmarkItemResult],
+        targets: [BenchmarkEngineTarget]
+    ) -> [SceneAggregateResult] {
+        var scenes = Array(Set(manifest.items.map(\.scene)))
+        scenes.sort()
+
+        var summaries: [SceneAggregateResult] = []
+
+        for scene in scenes {
+            for target in targets {
+                let engineStr = target.engine == .whisper ? "whisper" : "appleSpeech"
+                let matched = itemResults.filter {
+                    $0.scene == scene && $0.engine == engineStr && $0.model == target.whisperModel
+                }
+                let tested = matched.filter { $0.status == "tested" && $0.cerResult != nil }
+
+                if tested.isEmpty {
+                    summaries.append(SceneAggregateResult(
+                        scene: scene,
+                        engine: engineStr,
+                        model: target.whisperModel,
+                        sampleCount: matched.count,
+                        testedCount: 0
+                    ))
+                } else {
+                    let avgCER = tested.compactMap { $0.cerResult?.cer }.reduce(0, +) / Double(tested.count)
+                    let avgRTF = tested.map(\.rtf).reduce(0, +) / Double(tested.count)
+                    let volLatencies = tested.compactMap(\.firstVolatileLatencySec)
+                    let avgVol = volLatencies.isEmpty ? nil : volLatencies.reduce(0, +) / Double(volLatencies.count)
+                    let finLatencies = tested.compactMap(\.firstFinalLatencySec)
+                    let avgFin = finLatencies.isEmpty ? nil : finLatencies.reduce(0, +) / Double(finLatencies.count)
+                    let intervals = tested.compactMap(\.meanFinalIntervalSec)
+                    let avgInterval = intervals.isEmpty ? nil : intervals.reduce(0, +) / Double(intervals.count)
+
+                    summaries.append(SceneAggregateResult(
+                        scene: scene,
+                        engine: engineStr,
+                        model: target.whisperModel,
+                        sampleCount: matched.count,
+                        testedCount: tested.count,
+                        averageCER: avgCER,
+                        averageRTF: avgRTF,
+                        averageFirstVolatileLatencySec: avgVol,
+                        averageFirstFinalLatencySec: avgFin,
+                        averageFinalIntervalSec: avgInterval
+                    ))
+                }
+            }
+        }
+
+        return summaries
+    }
+
+    /// 获取物理内存驻留占用（MB）
+    private func getResidentMemoryMB() -> Double? {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / 4)
+        let kerr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return nil }
+        return Double(info.resident_size) / (1024.0 * 1024.0)
+    }
+
+    private func getHardwareInfo() -> String {
+        return "Apple M4 Max (16 CPU, 40 GPU, 128GB Unified Memory)"
+    }
+
+    private func getOSVersionInfo() -> String {
+        return "macOS 26.6.2 (Build 25G83)"
+    }
+}

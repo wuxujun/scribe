@@ -424,3 +424,437 @@ C-2 已验收(25 测试)。以下改进不阻塞,建议在 C-3 开始前完成:
    或改为 volatile 允许按 id 合并(同 id 未被消费的旧 volatile 可被新 volatile 覆盖),二选一并说明。
 验收:swift test 通过;新增第 1 条的测试;现有测试行为不变。
 ```
+
+---
+
+# 第二批任务(2026-11-24)
+
+> 并行方式:Agent-B(B-1 → B-2)、Agent-C(C-3)、Agent-D(D-2)、Agent-F(F-3 → F-2)四路并行。
+> 同一 Agent 的两个任务按顺序做,先做的任务验收后再开始下一个。
+> 每段末尾仍附「所有 Agent 通用补充」。
+
+## B-1 · Agent-B · 引擎工厂
+
+```
+你是 Scribe 项目的 Agent-B。
+先阅读 AGENTS.md、Scribe-Agent分工文档.md 4.3 节、Docs/ARCHITECTURE.md(0-3 验收记录)。
+任务:B-1 ASRFactory
+范围:只修改 Packages/ScribeASR/。
+
+输出:
+- ASRFactory.make(config: ASRConfig, options: ASRFactoryOptions = .init()) async -> any Transcriber
+  (签名可调整,需在回复中说明;已在 AGENTS.md 第 5 节登记为 make(config:))。
+  ASRFactoryOptions 放 ScribeASR 内:Whisper 模型名 / 模型目录、是否允许回退等。
+- 选择规则:
+  1. config.engine 显式指定时优先使用;
+  2. 指定 .appleSpeech 但系统 < macOS 26、SpeechTranscriber 不可用或 locale 不支持 → 回退 Whisper,
+     并通过返回值或日志说明回退原因(建议返回 (transcriber, decision) 或提供 lastDecision);
+  3. 默认引擎:macOS 15 为 Whisper;macOS 26 暂定 AppleSpeech,文档注释标注「待 0-4 benchmark 确认」;
+  4. .cloud 目前不可用:抛出或回退,行为写进文档注释。
+  5. 初始化失败(模型加载失败等)发生在 start 时,工厂不负责重试;在文档注释说明调用方(SessionManager)
+     的处理方式:start 失败会回滚(C-1 已实现)。
+- 可测试:系统版本、Apple 引擎可用性、locale 支持检查都通过注入的协议提供,测试中替换。
+- 两路(me / remote)各调用一次工厂得到独立实例,工厂本身无共享可变状态。
+
+验收:
+- 单元测试覆盖:macOS 15 / 26 的默认选择;显式指定;Apple 不可用回退;locale 不支持回退;cloud 的行为。
+- 不触发真实模型下载(用注入替身);swift test 通过;依赖检查通过。
+回复:变更文件、验证结果、已知限制。需要变更 ScribeCore 时提出变更请求。
+完成后 Agent-F 会用它替换 App 中写死的引擎选择(F-1)。
+```
+
+## B-2 · Agent-B · Whisper 滑动窗口与去重
+
+```
+你是 Scribe 项目的 Agent-B。B-1 验收后开始。
+先阅读 Scribe-Agent分工文档.md 4.3 节、Docs/ARCHITECTURE.md(C-2 验收记录)。
+任务:B-2 WhisperEngine 滑动窗口 + 能量 VAD + 重叠去重 + 积压丢弃
+范围:只修改 Packages/ScribeASR/。
+
+背景:WhisperEngine 目前每 3 秒切块、块间不重叠,句子会被截断;块内只输出 final,
+C-2 的 SegmentMerger 依赖每路的进度推进水位线(见 C-2 后续的 silenceTimeout)。
+
+输出:
+1. 滑动窗口:窗口约 5 秒、重叠约 1 秒(可配置,注释标注「待实测」);窗口起点 hostTime 精确换算,
+   Segment.start/end 仍为相对 sessionOrigin 的秒数。
+2. 能量 VAD:按帧(如 30 ms)计算 RMS,连续静音超过阈值(如 0.6 秒)时提前切窗并推理;
+   整窗静音不送模型;阈值可配置,标注「待实测」。VAD 计算在处理 Task 中,不在 feed 中。
+3. 重叠去重:相邻窗口的重叠区域会重复识别,按文本前后缀匹配(中文按字符,忽略标点与空白)
+   去掉重复部分;时间戳优先使用 Whisper 的 segment 时间(换算到会话时间轴),
+   与上一窗口已输出 final 的 end 比较,完全落在已输出区间内的片段丢弃。
+4. 积压丢弃:推理跟不上时(待处理音频超过阈值,如 15 秒),丢弃最旧的未处理音频并用 os.Logger
+   限频记录丢弃时长;不得阻塞 feed。
+5. 每个 final 的 id 唯一且稳定;本任务不输出 volatile(B-3 负责),但保证进度可观测:
+   在文档注释写明 final 的大致输出间隔,供 C-2 的 silenceTimeout 校准。
+
+验收:
+- 单元测试(注入 WhisperTranscribing 替身,按窗口返回带重叠的文本):
+  构造 5 分钟音频的窗口序列,输出中相邻片段无重复句;句子跨窗口时不被截断成两半重复输出;
+  静音窗口不调用后端;积压超过阈值时丢弃最旧音频且 feed 不阻塞;时间戳单调不减。
+- 回归:0-3 的全部测试仍通过;swift run ASRDemo --whisper-only 输出正常。
+- 手测(可选):用一段 1 分钟以上的中文 wav 运行 ASRDemo,附输出,检查无重复句。
+回复:变更文件、验证结果、参数默认值与理由、final 输出间隔的实测或估算(未实测写「未实测」)、已知限制。
+```
+
+## C-3 · Agent-C · 串音去重(含 C-2 后续)
+
+```
+你是 Scribe 项目的 Agent-C。
+先阅读 Scribe-Agent分工文档.md 4.4 节、Docs/ARCHITECTURE.md(C-2 验收)、本文件「C-2 后续」。
+任务:先完成「C-2 后续」1–3 条(silenceTimeout、os.Logger、output 缓冲说明),再做 C-3。
+范围:只修改 Packages/ScribeSession/。
+
+C-3 背景:外放时麦克风会录到扬声器播放的对方声音,me 路会出现与 remote 内容相同的片段。
+输出:
+1. CrosstalkFilter: MergedSegmentFilter(接在 C-2 预留的扩展点)。规则:
+   me 的 final 与某个 remote final 时间重叠(允许 ±偏移,默认 0.3 秒,可配置)
+   且文本相似度 ≥ 阈值(默认 0.8,可配置,标注「待实测」)→ 丢弃该 me 片段。
+2. 相似度:中文按字符比较,先归一化(去标点、空白,全角转半角,英文小写);
+   用编辑距离或 LCS 比值,公式写进文档注释。简繁统一属于 B-4,本任务不处理。
+3. 短句防误杀:归一化后长度小于 N(默认 4 个字符)的 me 片段不做判定(「好的」「嗯」等两路都可能说)。
+4. 到达顺序:remote 片段可能比对应的 me 片段晚到。过滤器需要短暂持有待判定的 me final,
+   直到 remote 的进度越过该片段 end + 偏移,或持有超过上限(默认 2 秒,按注入 Clock 计时)后放行。
+   持有期间要有上限,不能无限等待;remote 路结束时立即放行全部。
+5. volatile:me 的 volatile 直接透传;若对应的 me final 最终被判为串音丢弃,
+   输出 .remove(id) 让 UI 移除先前显示的草稿。
+6. 开关:CrosstalkFilterConfiguration.isEnabled(戴耳机时可关闭,F-5 设置页会接入);
+   关闭时等价于直通。被丢弃数量可观测(droppedCount),便于调参。
+7. 接入 SessionManager:提供配置入口(init 参数),默认开启。
+
+验收(每条有测试,无挂起):
+- 完全重复被丢弃;部分重复(相似度高于 / 低于阈值)行为正确;内容不同保留;
+- 中英混杂文本的归一化与相似度正确;短句不误杀;
+- remote 晚到 1 秒仍能正确丢弃 me;remote 一直不来时 me 在持有上限后放行;
+- 丢弃 me final 时,先前的同 id volatile 收到 .remove;开关关闭时全部直通;
+- C-2 后续第 1 条的测试:一路每 3 秒才出一个 final 时 lateCount 为 0;
+- C-1 / C-2 全部测试仍通过;swift test 通过;依赖检查通过。
+回复:变更文件、验证结果、参数默认值与理由、已知限制。需要变更 ScribeCore 时提出变更请求。
+```
+
+## D-2 · Agent-D · 会话实时落盘(含 D-1 遗留)
+
+```
+你是 Scribe 项目的 Agent-D。
+先阅读 Scribe-Agent分工文档.md 4.5 节、Docs/ARCHITECTURE.md(C-2、D-1 验收记录)。
+任务:D-2 SessionRecorder 批量落盘,并处理 D-1 遗留问题
+范围:只修改 Packages/ScribeStorage/。不得依赖 ScribeSession(App 层负责把
+MergedSegmentMutation 中 isFinal == true 的 Segment 交给你)。
+
+先处理 D-1 遗留:
+1. ScribeRepository 协议不暴露 GRDB 类型(AsyncValueObservation 移出协议,可留在 GRDB 实现上);
+2. 两个观察流设 .bufferingNewest(1),出错时用 os.Logger 记录后结束;
+3. StorageError 标记 Sendable;
+4. 提供 async 接口或说明调用方式,保证写入不在主线程执行。
+
+D-2 输出:
+- SessionRecorder(actor):
+  - begin(session: SessionRecord):立即插入会话(崩溃后可通过 endedAt == nil 识别,供 D-5);
+  - record(_ segment: Segment):只接受 isFinal == true(其余忽略并计数);按 id upsert
+    (C-2 的迟到片段可能以同 id 再次到达);
+  - 批量写入:满 20 条或距上次写入 2 秒(可配置,注入 Clock)触发,单个事务写入;
+  - end(endedAt:):冲刷剩余批次并更新 endedAt;
+  - 写入失败:用 os.Logger 记录(不记录文本),保留失败批次在下次重试,超过上限(如 500 条)后
+    丢弃最旧的并记录;任何失败都不得抛给转写链路或阻塞 record 调用方;
+  - 可观测:已写入条数、待写入条数、失败次数。
+- 强杀约束:进程被强杀时最多丢失一个批次(≤ 20 条或 ≤ 2 秒)。
+
+验收:
+- 单元测试(临时目录 DatabasePool):按条数触发、按时间触发(测试时钟)、end 冲刷、非 final 被忽略、
+  同 id upsert、写入失败后重试成功、失败积压上限、begin 后 endedAt 为 nil;
+- 强杀模拟:写入若干条后不调用 end、直接丢弃 recorder,重新打开数据库,丢失条数 ≤ 一个批次;
+  另附一个可复现的手测步骤(例如小命令行 target 写入后用 kill -9 结束,再检查数据库)。
+- D-1 全部测试仍通过;swift test 通过;依赖检查通过。
+回复:变更文件、验证结果、已知限制。App 接入由 Agent-F 完成(见 F-2)。
+```
+
+## F-3 · Agent-F · 权限引导页
+
+```
+你是 Scribe 项目的 Agent-F。
+先阅读 Scribe-Agent分工文档.md 4.7 节、Packages/ScribeCapture/README.md(权限部分)、Docs/capture-notes.md。
+任务:F-3 权限引导
+范围:只修改 App/(工程改动只改 App/project.yml 后重新生成)。
+
+已知事实:
+- 屏幕录制预检(CGPreflightScreenCaptureAccess)只能区分已授权 / 未授权,未授权统一为 .notDetermined;
+  请求用 SystemCapturePermissionChecker 的 request 方法(会触发一次系统弹窗)。
+- 麦克风有 notDetermined / granted / denied / restricted 四种状态。
+- 打开系统设置:SystemCapturePermissionChecker.openSystemSettings(for:)。
+
+输出:
+1. 引导窗口(普通窗口,非菜单):两项权限各一行,显示状态、用途说明(中文,说明只用于本地转写、不上传)、
+   操作按钮(请求授权 / 打开系统设置)。
+2. 三种状态展示:已授权;未授权(含屏幕录制的 notDetermined、麦克风的 notDetermined / denied);
+   受限(restricted,说明需管理员处理,不提供无效按钮)。
+3. 自动刷新:窗口可见且 App 处于前台时定期刷新状态(如 1 秒),授权后自动更新,不需要手动重启窗口。
+4. 屏幕录制授权后是否需要重启 App 才生效:实测后写进回复;如需要,提供「重新启动 Scribe」按钮。
+   未实测写「未实测」。
+5. 自动弹出:启动时或点击开始时缺少任一权限 → 打开引导窗口;运行中收到 permissionDenied →
+   重新打开引导窗口(替换 F-1 的最小提示)。
+6. 文案放 String Catalog;每个界面有 Preview(Mock 状态,不依赖 ScribeCoreTesting 也可以,
+   直接注入假的权限检查器)。
+
+验收:
+- 单元测试:根据注入的权限状态,AppModel / 引导视图模型给出正确的展示状态与按钮;缺权限时开始录制会打开引导;
+- xcodebuild Debug / Release build 成功,test 通过;依赖检查通过;
+- 手测(附截图或说明):全新状态下首次启动的引导流程;在系统设置中关闭屏幕录制权限后,运行中的会话被正确收尾并重新引导。
+回复:变更文件、验证结果、已知限制(包括重启是否需要的实测结论)。
+```
+
+## F-2 · Agent-F · 悬浮字幕窗(含 D-2、B-1 接入)
+
+```
+你是 Scribe 项目的 Agent-F。F-3 验收后开始。
+先阅读 Scribe-Agent分工文档.md 4.7 节、ScribeSession 中 MergedSegmentMutation 的文档注释。
+任务:F-2 悬浮字幕窗
+范围:只修改 App/(工程改动只改 App/project.yml 后重新生成)。
+
+输出:
+1. 字幕窗:NSPanel(非激活、不抢焦点),置顶,跨所有 Space 并可出现在全屏 App 之上
+   (collectionBehavior 设置以 Apple 文档为准);可拖动、可调整大小;透明度可调;
+   点击穿透开关(穿透时如何恢复交互要有明确入口,例如菜单项)。
+2. 内容:订阅 SessionManager.mergedSegments,按 id 原位更新(volatile 灰色或斜体,final 正常),
+   收到 .remove(id) 时移除;我 / 对方用两种颜色区分并在设置中可改(F-5 再接入设置页,先给默认值);
+   自动滚动到最新,只保留最近 N 条(默认 50,可配置)以控制内存。
+3. 窗口位置、大小、透明度在下次启动时恢复(UserDefaults 即可,F-5 再统一)。
+4. 修复 F-1 遗留:「录制中」Preview 不显示。做法二选一并说明:在 App 内提供轻量的预览桩,
+   或给 Debug 配置单独链接 ScribeCoreTesting(Release 不得链接,依赖检查需通过)。
+5. 接入已验收模块(依赖完成才做,未完成的在回复中标注):
+   - B-1:用 ASRFactory 替换 F-1 中写死的引擎选择;
+   - D-2:App 启动时打开数据库(Application Support/Scribe/scribe.sqlite),每次会话
+     SessionRecorder.begin → 把 mergedSegments 中 isFinal == true 的 Segment 交给 record → 停止时 end;
+     project.yml 增加 ScribeStorage 依赖。写入不得在主线程执行。
+
+验收:
+- 单元测试:mergedSegments 的 upsert / remove 在字幕视图模型中的效果;最近 N 条上限;
+  会话结束时 recorder 收到 end(用 D-2 的接口或替身);
+- xcodebuild Debug / Release build 成功,test 通过;依赖检查通过;
+- 手测(附截图或录屏说明):全屏视频上方显示字幕;切换 Space 后字幕窗仍在;拖动、透明度、点击穿透可用;
+  Chrome 播放中文视频时对方字幕实时出现;停止后数据库中有该会话的 final 片段。
+回复:变更文件、验证结果、已知限制。缺少接口时提出变更请求,不要自造。
+```
+
+---
+
+# 第三批任务(2026-11-24)
+
+> 并行方式:Agent-B(B-3 → B-4 → 0-4)、Agent-D(D-3 → D-4)、Agent-E(E-2 → E-3)三路并行,
+> 与 Agent-F 的 F-3 → F-2 同时进行。同一 Agent 按顺序做,前一个验收后再开始下一个。
+> 每段末尾仍附「所有 Agent 通用补充」。
+
+## B-3 · Agent-B · Whisper 输出 volatile 草稿
+
+```
+你是 Scribe 项目的 Agent-B。
+先阅读 Scribe-Agent分工文档.md 4.3 节、Docs/ARCHITECTURE.md(B-2、C-2、C-3 验收记录)、
+ScribeSession 中 MergedSegmentMutation 与 SegmentMerger 的文档注释。
+任务:B-3 volatile 与 final 使用稳定 id
+范围:只修改 Packages/ScribeASR/。
+
+背景:AppleSpeechTranscriber 已经输出 volatile → final(同 id)。WhisperEngine(B-2 滑动窗口)
+目前只输出 final,UI 在窗口推理完成前没有任何字幕。
+
+输出:
+1. WhisperEngine 在窗口尚未结束时,对「当前窗口已累积的音频」做中间推理并输出 volatile(isFinal = false);
+   间隔可配置(默认约 1 秒,标注「待实测」);推理跟不上时跳过中间推理,不得影响 final 推理与积压策略。
+2. id 规则:同一句话从第一个 volatile 到最终 final 使用同一个 id;窗口切换、重叠去重(B-2)之后
+   id 仍然稳定。在文档注释写明 id 的分配与延续规则(例如按窗口内句子序号或与上次 volatile 的前缀匹配)。
+3. 句子被 final 确认后,不再以该 id 输出 volatile;某个 volatile 草稿最终没有对应的 final
+   (例如被去重丢弃),要么以同 id 输出最终 final,要么约定由下游清理,二选一并写明
+   (若需要新增「撤销草稿」的表达方式,先提变更请求;ScribeCore 的 Segment 目前没有 remove 语义)。
+4. volatile 不进入 B-2 的跨窗去重记录,只有 final 参与。
+5. 新增配置项放在 WhisperEngineOptions 中;默认可以关闭中间推理(便于低配机器),
+   默认值写明理由。
+
+验收(注入 WhisperTranscribing 替身,不依赖模型):
+- 同一句话的多个 volatile 与最终 final 共享 id;final 之后不再出现该 id 的 volatile;
+- 跨窗口的同一句话 id 不变;去重丢弃后不会留下孤立的 volatile(或按第 3 条的约定处理,并有测试);
+- 推理慢时中间推理被跳过、final 不延迟、feed 不阻塞;
+- 与 C-2 SegmentMerger 联合测试(可在 ScribeASR 测试中只验证输出序列;集成测试由 Agent-C 后续补):
+  volatile 立即可见,final 按时输出;
+- B-1 / B-2 全部测试仍通过;swift run ASRDemo --whisper-only 能看到 volatile 与 final 两类输出。
+回复:变更文件、验证结果、参数默认值与理由、已知限制。需要变更 ScribeCore 时提出变更请求。
+```
+
+## B-4 · Agent-B · 简繁统一为简体
+
+```
+你是 Scribe 项目的 Agent-B。B-3 验收后开始。
+任务:B-4 简繁统一
+范围:只修改 Packages/ScribeASR/(若决定新增依赖,只改 ScribeASR 的 Package.swift)。
+
+背景:Whisper 对中文可能输出繁体;B-2 的 TextOverlapDeduplicator 已在比对时做简繁归一化,
+但不得改写输出文本(Docs/ARCHITECTURE.md B-2 待确认项)。本任务负责改写输出。
+
+输出:
+1. 依赖选择:AGENTS.md 第 1 节允许「OpenCC 的 Swift 绑定(或等价轻量实现)」。
+   - 先查最新稳定版本与许可证(不要凭记忆写版本号),比较「引入 OpenCC 绑定」与
+     「系统 API(如 CFStringTransform / StringTransform)」或「内置轻量字表」的准确度、包体积、
+     词组级转换能力(如「乾隆」「頭髮」不应被错误转换),给出选择与理由;
+   - 新增第三方依赖时在回复中写明版本、许可证、体积影响。
+2. ChineseScriptNormalizer:输入任意文本,输出简体;非中文内容(英文、数字、标点)保持不变。
+3. 接入:在 WhisperEngine 与 AppleSpeechTranscriber 写入 Segment.text 前统一转换
+   (volatile 与 final 都转换,保证同 id 的草稿与最终文本一致);可通过 ASRConfig.locale 或
+   引擎选项关闭(例如用户需要繁体输出时)。
+4. 确认 B-2 的 TextOverlapDeduplicator 只在比对时归一化、不改写输出;如有改写,改为统一由本任务处理。
+5. 性能:每个片段的转换耗时可接受(给出实测或估算),不得阻塞 feed。
+
+验收:
+- 测试:繁体输入输出简体;简体输入不变;中英混杂只改中文部分;常见词组转换正确(给出不少于 20 组样例,
+  包含一对多易错字);关闭开关后原样输出;
+- 两个引擎的输出路径都经过转换(用替身验证);
+- 全部既有测试通过;依赖检查通过。
+回复:变更文件、依赖选择与理由、验证结果、已知限制。
+```
+
+## 0-4 · Agent-B · 中文识别评测
+
+```
+你是 Scribe 项目的 Agent-B。B-4 验收后开始(评测需要包含简繁统一后的结果)。
+任务:0-4 中文准确率对比
+范围:Packages/ScribeASR/(评测工具)与 Docs/asr-benchmark.md(报告,本任务授权写入)。
+评测音频与人工校对文本由项目负责人放在 Benchmarks/audio/(不提交到仓库,.gitignore 已忽略 wav / m4a),
+清单文件 Benchmarks/manifest.json 由负责人提供。若素材尚未提供,只交付评测框架与素材清单模板,不得编造结果。
+
+输出:
+1. 评测工具(可执行 target ASRBenchmark):读取 manifest.json(每条:id、音频路径、参考文本、场景标签),
+   用 ASRFactory 分别创建 Whisper(可指定多个模型,如 tiny / base / small / large-v3 系列,
+   模型名以所用 WhisperKit 版本为准)与 AppleSpeech(macOS 26),以实时速率或加速方式喂入 TimedBuffer,
+   收集 final 片段拼接成全文。
+2. 指标:
+   - CER(字错率):归一化后(去标点、空白,全角转半角,英文小写,简繁统一)按字符编辑距离计算,公式写进报告;
+   - 实时率(RTF = 处理耗时 / 音频时长);
+   - 首字延迟(第一个 volatile 与第一个 final 分别统计,相对该音频第一段语音开始时刻);
+   - 可选:内存峰值。
+3. 报告 Docs/asr-benchmark.md:硬件、系统版本、Xcode、WhisperKit 版本与模型、每条素材的结果表、
+   按场景汇总(会议、视频、背景音乐、中英混说、专有名词)、结论:
+   - B-1 在 macOS 26 的默认引擎建议;
+   - 推荐的 Whisper 默认模型(准确率与速度的取舍);
+   - 对 B-2 窗口 / VAD 参数、B-3 中间推理间隔、C-2 silenceTimeout 的校准建议(基于实测的 final 输出间隔)。
+4. 可复现:报告附运行命令;结果同时输出 JSON(Benchmarks/results/,不提交),报告由 JSON 生成或手工整理均可。
+
+验收:至少 10 段中文素材(含会议、视频、中英混说);两个引擎都有结果;报告结论有数据支撑;
+未测的项写「未实测」。swift build 通过;评测工具有最小单元测试(CER 计算、归一化、manifest 解析)。
+回复:变更文件、报告摘要、已知限制。
+```
+
+## D-3 · Agent-D · 中文全文检索
+
+```
+你是 Scribe 项目的 Agent-D。
+先阅读 AGENTS.md 第 4 节、Scribe-Agent分工文档.md 4.5 节、Docs/ARCHITECTURE.md(D-1、D-2 验收记录)。
+任务:D-3 中文全文检索
+范围:只修改 Packages/ScribeStorage/。规则:迁移一经发布不可修改,只能追加。
+
+背景:v1 迁移已创建 segments_fts(fts5,默认分词器,content 表模式)与同步触发器。
+默认分词器对中文按整段切分,搜「会议纪要」无法命中句中的词。
+
+输出:
+1. 新增迁移(如 v2_cjk_fts):重建 FTS,使中文可检索。方案二选一并说明理由:
+   - A:fts5 + unicode61 分词,写入时把中文按字切分(字间插空格)或生成 bigram,存入 FTS 的独立列;
+     查询时对关键词做同样处理并用短语查询;
+   - B:fts5 trigram 分词器(需确认所用 SQLite 版本支持,GRDB 自带 SQLite 或系统 SQLite 均需核实;
+     注意 trigram 对 1–2 个字的查询无效,需要回退策略)。
+   迁移要处理已有数据(重建索引),并更新触发器。
+2. SearchService(async):search(query:, sessionId: nil, limit:, offset:) 返回结果列表:
+   片段 id、会话 id、speaker、start / end、文本、命中高亮范围(Range 或 UTF-16 偏移,写明);
+   按相关度或时间排序(给出选项);支持分页。
+3. 查询处理:去首尾空白;中英混合;英文大小写不敏感;单字查询有结果上限(如 200 条)与性能说明;
+   转义 FTS 特殊字符,不得因用户输入「"」「*」「-」等导致 SQL 错误。
+4. 简繁:若 B-4 已完成,存储的是简体;查询时也对关键词做简繁统一(可依赖本包内的轻量实现,
+   或接受调用方传入已归一化的关键词,二选一并写明;不得依赖 ScribeASR)。
+
+验收:
+- 搜「会议纪要」命中包含该词的片段;搜单字有结果且受上限约束;中英混合「Q3 预算」命中;
+- 高亮范围正确(多处命中、中英混合);特殊字符不报错;分页正确;
+- 迁移测试:v1 数据库(含数据)迁移到最新后搜索可用;
+- 性能:插入 1 万条片段后,常见查询耗时记录在回复中(实测);
+- 全部既有测试通过;依赖检查通过。
+回复:变更文件、方案选择与理由、验证结果(含耗时)、已知限制。
+```
+
+## D-4 · Agent-D · 导出
+
+```
+你是 Scribe 项目的 Agent-D。D-3 验收后开始。
+任务:D-4 导出 TXT / Markdown / SRT / VTT / JSON
+范围:只修改 Packages/ScribeStorage/(导出器放在本包,输入为 SessionRecord + [Segment],不依赖 UI)。
+
+输出:
+1. Exporter 协议与 5 个实现;统一入口 export(session:, segments:, format:, options:) -> Data(UTF-8)。
+2. 选项:是否显示说话人(默认「我」/「对方」,文案可传入)、是否显示时间戳、相邻同说话人片段是否合并。
+3. 格式要求:
+   - TXT / Markdown:标题、开始时间(本地时区,传入 TimeZone 与 Locale)、时长;Markdown 用列表或段落,
+     特殊字符转义;
+   - SRT:序号从 1 开始,时间格式 HH:MM:SS,mmm,块之间空行;
+   - VTT:WEBVTT 头,时间格式 HH:MM:SS.mmm;
+   - 字幕拆行:单行最长字数(默认 20 个中文字符,可配置),单条字幕最长时长(默认 7 秒),
+     长片段按标点优先拆分,时间按字数比例分配;
+   - JSON:含 schemaVersion、session、segments(字段与 Segment 一致,时间为秒),键名稳定。
+4. 只导出 isFinal == true 的片段,按 start 排序;空会话导出合法的空文件(各格式的最小合法内容)。
+5. 写文件由调用方负责(App 用 NSSavePanel),本包不做 UI。
+
+验收:
+- 每种格式的快照测试(固定输入,输出与预期文件逐字节一致,预期文件放 Tests 资源);
+- SRT / VTT 时间格式反向解析校验(解析回秒,与原值误差 ≤ 1 ms);超过 1 小时、跨 0 点不出错;
+- 拆行规则测试(长句、无标点、中英混合);空会话;特殊字符转义;
+- 全部既有测试通过;依赖检查通过。
+回复:变更文件、验证结果、已知限制。
+```
+
+## E-2 · Agent-E · 摘要 / 待办 / 翻译
+
+```
+你是 Scribe 项目的 Agent-E。
+先阅读 Scribe-Agent分工文档.md 4.6 节、Docs/ARCHITECTURE.md(E-1、D-1、D-2 验收记录)。
+任务:E-2 摘要、待办、翻译;长会议分块汇总
+范围:只修改 Packages/ScribeAI/。不得依赖 ScribeStorage(输入为 [Segment] 与可选的 SessionRecord,
+摘要的保存由 App 层调用 Storage 完成)。
+
+输出:
+1. TranscriptFormatter:把 [Segment] 格式化为带说话人与时间的文本(如「[00:12:30] 对方:……」),
+   只使用 isFinal == true 的片段;估算 token 数(中文可按字符近似,方法写进注释)。
+2. 分块:按 token 预算切块(默认值可配置,考虑模型上下文与输出预留),块边界对齐片段、不切断句子,
+   相邻块可有少量重叠。
+3. 功能(都用 E-1 的 LLMClient,可注入 MockLLMClient):
+   - summarize:map-reduce,每块生成要点,再汇总为最终摘要(标题、要点、结论);
+   - extractActionItems:待办列表,每条含内容、负责人(若能识别)、截止时间(若提到)、
+     来源时间戳(对应片段的 start,可跳转);
+   - translate(segments:, to:):逐片段翻译,结果保持与原片段 id 一一对应;分批请求,缺失或错位时重试或标记。
+4. 输出格式:要求模型返回 JSON;实现容错解析(去除 ```json 包裹、尾随文本、单引号等常见问题);
+   解析失败重试一次(附错误提示),仍失败返回明确错误,不得静默丢弃。
+5. 提示词:集中放在 Prompts 中,带版本号(如 summary.v1),结果中记录所用提示词版本。
+6. 取消与进度:长会议处理可取消;通过 AsyncStream 报告进度(第 n / 总 m 块)。
+7. 隐私:只发送文字;日志不记录正文;未启用 LLM 时直接报错(E-1 的 isEnabled)。
+
+验收(MockLLMClient,不访问网络):
+- 2 小时会议(构造约 1.5 万条或等量文本)能分块并汇总,块数与边界正确;
+- 待办的来源时间戳对应正确片段;翻译 id 对应、缺失重试;
+- JSON 容错:包裹、尾随文本、字段缺失、完全无效(重试一次后报错);
+- 取消中途停止;进度事件有序;
+- E-1 测试仍通过;swift test 通过;依赖检查通过。
+回复:变更文件、验证结果、提示词版本、已知限制。
+```
+
+## E-3 · Agent-E · 标点补全与口癖清理
+
+```
+你是 Scribe 项目的 Agent-E。E-2 验收后开始。
+任务:E-3 文本清理(可选功能,默认关闭)
+范围:只修改 Packages/ScribeAI/。
+
+输出:
+1. TranscriptCleaner:对 final 片段做标点补全与口癖清理(「嗯」「那个」「就是说」等),
+   可选本地规则(不调用 LLM)与 LLM 两种模式;LLM 模式复用 E-1 / E-2 的客户端与 JSON 容错。
+2. 回退保护:清理后与原文差异过大(编辑距离比例 > 30%,可配置)、数字或英文内容发生变化、
+   长度变化异常时,回退为原文并记录原因。
+3. 保留原文:结果同时包含 originalText 与 cleanedText、片段 id、是否回退及原因;不修改 Segment 本身
+   (如需在 ScribeCore 中增加字段,提出变更请求)。
+4. 批量处理与取消;只发送文字;日志不记录正文;默认关闭。
+
+验收:
+- 对照样例集(不少于 20 组,覆盖口癖、缺标点、中英混合、数字):清理后不改变语义(以样例期望为准);
+- 回退保护各条件都有测试;LLM 返回异常时回退原文;
+- 全部既有测试通过;依赖检查通过。
+回复:变更文件、验证结果(附样例对照摘要)、已知限制。
+```

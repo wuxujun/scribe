@@ -3,7 +3,7 @@ import SwiftUI
 /// Scribe 菜单栏应用入口。
 @main
 struct ScribeApp: App {
-    @State private var appModel = AppModel()
+    @State private var appModel = AppModel(autoCheckPermissionsOnInit: true)
 
     var body: some Scene {
         MenuBarExtra {

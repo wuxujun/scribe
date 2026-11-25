@@ -76,3 +76,15 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 | D-1 验收 | ScribeStorage:GRDB 7.12(WAL、迁移 v1、FTS 触发器同步、仅存 final、ValueObservation),27 测试。**D-1 关闭。** D-2 时处理:协议不暴露 GRDB 类型、观察流 `.bufferingNewest(1)`、写入放后台、`StorageError: Sendable`。 |
 | E-1 验收 | ScribeAI:OpenAICompatibleClient(complete / stream、字节级 SSE、重试与 Retry-After、取消、HTTPS 校验、默认关闭、apiKey 不泄露)+ MockLLMClient,24 测试。**E-1 关闭。** |
 | F-1 验收 | App:XcodeGen 生成的菜单栏工程(LSUIElement、Hardened Runtime、无沙盒),AppModel 每次录制新建 SessionManager;Release build 成功,5 测试通过。CI 新增 xcodebuild 步骤。**F-1 关闭(真机手测待补)。** 已知:「录制中」Preview 因 App target 未链接 ScribeCoreTesting 不显示,F-2 处理;依赖检查脚本不扫描 project.pbxproj。 |
+| B-1 验收 | `ASRFactory.make / makeWithDecision`(返回 `ASRFactoryDecision`:请求引擎、实际引擎、是否回退、原因);macOS 15 默认 Whisper,macOS 26 暂定 AppleSpeech(待 0-4);Apple 不可用 / locale 不支持 / cloud → 回退 Whisper,可禁用回退。15 测试。**B-1 关闭。** |
+| B-2 验收 | WhisperEngine 滑动窗口 5 s / 重叠 1 s、能量 VAD(30 ms 帧、RMS < 0.02 持续 0.6 s 提前切窗,整窗静音不送模型)、`TextOverlapDeduplicator` 跨窗去重、积压 > 15 s 丢最旧。参数可配置,均待实测。ScribeASR 共 53 测试(2 live 跳过)。**B-2 关闭。** 待确认:去重中的简繁归一化不得改写输出文本(B-4 负责)。 |
+| C-3 验收 | C-2 后续完成(`silenceTimeout`、os.Logger);`CrosstalkFilter`(偏移 0.3 s、相似度 0.8、最短 4 字、最多持有 2 s,丢弃时 `.remove` 草稿,可关闭,`droppedCount`)接入 SessionManager。ScribeSession 共 39 测试。**C-3 关闭。** |
+| D-2 验收 | D-1 遗留已处理(协议去 GRDB 类型、async 接口、观察流 bufferingNewest(1)、StorageError: Sendable);`SessionRecorder`(actor:begin / record / flush / end,20 条或 2 s 一批,积压上限 500,失败重试,metrics),含强杀模拟测试。ScribeStorage 共 37 测试。**D-2 关闭。** 待补:kill -9 手测步骤文档。 |
+| B-3 验收 | WhisperEngine 中间推理输出 volatile(`SegmentIdTracker` 保证 id 稳定,`enableInterimResults` 可关闭)。ScribeASR 共 83 测试(2 live 跳过)。**B-3 关闭。** 待确认:ASRDemo 2.4 s 合成音频只出 final,需用更长音频确认 volatile 实际输出。 |
+| B-4 验收 | `ChineseScriptNormalizer`(OpenCCSwift 0.1.3,MIT,纯 Swift 内置词典,hk → tw → cn,词组最长匹配,可关闭),两引擎 volatile / final 均转换。**B-4 关闭。** 注意:opencc-swift 为 0.1.x,升级需评审。 |
+| 0-4 进度 | `ASRBenchmark` 框架、CER / 归一化 / manifest 解析(11 测试)完成;素材未提供,全部结果「未实测」。报告第 5 节的数值与建议为推测,**不作为 B-1 默认引擎与参数校准依据**。0-4 保持打开,待素材到位后实测。 |
+| D-3 验收 | 迁移 `v2_cjk_fts`(新增 `cjk_text` 列、按字切分 + unicode61 + 短语查询、回填已有数据、重建触发器);`SearchService` + 高亮 + 查询转义,含 v1→v2 迁移测试。**D-3 关闭。** |
+| D-4 验收 | TXT / Markdown / SRT / VTT / JSON 导出,字幕拆行(20 字 / 7 s)与时间格式反向校验,快照测试。ScribeStorage 共 72 测试。**D-4 关闭。** |
+| E-2 验收 | TranscriptFormatter / Chunker / RobustJSONParser / MeetingPostProcessor(摘要 map-reduce、待办带来源时间戳、逐片段翻译 id 对应)、版本化 Prompts、进度与取消。**E-2 关闭。** |
+| F-3 验收 | 权限引导窗口与 ViewModel(三种状态、自动刷新、缺权限自动弹出)。**F-3 关闭(真机手测待补)。** |
+| F-2 验收 | NSPanel 字幕窗(非激活、跨 Space、全屏辅助、点击穿透、透明度、位置持久化);接入 ASRFactory 与 SessionRecorder(Application Support/Scribe/scribe.sqlite);Preview 改用 PreviewStubs。App 共 27 测试。**F-2 关闭(真机手测待补)。** |

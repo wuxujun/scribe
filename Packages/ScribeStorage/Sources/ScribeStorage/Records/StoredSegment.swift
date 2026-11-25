@@ -25,6 +25,7 @@ public struct StoredSegment: Codable, Sendable, Identifiable, Equatable, TableRe
         public static let text = Column("text")
         public static let isFinal = Column("is_final")
         public static let confidence = Column("confidence")
+        public static let cjkText = Column("cjk_text")
     }
 
     public var id: UUID
@@ -35,6 +36,7 @@ public struct StoredSegment: Codable, Sendable, Identifiable, Equatable, TableRe
     public var text: String
     public var isFinal: Bool
     public var confidence: Float?
+    public var cjkText: String?
 
     public init(
         id: UUID = UUID(),
@@ -44,7 +46,8 @@ public struct StoredSegment: Codable, Sendable, Identifiable, Equatable, TableRe
         end: TimeInterval,
         text: String,
         isFinal: Bool = true,
-        confidence: Float? = nil
+        confidence: Float? = nil,
+        cjkText: String? = nil
     ) {
         self.id = id
         self.sessionId = sessionId
@@ -54,9 +57,10 @@ public struct StoredSegment: Codable, Sendable, Identifiable, Equatable, TableRe
         self.text = text
         self.isFinal = isFinal
         self.confidence = confidence
+        self.cjkText = cjkText ?? CJKTokenizer.tokenize(text)
     }
 
-    public init(sessionId: UUID, segment: Segment) {
+    public init(sessionId: UUID, segment: Segment, cjkText: String? = nil) {
         self.id = segment.id
         self.sessionId = sessionId
         self.speaker = segment.speaker
@@ -65,6 +69,7 @@ public struct StoredSegment: Codable, Sendable, Identifiable, Equatable, TableRe
         self.text = segment.text
         self.isFinal = segment.isFinal
         self.confidence = segment.confidence
+        self.cjkText = cjkText ?? CJKTokenizer.tokenize(segment.text)
     }
 
     /// 转换为 ScribeCore 中的 `Segment`（去除数据库特有的 sessionId）。
@@ -107,7 +112,8 @@ public struct StoredSegment: Codable, Sendable, Identifiable, Equatable, TableRe
             end: end,
             text: text,
             isFinal: isFinalInt != 0,
-            confidence: confidence
+            confidence: confidence,
+            cjkText: row[Columns.cjkText]
         )
     }
 
@@ -120,6 +126,7 @@ public struct StoredSegment: Codable, Sendable, Identifiable, Equatable, TableRe
         container[Columns.text] = text
         container[Columns.isFinal] = isFinal ? 1 : 0
         container[Columns.confidence] = confidence
+        container[Columns.cjkText] = cjkText ?? CJKTokenizer.tokenize(text)
     }
 }
 
