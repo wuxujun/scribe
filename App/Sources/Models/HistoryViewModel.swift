@@ -149,6 +149,48 @@ public final class HistoryViewModel {
     /// 便捷字典：按片段 ID 快速查找清理结果（O(1) 避免 1 万条渲染卡顿）。
     public private(set) var cleanedBySegmentID: [UUID: CleanedSegment] = [:]
 
+    // MARK: - 崩溃恢复状态 (D-5)
+
+    /// 未正常结束（`endedAt == nil`）且有片段的会话列表。
+    public private(set) var unfinishedSessions: [UnfinishedSession] = []
+
+    /// 是否正在后台检测或执行崩溃恢复。
+    public private(set) var isCheckingUnfinishedSessions: Bool = false
+
+    /// 崩溃恢复或丢弃操作失败时的错误提示。
+    public private(set) var recoveryErrorMessage: String?
+
+    /// 当前正在录制的活跃会话 ID；用于从崩溃恢复列表与详情操作中排除。
+    public var activeSessionId: UUID?
+
+    /// 当前界面可见的未正常结束会话（自动排除正在录制的会话与待撤销删除的会话）。
+    public var visibleUnfinishedSessions: [UnfinishedSession] {
+        let pendingID = pendingDeletion?.session.id
+        return unfinishedSessions.filter { item in
+            item.id != activeSessionId && item.id != pendingID
+        }
+    }
+
+    /// 是否存在需要提示恢复的未正常结束会话。
+    public var hasUnfinishedSessions: Bool {
+        !visibleUnfinishedSessions.isEmpty
+    }
+
+    /// 崩溃恢复横幅标题（例如：「发现 2 个未正常结束的会话」）。
+    public var unfinishedSessionsBannerTitle: String? {
+        let count = visibleUnfinishedSessions.count
+        guard count > 0 else { return nil }
+        return String(
+            format: NSLocalizedString("发现 %d 个未正常结束的会话", comment: ""),
+            count
+        )
+    }
+
+    /// 判断指定会话是否为可恢复/删除的未完成会话（`endedAt == nil` 且非当前录制中的会话）。
+    public func isRecoverableUnfinishedSession(_ session: SessionRecord) -> Bool {
+        session.endedAt == nil && session.id != activeSessionId
+    }
+
     // MARK: - 内部任务句柄
 
     private var sessionsObservationTask: Task<Void, Never>?
@@ -246,6 +288,10 @@ public final class HistoryViewModel {
     private func applyObservedSessions(_ sessions: [SessionRecord]) {
         self.allSessions = sessions.sorted { $0.startedAt > $1.startedAt }
 
+        // 同步清理已恢复或已删除的未完成会话条目
+        let unfinishedIDs = Set(sessions.filter { $0.endedAt == nil }.map(\.id))
+        unfinishedSessions.removeAll { !unfinishedIDs.contains($0.id) }
+
         // 若当前选中会话的 summary 更新了，同步刷新待办解析
         if let current = selectedSession {
             if actionItems.isEmpty, let summary = current.summary {
@@ -331,8 +377,16 @@ public final class HistoryViewModel {
         pendingDeletion = nil
         undoDeleteTask = nil
         guard let repository else { return }
+        let isUnfinished = allSessions.first(where: { $0.id == id })?.endedAt == nil
+            || unfinishedSessions.contains(where: { $0.id == id })
         do {
-            try await repository.deleteSessionAsync(id: id)
+            if isUnfinished {
+                try await repository.discard(sessionId: id)
+            } else {
+                try await repository.deleteSessionAsync(id: id)
+            }
+            unfinishedSessions.removeAll { $0.id == id }
+            allSessions.removeAll { $0.id == id }
         } catch {
             logger.error("Failed to delete session: \(error.localizedDescription, privacy: .public)")
             detailErrorMessage = String(
@@ -340,6 +394,113 @@ public final class HistoryViewModel {
                 error.localizedDescription
             )
         }
+    }
+
+    // MARK: - 崩溃恢复操作 (D-5)
+
+    /// 清理无片段的空未完成会话并查询剩余未正常结束的会话（排除指定活跃会话）。
+    public func checkUnfinishedSessions(excluding activeSessionId: UUID? = nil) async {
+        let excludedID = activeSessionId ?? self.activeSessionId
+        if let activeSessionId {
+            self.activeSessionId = activeSessionId
+        }
+        guard let repository else { return }
+
+        isCheckingUnfinishedSessions = true
+        defer { isCheckingUnfinishedSessions = false }
+
+        do {
+            _ = try await repository.cleanupEmptyUnfinishedSessions(excluding: excludedID)
+            let fetched = try await repository.fetchUnfinishedSessions(excluding: excludedID)
+            let finalExcludedID = self.activeSessionId ?? excludedID
+            self.unfinishedSessions = fetched.filter { $0.id != finalExcludedID }
+            self.recoveryErrorMessage = nil
+        } catch {
+            logger.error("Failed to check unfinished sessions: \(error.localizedDescription, privacy: .public)")
+            self.recoveryErrorMessage = String(
+                format: NSLocalizedString("检查未完成会话失败：%@", comment: ""),
+                error.localizedDescription
+            )
+        }
+    }
+
+    /// 恢复指定的未完成会话（补全 `endedAt` 并在标题追加 `(已恢复)`）。
+    public func recoverSession(id: UUID) async {
+        guard let repository else { return }
+        do {
+            let updated = try await repository.recover(sessionId: id)
+            unfinishedSessions.removeAll { $0.id == id }
+            if let index = allSessions.firstIndex(where: { $0.id == id }) {
+                allSessions[index] = updated
+            }
+            recoveryErrorMessage = nil
+        } catch {
+            logger.error("Failed to recover session: \(error.localizedDescription, privacy: .public)")
+            let message = String(
+                format: NSLocalizedString("恢复会话失败：%@", comment: ""),
+                error.localizedDescription
+            )
+            recoveryErrorMessage = message
+            detailErrorMessage = message
+        }
+    }
+
+    /// 恢复全部可见的未完成会话。
+    public func recoverAllUnfinishedSessions() async {
+        guard let repository else { return }
+        let targets = visibleUnfinishedSessions
+        guard !targets.isEmpty else { return }
+
+        do {
+            for item in targets {
+                let updated = try await repository.recover(sessionId: item.id)
+                unfinishedSessions.removeAll { $0.id == item.id }
+                if let index = allSessions.firstIndex(where: { $0.id == item.id }) {
+                    allSessions[index] = updated
+                }
+            }
+            recoveryErrorMessage = nil
+        } catch {
+            logger.error("Failed to recover all unfinished sessions: \(error.localizedDescription, privacy: .public)")
+            recoveryErrorMessage = String(
+                format: NSLocalizedString("批量恢复会话失败：%@", comment: ""),
+                error.localizedDescription
+            )
+        }
+    }
+
+    /// 删除全部可见的未完成会话（直接调用 `discard(sessionId:)`）。
+    public func discardAllUnfinishedSessions() async {
+        guard let repository else { return }
+        let targets = visibleUnfinishedSessions
+        guard !targets.isEmpty else { return }
+
+        do {
+            for item in targets {
+                try await repository.discard(sessionId: item.id)
+                unfinishedSessions.removeAll { $0.id == item.id }
+                allSessions.removeAll { $0.id == item.id }
+                if selectedSessionID == item.id {
+                    selectedSessionID = nil
+                }
+            }
+            recoveryErrorMessage = nil
+        } catch {
+            logger.error("Failed to discard all unfinished sessions: \(error.localizedDescription, privacy: .public)")
+            recoveryErrorMessage = String(
+                format: NSLocalizedString("删除未完成会话失败：%@", comment: ""),
+                error.localizedDescription
+            )
+        }
+    }
+
+    /// 逐个查看：清除搜索过滤并在历史窗口中选中首个未完成会话。
+    public func inspectFirstUnfinishedSession() {
+        guard let first = visibleUnfinishedSessions.first else { return }
+        if isSearchActive {
+            clearSearch()
+        }
+        selectedSessionID = first.id
     }
 
     // MARK: - 搜索（300 ms 防抖 + 按会话分组 + 跳转高亮）

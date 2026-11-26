@@ -138,3 +138,34 @@
 3. **对接 Agent-F (UI 层)**：
    - F-1 菜单栏电平表可直接消费 `levels: AsyncStream<AudioLevels>`，刷新频率已稳定在 14.7 Hz；
    - F-3 权限引导页可直接调用 `SystemCapturePermissionChecker.currentStatus()` 获取初始状态，并使用 `SystemCapturePermissionChecker.openSystemSettings(for:)` 响应用户点击跳转。
+
+
+---
+
+## 7. 按应用过滤实测与实现记录 (A-4)
+
+> 追加日期：2026-11-26（Agent-A，任务 A-4）。
+
+### 实现与 Bundle ID 预设查证
+
+- **过滤实现**：
+  - 使用 `SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)` 获取运行中应用；
+  - 有目标应用在运行时，构造 `SCContentFilter(display: display, including: apps, exceptingWindows: [])`，系统声音仅来自所选应用，麦克风采集不受影响；
+  - 无任何目标应用在运行时，不抛出 `deviceUnavailable`，保持采集流运行（`capturesAudio = false` 使 `remoteAudio` 保持静音，麦克风正常输出），并通过 `events` 发出 `.error(ScreenCaptureKitCapture.noTargetAppsRunningError(bundleIDs:))` 可识别状态；
+  - 录制期间通过 `NSWorkspace` 监听应用启动/退出事件，匹配目标 Bundle ID 后经 500 ms 防抖复用 A-1 重建流程自动更新 `SCContentFilter` 并发出 `.deviceChanged`。
+- **内置常见会议软件预设 (`AppFilterPreset.meetingPresets`)**：
+  - 腾讯会议：`com.tencent.meeting`（本机 `/Applications/TencentMeeting.app/Contents/Info.plist` 实测确认）
+  - 钉钉：`com.alibaba.DingTalkMac`（本机 `/Applications/DingTalk.app/Contents/Info.plist` 实测确认）
+  - Google Chrome：`com.google.Chrome`（本机 `/Applications/Google Chrome.app/Contents/Info.plist` 实测确认）
+  - Safari：`com.apple.Safari`（本机 `/Applications/Safari.app/Contents/Info.plist` 实测确认）
+  - Zoom：`us.zoom.xos`（Zoom macOS 桌面端标准 Bundle ID，未在本机安装，待真机实测）
+  - Microsoft Teams：`com.microsoft.teams2`、`com.microsoft.teams`（新版/经典版 Teams，未在本机安装，待真机实测）
+  - 飞书 / Lark：`com.electron.lark`、`com.bytedance.macos.feishu`（官网版与 Mac App Store 版，未在本机安装，待真机实测）
+
+### 真机多应用隔离手测状态
+
+- **单元测试**：`AppFilterTests`（4 项新增测试，总计 43 项）全部通过，覆盖预设完整性、应用过滤参数与匹配、无目标应用不抛错且发可识别状态事件、目标应用启动/退出触发防抖重建（无关应用不触发）。
+- **手测命令**：`swift run CaptureDemo 15 --apps com.google.Chrome`（同时支持 `--list-apps` 列出可共享应用）。
+- **各会议软件真机音频隔离实测**：
+  - Google Chrome（对比其他发声应用）：待在有屏幕录制权限的桌面终端实测后补充实测电平与切换行为。
+  - 腾讯会议 / Zoom / Teams / 飞书 / 钉钉 / Safari：待真机会议场景实测后补充。

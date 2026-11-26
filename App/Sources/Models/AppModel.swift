@@ -187,11 +187,17 @@ public final class AppModel {
         if autoCheckPermissionsOnInit {
             Task { @MainActor [weak self] in
                 self?.checkInitialPermissions()
+                await self?.performStartupCrashRecoveryCheck()
             }
         }
     }
 
     // MARK: - 状态计算属性
+
+    /// 当前正在录制/准备/暂停/收尾中的活跃会话 ID（空闲且落盘收尾完成时为 nil）。
+    public var activeSessionId: UUID? {
+        (hasActiveSession || !isSessionRecordingEnded) ? currentSessionRecord?.id : nil
+    }
 
     /// 是否处于录制中。
     public var isRecording: Bool {
@@ -315,6 +321,7 @@ public final class AppModel {
         )
         self.currentSessionRecord = session
         self.isSessionRecordingEnded = false
+        syncHistoryActiveSessionId()
 
         self.persistenceWarning = nil
         if let recorder = self.sessionRecorder {
@@ -493,6 +500,16 @@ public final class AppModel {
         }
     }
 
+    /// 启动崩溃恢复检测（权限检查之后调用）：清理空会话并查询未正常结束的会话，排除当前活跃录制会话。
+    public func performStartupCrashRecoveryCheck() async {
+        syncHistoryActiveSessionId()
+        await historyViewModel.checkUnfinishedSessions(excluding: activeSessionId)
+    }
+
+    private func syncHistoryActiveSessionId() {
+        historyViewModel.activeSessionId = activeSessionId
+    }
+
     // MARK: - 内部流订阅与调度
 
     private func subscribeToManager(_ manager: SessionManager) async {
@@ -601,6 +618,7 @@ public final class AppModel {
     private func endSessionRecording() {
         guard !isSessionRecordingEnded, let recorder = self.sessionRecorder else { return }
         isSessionRecordingEnded = true
+        syncHistoryActiveSessionId()
         let endedAt = Date()
         enqueuePersistence {
             await recorder.end(endedAt: endedAt)
@@ -712,6 +730,7 @@ public final class AppModel {
         stopDurationTimer()
         self.sessionState = .idle
         self.currentSessionManager = nil
+        syncHistoryActiveSessionId()
     }
 
     // MARK: - 生产默认工厂实现

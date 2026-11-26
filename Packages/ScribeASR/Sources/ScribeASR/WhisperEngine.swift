@@ -51,7 +51,10 @@ public final class WhisperKitBackend: WhisperTranscribing, @unchecked Sendable {
 /// 实现 `Transcriber` 协议，提供：
 /// 1. 滑动窗口：默认约 5.0 秒窗口、1.0 秒重叠（步长 4.0 秒），窗口起点准确换算为相对 sessionOrigin 的秒数；
 /// 2. 能量 VAD：按 30 ms 帧计算 RMS 能量，连续静音超过 0.6 秒时提前切窗并推理，整窗静音跳过模型推理；
-/// 3. 重叠去重：比对相邻窗口重叠部分的文本前后缀（按字符，忽略标点与空白），并过滤完全落在上一窗口 end 之前的片段，保证时间戳单调不减；
+/// 3. 跨窗重叠防重（三层协同）：
+///    - 窗口尾部不定稿：非结束窗口仅把 `end <= windowEnd - overlapDuration` 的内容定稿为 final，尾部重叠区留给下一窗口（开启中间推理时沿用同一 id 输出 volatile）；`finish()` 时最后一窗整窗定稿；
+///    - 词级时间戳裁剪：启用 `wordTimestamps` 时按词在安全边界切分，下一窗口直接丢弃 `start < lastFinalEnd` 的词；
+///    - 文本模糊对齐兜底：在上一已定稿文本尾部与新片段头部之间执行归一化编辑距离对齐，过滤残留重复并保证时间戳单调不减；
 /// 4. 积压丢弃：当待处理音频积压超过阈值（默认 15 秒）时丢弃最旧音频并使用 `os.Logger` 限频记录；`feed` 保持非阻塞；
 /// 5. 稳定进度与 final 输出间隔：
 ///    - 连续讲话时：输出间隔约为 `(windowDuration - overlapDuration) + 推理延迟 ≈ 4.0s + 0.2s = 4.2s`（未实测端到端长会议，写「未实测」）；
@@ -601,8 +604,10 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                     let segStart = max(0, chunkStartRelSec + TimeInterval(segment.start))
                     let segEnd = max(segStart, chunkStartRelSec + TimeInterval(segment.end))
 
-                    if isFinal, let cutoff = finalCutoffSec, segEnd > cutoff + 1e-4 {
-                        // 1. 窗口末尾不定稿：end 超出窗口安全边界的片段留给下一个窗口
+                    if isFinal, let cutoff = finalCutoffSec, segStart >= cutoff - 1e-4, segEnd > cutoff + 1e-4 {
+                        // 1. 窗口末尾不定稿：无词级时间戳时，仅当片段起止均落在尾部重叠区（start >= cutoff）
+                        // 才整段延后给下一个窗口，避免跨 cutoff 的长片段丢失 [chunkStart, cutoff) 内容；
+                        // 跨 cutoff 的无词时间戳片段先定稿，由下一窗口的模糊重叠对齐兜底去重。
                         let deferredSeg = Segment(
                             id: UUID(),
                             speaker: config.speaker,

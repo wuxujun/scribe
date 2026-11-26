@@ -92,6 +92,27 @@ public protocol ScribeRepository: Sendable {
     func deleteSegmentAsync(id: UUID) async throws
     /// 异步查询指定会话的所有片段。
     func fetchSegmentsAsync(forSession sessionId: UUID) async throws -> [Segment]
+
+    // MARK: - Crash Recovery (D-5)
+    /// 异步查询所有未正常结束（`endedAt == nil`）的会话及其片段统计信息，按开始时间倒序排列。
+    /// - Parameter activeSessionId: 当前正在录制的活跃会话 ID（可选）；传入时该会话将被排除，避免误判为崩溃会话。
+    func fetchUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> [UnfinishedSession]
+    /// 异步恢复指定未完成会话（单事务）：
+    /// 将 `endedAt` 设为 `startedAt + 最后片段 end`（无片段时为 `startedAt`），并在标题末尾追加 `"(已恢复)"`。
+    /// 若会话已存在 `endedAt`（非未完成状态），则保持原样返回。
+    /// - Parameter sessionId: 待恢复的会话 ID。
+    /// - Returns: 更新后的会话记录。
+    /// - Throws: 会话不存在时抛出 `StorageError.sessionNotFound`。
+    @discardableResult
+    func recover(sessionId: UUID) async throws -> SessionRecord
+    /// 异步丢弃指定会话（单事务）：删除会话并级联删除其全部片段及 FTS 索引。
+    /// - Parameter sessionId: 待删除的会话 ID。
+    func discard(sessionId: UUID) async throws
+    /// 异步清理所有无片段的未完成会话（单事务）：直接删除并返回删除条数。
+    /// - Parameter activeSessionId: 当前正在录制的活跃会话 ID（可选）；传入时该会话不会被清理。
+    /// - Returns: 实际删除的空会话条数。
+    @discardableResult
+    func cleanupEmptyUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> Int
 }
 
 // MARK: - Default Async Implementations
@@ -154,5 +175,16 @@ extension ScribeRepository {
         try await Task.detached {
             try self.fetchSegments(forSession: sessionId)
         }.value
+    }
+
+    /// 异步查询所有未正常结束的会话（不排除任何活跃会话）。
+    public func fetchUnfinishedSessions() async throws -> [UnfinishedSession] {
+        try await fetchUnfinishedSessions(excluding: nil)
+    }
+
+    /// 异步清理所有无片段的未完成会话（不排除任何活跃会话），返回删除条数。
+    @discardableResult
+    public func cleanupEmptyUnfinishedSessions() async throws -> Int {
+        try await cleanupEmptyUnfinishedSessions(excluding: nil)
     }
 }

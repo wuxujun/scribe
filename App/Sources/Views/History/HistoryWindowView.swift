@@ -42,29 +42,84 @@ public struct HistoryWindowView: View {
     }
 
     private var mainSplitView: some View {
-        NavigationSplitView {
-            HistorySidebarView(
-                viewModel: viewModel,
-                onRequestRename: { session in
-                    renameDraftTitle = session.title
-                    renamingSession = session
+        VStack(spacing: 0) {
+            if let recoveryTitle = viewModel.unfinishedSessionsBannerTitle {
+                crashRecoveryBanner(title: recoveryTitle)
+                Divider()
+            }
+
+            if let recoveryError = viewModel.recoveryErrorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                    Text(recoveryError)
+                        .font(.caption)
+                    Spacer()
                 }
-            )
-            .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 420)
-        } detail: {
-            SessionDetailView(
-                viewModel: viewModel,
-                onRequestExport: {
-                    isShowingExportSheet = true
-                },
-                onRequestTranslate: {
-                    isShowingTranslateSheet = true
-                }
-            )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+                Divider()
+            }
+
+            NavigationSplitView {
+                HistorySidebarView(
+                    viewModel: viewModel,
+                    onRequestRename: { session in
+                        renameDraftTitle = session.title
+                        renamingSession = session
+                    }
+                )
+                .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 420)
+            } detail: {
+                SessionDetailView(
+                    viewModel: viewModel,
+                    onRequestExport: {
+                        isShowingExportSheet = true
+                    },
+                    onRequestTranslate: {
+                        isShowingTranslateSheet = true
+                    }
+                )
+            }
+            .toolbar {
+                detailToolbarItems
+            }
         }
-        .toolbar {
-            detailToolbarItems
+    }
+
+    private func crashRecoveryBanner(title: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .foregroundColor(.orange)
+                .font(.title3)
+
+            Text(title)
+                .font(.subheadline.bold())
+
+            Spacer()
+
+            Button(NSLocalizedString("恢复全部", comment: "")) {
+                Task { await viewModel.recoverAllUnfinishedSessions() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            Button(NSLocalizedString("逐个查看", comment: "")) {
+                viewModel.inspectFirstUnfinishedSession()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(NSLocalizedString("删除", comment: ""), role: .destructive) {
+                Task { await viewModel.discardAllUnfinishedSessions() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.1))
     }
 
     // MARK: - 工具栏

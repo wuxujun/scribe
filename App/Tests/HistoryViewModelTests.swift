@@ -857,4 +857,282 @@ final class HistoryViewModelTests: XCTestCase {
         // 记录性能数据到测试日志
         print("[F-4 Benchmark] 10,000 segments insert+load: \(insertElapsed), FTS search '会议纪要': \(searchElapsed)")
     }
+
+    // MARK: - 11. D-5 崩溃恢复视图模型测试
+
+    func testCrashRecoveryNoUnfinishedSessionsAfterEmptyCleanup() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let spy = SpyCrashRecoveryRepository(underlying: db.repository)
+        let store = makeSettingsStore()
+
+        // 插入一个已完成会话和一个无片段的未完成会话（应被 cleanupEmptyUnfinishedSessions 清理）
+        let finished = SessionRecord(
+            id: UUID(),
+            title: "已完成会话",
+            startedAt: Date().addingTimeInterval(-300),
+            endedAt: Date().addingTimeInterval(-100),
+            engine: .whisper
+        )
+        let emptyUnfinished = SessionRecord(
+            id: UUID(),
+            title: "空崩溃会话",
+            startedAt: Date().addingTimeInterval(-50),
+            endedAt: nil,
+            engine: .whisper
+        )
+        try await db.repository.insertSessionAsync(finished)
+        try await db.repository.insertSessionAsync(emptyUnfinished)
+
+        let vm = HistoryViewModel(
+            repository: spy,
+            searchService: db.searchService,
+            settingsStore: store
+        )
+        defer { vm.stopObserving() }
+
+        await vm.checkUnfinishedSessions()
+
+        XCTAssertFalse(vm.hasUnfinishedSessions)
+        XCTAssertNil(vm.unfinishedSessionsBannerTitle)
+        XCTAssertTrue(vm.unfinishedSessions.isEmpty)
+        XCTAssertEqual(spy.cleanupCalls, [nil])
+        XCTAssertEqual(spy.fetchUnfinishedCalls, [nil])
+        let remaining = try await db.repository.fetchSessionAsync(id: emptyUnfinished.id)
+        XCTAssertNil(remaining)
+    }
+
+    func testCrashRecoveryWithUnfinishedSessionsRecoverAndDiscardAll() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let spy = SpyCrashRecoveryRepository(underlying: db.repository)
+        let store = makeSettingsStore()
+
+        let u1 = SessionRecord(
+            id: UUID(),
+            title: "崩溃会话一",
+            startedAt: Date().addingTimeInterval(-200),
+            endedAt: nil,
+            engine: .whisper
+        )
+        let u2 = SessionRecord(
+            id: UUID(),
+            title: "崩溃会话二",
+            startedAt: Date().addingTimeInterval(-100),
+            endedAt: nil,
+            engine: .appleSpeech
+        )
+        try await db.repository.insertSessionAsync(u1)
+        try await db.repository.insertSessionAsync(u2)
+        try await db.repository.saveSegmentAsync(
+            Segment(speaker: .remote, start: 0, end: 12.5, text: "第一段内容", isFinal: true),
+            forSession: u1.id
+        )
+        try await db.repository.saveSegmentAsync(
+            Segment(speaker: .me, start: 0, end: 8.0, text: "第二段内容", isFinal: true),
+            forSession: u2.id
+        )
+
+        let vm = HistoryViewModel(
+            repository: spy,
+            searchService: db.searchService,
+            settingsStore: store
+        )
+        defer { vm.stopObserving() }
+
+        await vm.checkUnfinishedSessions()
+
+        XCTAssertTrue(vm.hasUnfinishedSessions)
+        XCTAssertEqual(vm.visibleUnfinishedSessions.count, 2)
+        XCTAssertEqual(vm.unfinishedSessionsBannerTitle, "发现 2 个未正常结束的会话")
+
+        // 逐个查看：选中首个未完成会话
+        vm.inspectFirstUnfinishedSession()
+        XCTAssertEqual(vm.selectedSessionID, u2.id) // 按开始时间倒序
+        XCTAssertTrue(vm.isRecoverableUnfinishedSession(u2))
+
+        // 单个恢复
+        await vm.recoverSession(id: u2.id)
+        XCTAssertEqual(spy.recoverCalls, [u2.id])
+        XCTAssertEqual(vm.visibleUnfinishedSessions.count, 1)
+        XCTAssertEqual(vm.unfinishedSessionsBannerTitle, "发现 1 个未正常结束的会话")
+
+        // 恢复全部（剩余 u1）
+        await vm.recoverAllUnfinishedSessions()
+        XCTAssertEqual(spy.recoverCalls, [u2.id, u1.id])
+        XCTAssertFalse(vm.hasUnfinishedSessions)
+        XCTAssertNil(vm.unfinishedSessionsBannerTitle)
+
+        let recovered1 = try await db.repository.fetchSessionAsync(id: u1.id)
+        XCTAssertNotNil(recovered1?.endedAt)
+        XCTAssertTrue(recovered1?.title.hasSuffix("(已恢复)") == true)
+    }
+
+    func testCrashRecoveryUndoDeleteAndDiscardCallsRepositoryDiscard() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let spy = SpyCrashRecoveryRepository(underlying: db.repository)
+        let store = makeSettingsStore()
+        let sleeper = ControlledSleeper()
+
+        let u1 = SessionRecord(
+            id: UUID(),
+            title: "待删除崩溃会话",
+            startedAt: Date().addingTimeInterval(-120),
+            endedAt: nil,
+            engine: .whisper
+        )
+        let u2 = SessionRecord(
+            id: UUID(),
+            title: "批量丢弃崩溃会话",
+            startedAt: Date().addingTimeInterval(-60),
+            endedAt: nil,
+            engine: .whisper
+        )
+        try await db.repository.insertSessionAsync(u1)
+        try await db.repository.insertSessionAsync(u2)
+        try await db.repository.saveSegmentAsync(
+            Segment(speaker: .me, start: 0, end: 5, text: "内容1", isFinal: true),
+            forSession: u1.id
+        )
+        try await db.repository.saveSegmentAsync(
+            Segment(speaker: .me, start: 0, end: 5, text: "内容2", isFinal: true),
+            forSession: u2.id
+        )
+
+        let vm = HistoryViewModel(
+            repository: spy,
+            searchService: db.searchService,
+            settingsStore: store,
+            sleeper: { try await sleeper.sleep($0) },
+            undoDeleteDuration: .seconds(5)
+        )
+        defer { vm.stopObserving() }
+
+        await vm.checkUnfinishedSessions()
+        XCTAssertEqual(vm.visibleUnfinishedSessions.count, 2)
+
+        // 1. 详情页触发可撤销删除 -> 5 秒内先隐藏，撤销后恢复可见
+        vm.requestDeleteSession(u1)
+        await sleeper.waitUntilRecorded(count: 1)
+        XCTAssertEqual(vm.visibleUnfinishedSessions.count, 1)
+        XCTAssertTrue(spy.discardCalls.isEmpty)
+
+        vm.undoDelete()
+        XCTAssertEqual(vm.visibleUnfinishedSessions.count, 2)
+
+        // 2. 再次删除并让 5 秒倒计时结束 -> 调用 discard(sessionId:)
+        vm.requestDeleteSession(u1)
+        await sleeper.waitUntilRecorded(count: 2)
+        await sleeper.resumeNext()
+        await waitUntil { spy.discardCalls == [u1.id] }
+
+        // 3. 横幅「删除」-> 调用 discard(sessionId:) 清理剩余未完成会话
+        await vm.discardAllUnfinishedSessions()
+        XCTAssertEqual(spy.discardCalls, [u1.id, u2.id])
+        XCTAssertFalse(vm.hasUnfinishedSessions)
+    }
+
+    func testCrashRecoveryExcludesActiveRecordingSession() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let spy = SpyCrashRecoveryRepository(underlying: db.repository)
+        let store = makeSettingsStore()
+
+        let active = SessionRecord(
+            id: UUID(),
+            title: "正在录制中的会话",
+            startedAt: Date(),
+            endedAt: nil,
+            engine: .whisper
+        )
+        let crashed = SessionRecord(
+            id: UUID(),
+            title: "历史崩溃会话",
+            startedAt: Date().addingTimeInterval(-300),
+            endedAt: nil,
+            engine: .whisper
+        )
+        try await db.repository.insertSessionAsync(active)
+        try await db.repository.insertSessionAsync(crashed)
+        try await db.repository.saveSegmentAsync(
+            Segment(speaker: .remote, start: 0, end: 4, text: "崩溃前片段", isFinal: true),
+            forSession: crashed.id
+        )
+
+        let vm = HistoryViewModel(
+            repository: spy,
+            searchService: db.searchService,
+            settingsStore: store
+        )
+        defer { vm.stopObserving() }
+
+        await vm.checkUnfinishedSessions(excluding: active.id)
+
+        XCTAssertEqual(spy.cleanupCalls, [active.id])
+        XCTAssertEqual(spy.fetchUnfinishedCalls, [active.id])
+        XCTAssertEqual(vm.visibleUnfinishedSessions.map(\.id), [crashed.id])
+        XCTAssertFalse(vm.isRecoverableUnfinishedSession(active))
+        XCTAssertTrue(vm.isRecoverableUnfinishedSession(crashed))
+        let activeInDB = try await db.repository.fetchSessionAsync(id: active.id)
+        XCTAssertNotNil(activeInDB)
+    }
+}
+
+/// 崩溃恢复仓储间谍：转发真实内存库操作，同时记录 D-5 接口调用参数。
+private final class SpyCrashRecoveryRepository: ScribeRepository, @unchecked Sendable {
+    private let underlying: any ScribeRepository
+    private let lock = NSLock()
+    private var _cleanupCalls: [UUID?] = []
+    private var _fetchUnfinishedCalls: [UUID?] = []
+    private var _recoverCalls: [UUID] = []
+    private var _discardCalls: [UUID] = []
+
+    var cleanupCalls: [UUID?] { lock.withLock { _cleanupCalls } }
+    var fetchUnfinishedCalls: [UUID?] { lock.withLock { _fetchUnfinishedCalls } }
+    var recoverCalls: [UUID] { lock.withLock { _recoverCalls } }
+    var discardCalls: [UUID] { lock.withLock { _discardCalls } }
+
+    init(underlying: any ScribeRepository) {
+        self.underlying = underlying
+    }
+
+    func insertSession(_ session: SessionRecord) throws { try underlying.insertSession(session) }
+    func updateSession(_ session: SessionRecord) throws { try underlying.updateSession(session) }
+    func saveSession(_ session: SessionRecord) throws { try underlying.saveSession(session) }
+    func deleteSession(id: UUID) throws { try underlying.deleteSession(id: id) }
+    func fetchSession(id: UUID) throws -> SessionRecord? { try underlying.fetchSession(id: id) }
+    func fetchAllSessions() throws -> [SessionRecord] { try underlying.fetchAllSessions() }
+    func saveSegment(_ segment: Segment, forSession sessionId: UUID) throws { try underlying.saveSegment(segment, forSession: sessionId) }
+    func saveSegments(_ segments: [Segment], forSession sessionId: UUID) throws { try underlying.saveSegments(segments, forSession: sessionId) }
+    func deleteSegment(id: UUID) throws { try underlying.deleteSegment(id: id) }
+    func deleteSegments(forSession sessionId: UUID) throws { try underlying.deleteSegments(forSession: sessionId) }
+    func fetchSegment(id: UUID) throws -> Segment? { try underlying.fetchSegment(id: id) }
+    func fetchStoredSegment(id: UUID) throws -> StoredSegment? { try underlying.fetchStoredSegment(id: id) }
+    func fetchSegments(forSession sessionId: UUID) throws -> [Segment] { try underlying.fetchSegments(forSession: sessionId) }
+    func fetchStoredSegments(forSession sessionId: UUID) throws -> [StoredSegment] { try underlying.fetchStoredSegments(forSession: sessionId) }
+    func fetchHotwords() throws -> [HotwordRecord] { try underlying.fetchHotwords() }
+    func saveHotword(_ hotword: HotwordRecord) throws -> HotwordRecord { try underlying.saveHotword(hotword) }
+    func deleteHotword(id: Int64) throws { try underlying.deleteHotword(id: id) }
+    func deleteHotword(word: String) throws { try underlying.deleteHotword(word: word) }
+    func settingValue(forKey key: String) throws -> String? { try underlying.settingValue(forKey: key) }
+    func setSettingValue(_ value: String?, forKey key: String) throws { try underlying.setSettingValue(value, forKey: key) }
+    func observeSessionsStream() -> AsyncStream<[SessionRecord]> { underlying.observeSessionsStream() }
+    func observeSegmentsStream(forSession sessionId: UUID) -> AsyncStream<[Segment]> { underlying.observeSegmentsStream(forSession: sessionId) }
+
+    func fetchUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> [UnfinishedSession] {
+        lock.withLock { _fetchUnfinishedCalls.append(activeSessionId) }
+        return try await underlying.fetchUnfinishedSessions(excluding: activeSessionId)
+    }
+
+    func recover(sessionId: UUID) async throws -> SessionRecord {
+        lock.withLock { _recoverCalls.append(sessionId) }
+        return try await underlying.recover(sessionId: sessionId)
+    }
+
+    func discard(sessionId: UUID) async throws {
+        lock.withLock { _discardCalls.append(sessionId) }
+        try await underlying.discard(sessionId: sessionId)
+    }
+
+    func cleanupEmptyUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> Int {
+        lock.withLock { _cleanupCalls.append(activeSessionId) }
+        return try await underlying.cleanupEmptyUnfinishedSessions(excluding: activeSessionId)
+    }
 }

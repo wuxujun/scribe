@@ -94,6 +94,26 @@ public struct SessionDetailView: View {
             }
 
             Spacer()
+
+            if viewModel.isRecoverableUnfinishedSession(session) {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await viewModel.recoverSession(id: session.id) }
+                    } label: {
+                        Label(NSLocalizedString("恢复", comment: ""), systemImage: "arrow.uturn.backward.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button(role: .destructive) {
+                        viewModel.requestDeleteSession(session)
+                    } label: {
+                        Label(NSLocalizedString("删除", comment: ""), systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)

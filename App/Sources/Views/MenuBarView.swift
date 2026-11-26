@@ -22,6 +22,17 @@ public struct MenuBarView: View {
                 }
             }
 
+            if let recoveryTitle = model.historyViewModel.unfinishedSessionsBannerTitle {
+                crashRecoveryBanner(title: recoveryTitle)
+            }
+
+            if let recoveryError = model.historyViewModel.recoveryErrorMessage {
+                warningBanner(
+                    title: NSLocalizedString("崩溃恢复失败", comment: ""),
+                    detail: recoveryError
+                )
+            }
+
             if let meErr = model.meTrackErrorMessage {
                 warningBanner(
                     title: NSLocalizedString("麦克风转写已停止，系统声音继续", comment: ""),
@@ -292,6 +303,50 @@ public struct MenuBarView: View {
             }
             .buttonStyle(.plain)
         }
+    }
+
+    private func crashRecoveryBanner(title: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.clockwise.circle.fill")
+                    .foregroundColor(.orange)
+                Text(title)
+                    .font(.caption.bold())
+                    .foregroundColor(.primary)
+            }
+
+            HStack(spacing: 6) {
+                Button(NSLocalizedString("恢复全部", comment: "")) {
+                    Task { await model.historyViewModel.recoverAllUnfinishedSessions() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button(NSLocalizedString("逐个查看", comment: "")) {
+                    model.historyViewModel.inspectFirstUnfinishedSession()
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: HistoryWindowID.main)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(NSLocalizedString("删除", comment: ""), role: .destructive) {
+                    Task { await model.historyViewModel.discardAllUnfinishedSessions() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.orange.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.orange.opacity(0.3), lineWidth: 1)
+        )
     }
 
     private func warningBanner(title: String, detail: String) -> some View {

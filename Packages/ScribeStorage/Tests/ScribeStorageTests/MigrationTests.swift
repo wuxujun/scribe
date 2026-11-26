@@ -33,6 +33,7 @@ final class MigrationTests: XCTestCase {
             // 验证索引存在
             let indexes = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'index';")
             XCTAssertTrue(indexes.contains("idx_segments_session_id"), "idx_segments_session_id should exist")
+            XCTAssertTrue(indexes.contains("idx_sessions_ended_at"), "idx_sessions_ended_at should exist")
         }
     }
 

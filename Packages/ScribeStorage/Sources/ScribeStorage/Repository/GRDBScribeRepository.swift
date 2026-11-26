@@ -320,4 +320,98 @@ public final class GRDBScribeRepository: ScribeRepository {
             return stored.map(\.asSegment)
         }
     }
+
+    // MARK: - Crash Recovery (D-5)
+
+    public func fetchUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> [UnfinishedSession] {
+        try await database.read { db in
+            var sql = """
+                SELECT
+                    s.id,
+                    s.title,
+                    s.started_at,
+                    s.ended_at,
+                    s.engine,
+                    s.audio_path,
+                    s.summary,
+                    COUNT(seg.id) AS segment_count,
+                    MAX(seg.end) AS last_segment_end
+                FROM sessions s
+                LEFT JOIN segments seg ON seg.session_id = s.id
+                WHERE s.ended_at IS NULL
+                """
+            var arguments: [any DatabaseValueConvertible] = []
+            if let activeSessionId {
+                sql += " AND s.id != ?"
+                arguments.append(activeSessionId.uuidString)
+            }
+            sql += """
+
+                GROUP BY s.id
+                ORDER BY s.started_at DESC
+                """
+
+            let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(arguments))
+            return try rows.map { row in
+                let session = try SessionRecord(row: row)
+                let segmentCount: Int = row["segment_count"]
+                let lastSegmentEnd: Double? = row["last_segment_end"]
+                return UnfinishedSession(
+                    session: session,
+                    segmentCount: segmentCount,
+                    lastSegmentEnd: lastSegmentEnd
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    public func recover(sessionId: UUID) async throws -> SessionRecord {
+        try await database.write { db in
+            guard var session = try SessionRecord.fetchOne(db, key: sessionId.uuidString) else {
+                throw StorageError.sessionNotFound(sessionId)
+            }
+            guard session.endedAt == nil else {
+                return session
+            }
+            let lastSegmentEnd = try Double.fetchOne(
+                db,
+                sql: "SELECT MAX(end) FROM segments WHERE session_id = ?",
+                arguments: [sessionId.uuidString]
+            )
+            let duration = max(0, lastSegmentEnd ?? 0)
+            session.endedAt = session.startedAt.addingTimeInterval(duration)
+            if !session.title.hasSuffix("(已恢复)") {
+                session.title += "(已恢复)"
+            }
+            try session.update(db)
+            return session
+        }
+    }
+
+    public func discard(sessionId: UUID) async throws {
+        try await database.write { db in
+            _ = try SessionRecord.deleteOne(db, key: sessionId.uuidString)
+        }
+    }
+
+    @discardableResult
+    public func cleanupEmptyUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> Int {
+        try await database.write { db in
+            var sql = """
+                DELETE FROM sessions
+                WHERE ended_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM segments WHERE segments.session_id = sessions.id
+                  )
+                """
+            var arguments: [any DatabaseValueConvertible] = []
+            if let activeSessionId {
+                sql += " AND id != ?"
+                arguments.append(activeSessionId.uuidString)
+            }
+            try db.execute(sql: sql, arguments: StatementArguments(arguments))
+            return db.changesCount
+        }
+    }
 }

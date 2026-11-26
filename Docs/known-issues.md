@@ -5,8 +5,8 @@
 
 | ID | 发现日期 | 模块 | 现象 | 复现 | 状态 | 负责 |
 |---|---|---|---|---|---|---|
-| KI-1 | 2026-11-25 | ScribeASR(B-2) | Whisper 相邻窗口重复输出:「然后我们主相去」之后又出「我们主相确认」 | `/tmp/long.wav`(9.4 s 合成中文),`swift run ASRDemo /tmp/long.wav --whisper-only` | 修复中(见 agent-prompts.md「B-2 后续」) | Agent-B |
-| KI-2 | 2026-11-25 | ScribeAI(E-3) | 本地清理规则把含「谁 / 怎么 / 什么时候」的陈述句补成问号 | 代码审查 | 待修(功能默认关闭,见「E-3 后续」) | Agent-E |
+| KI-1 | 2026-11-25 | ScribeASR(B-2) | Whisper 相邻窗口重复输出:「然后我们主相去」之后又出「我们主相确认」 | `/tmp/long.wav`(9.4 s 合成中文),`swift run ASRDemo /tmp/long.wav --whisper-only` | 已修复(2026-11-26:ASRDemo /tmp/long.wav 输出 4 条 final,「我们主相」只出现一次,无跨窗口重复;ScribeASR 106 测试通过) | Agent-B |
+| KI-2 | 2026-11-25 | ScribeAI(E-3) | 本地清理规则把含「谁 / 怎么 / 什么时候」的陈述句补成问号 | 代码审查 | 已修复(2026-11-26:只按句末语气词 / 疑问短语或句首「请问」判定;ScribeAI 86 测试通过) | Agent-E |
 | KI-3 | 2026-11-25 | App 签名(F-1 / G-1) | 系统设置中已开启屏幕录制,引导窗口仍显示「未授权」 | M1 手测 T-3;`codesign -dv` 显示 `Signature=adhoc`、`TeamIdentifier=not set` | 原因已确认:ad-hoc 签名的 App 由 cdhash 识别,每次重新构建 cdhash 变化,系统把它当成新 App,原授权失效。修复中:见 agent-prompts.md「F-0」 | Agent-F |
 | KI-5 | 2026-11-25 | ScribeASR(AppleSpeechTranscriber) | Apple 语音引擎:语速稍快时识别差 / 有时没有文字输出 | 用户实测(macOS 26);日志:18:28:08 起每 2 秒一条 `AnalyzerInput buffer dropped due to backpressure`(日志限频,实际为持续丢弃)持续约 77 秒,随后 `Remote track stopped` | 已修复(Agent-B:AnalyzerTimeline + TaskGroup 协调 + 自动重建;2026-11-25 Release 手测 3 次录制无 backpressure、无 track stopped) | Agent-B |
 | KI-6 | 2026-11-25 | App(F-2)+ ScribeStorage(D-2) | 第二次及之后的录制,final 片段全部不落盘:日志反复出现「Attempted to record segment after session has ended. Ignored.」 | 同一次启动 App 内录制两次以上;第二次起的片段在数据库中缺失 | 已修复(2026-11-25 手测:同一次启动连续 3 次录制,片段数 12 / 11 / 6,日志无异常) | Agent-0 |

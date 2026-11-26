@@ -127,9 +127,11 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         var phase: Phase = .idle
         var stream: SCStreamControlling?
         var currentFilter: CaptureFilter?
+        var matchedBundleIDs: [String] = []
         var pumpTasks: [Task<Void, Never>] = []
         var levelTask: Task<Void, Never>?
         var monitorTask: Task<Void, Never>?
+        var appMonitorTask: Task<Void, Never>?
         var permissionTask: Task<Void, Never>?
         var isRebuilding: Bool = false
         var pendingRebuild: Bool = false
@@ -148,6 +150,8 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     private let configuration: Configuration
     private let permissions: CapturePermissionChecking
     private let deviceMonitor: AudioDeviceMonitoring
+    private let applicationProvider: ShareableApplicationProviding
+    private let appLifecycleMonitor: AppLifecycleMonitoring
     private let debouncer: Debouncer
     private let streamFactory: StreamFactory
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -166,11 +170,30 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     typealias DeviceValidator = @Sendable () async throws -> Void
     var deviceValidatorForTesting: DeviceValidator?
 
+    /// 仅供测试读取最近一次解析出的目标应用 Bundle ID。
+    var matchedBundleIDsForTesting: [String] { state.withLock { $0.matchedBundleIDs } }
+
     /// 当前系统屏幕录制与麦克风权限快照（任务 A-3）。
     public var permissionStatus: PermissionStatus { permissions.currentStatus() }
 
     /// 最近一次观察到的两路原生格式（转换前）。
     public var nativeFormats: NativeFormats { nativeFormatsLock.withLock { $0 } }
+
+    /// 内置常见会议软件预设（任务 A-4）。
+    public static var meetingAppPresets: [AppFilterPreset] { AppFilterPreset.meetingPresets }
+
+    /// 列出当前可共享的运行中应用（任务 A-4）。
+    /// - Parameter includeIcons: 是否读取应用图标数据，默认 `false`。
+    /// - Returns: 按名称排序的可共享应用列表（已过滤自身与空 Bundle ID）。
+    public static func availableApplications(includeIcons: Bool = false) async throws -> [ShareableApplication] {
+        try await SystemShareableApplicationProvider().runningApplications(includeIcons: includeIcons)
+    }
+
+    /// 构造「未检测到任何目标应用在运行」的可识别错误状态（任务 A-4）。
+    public static func noTargetAppsRunningError(bundleIDs: [String]) -> ScribeError {
+        let joined = bundleIDs.joined(separator: ", ")
+        return .deviceUnavailable("no target apps running (\(joined))")
+    }
 
     /// 创建采集服务。
     /// - Parameters:
@@ -183,17 +206,23 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         self.init(configuration: configuration,
                   permissions: permissions,
                   deviceMonitor: deviceMonitor,
+                  applicationProvider: SystemShareableApplicationProvider(),
+                  appLifecycleMonitor: WorkspaceAppLifecycleMonitor(),
                   streamFactory: Self.makeDefaultStreamFactory(configuration: configuration))
     }
 
-    /// 仅供测试注入流工厂的初始化器。
+    /// 仅供测试注入流工厂与应用列表替身的初始化器。
     init(configuration: Configuration = Configuration(),
          permissions: CapturePermissionChecking = SystemCapturePermissionChecker(),
          deviceMonitor: AudioDeviceMonitoring = CoreAudioDeviceMonitor(),
+         applicationProvider: ShareableApplicationProviding = SystemShareableApplicationProvider(),
+         appLifecycleMonitor: AppLifecycleMonitoring = WorkspaceAppLifecycleMonitor(),
          streamFactory: @escaping StreamFactory) {
         self.configuration = configuration
         self.permissions = permissions
         self.deviceMonitor = deviceMonitor
+        self.applicationProvider = applicationProvider
+        self.appLifecycleMonitor = appLifecycleMonitor
         self.debouncer = Debouncer(interval: configuration.deviceChangeDebounceInterval)
         self.streamFactory = streamFactory
         (remoteAudio, remoteContinuation) = AsyncStream.makeStream(
@@ -240,7 +269,8 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             throw ScribeError.permissionDenied(.microphone)
         }
 
-        // 2. 流配置与启动
+        // 2. 解析目标应用过滤（任务 A-4）并创建流
+        let matchedBundleIDs = try await resolveMatchedBundleIDs(for: filter)
         let stream = try await streamFactory(filter, self)
         try await stream.startCapture()
 
@@ -258,6 +288,26 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
                     await self?.rebuildStreamForDeviceChange()
                 }
             }
+        }
+
+        // 4b. 监听目标应用启动/退出（任务 A-4）
+        let appMonitorTask: Task<Void, Never>?
+        if case .apps(let bundleIDs) = filter {
+            let targetSet = Set(bundleIDs)
+            appLifecycleMonitor.startMonitoring()
+            appMonitorTask = Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                for await event in self.appLifecycleMonitor.appChanges {
+                    if let changedID = event.bundleIdentifier, !targetSet.contains(changedID) {
+                        continue
+                    }
+                    self.debouncer.debounce { [weak self] in
+                        await self?.rebuildStreamForDeviceChange()
+                    }
+                }
+            }
+        } else {
+            appMonitorTask = nil
         }
 
         // 5. 监听运行中权限状态（任务 A-3）
@@ -283,9 +333,11 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             $0.phase = .running
             $0.stream = stream
             $0.currentFilter = filter
+            $0.matchedBundleIDs = matchedBundleIDs
             $0.pumpTasks = [remotePump, micPump]
             $0.levelTask = levelTask
             $0.monitorTask = monitorTask
+            $0.appMonitorTask = appMonitorTask
             $0.permissionTask = permissionTask
         }
         logger.info("capture started (\(Int(self.configuration.sampleRate)) Hz, \(self.configuration.channelCount) ch)")
@@ -353,13 +405,16 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     public func stop() async {
         debouncer.cancel()
         deviceMonitor.stopMonitoring()
-        let (stream, pumps, levelTask, monitorTask, permissionTask, wasStopped) = state.withLock { s in
-            let result = (s.stream, s.pumpTasks, s.levelTask, s.monitorTask, s.permissionTask, s.phase == .stopped)
+        appLifecycleMonitor.stopMonitoring()
+        let (stream, pumps, levelTask, monitorTask, appMonitorTask, permissionTask, wasStopped) = state.withLock { s in
+            let result = (s.stream, s.pumpTasks, s.levelTask, s.monitorTask, s.appMonitorTask, s.permissionTask, s.phase == .stopped)
             s.phase = .stopped
             s.stream = nil
+            s.matchedBundleIDs = []
             s.pumpTasks = []
             s.levelTask = nil
             s.monitorTask = nil
+            s.appMonitorTask = nil
             s.permissionTask = nil
             s.isRebuilding = false
             s.pendingRebuild = false
@@ -368,6 +423,7 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         guard !wasStopped else { return }
 
         monitorTask?.cancel()
+        appMonitorTask?.cancel()
         permissionTask?.cancel()
 
         if let stream {
@@ -447,19 +503,21 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         let isRunning = state.withLock { $0.phase == .running }
         guard isRunning else { return }
 
-        // 3. 构建并启动新 stream
+        // 3. 重新解析应用过滤并构建启动新 stream
         do {
+            let matchedBundleIDs = try await resolveMatchedBundleIDs(for: filter)
             let newStream = try await streamFactory(filter, self)
             try await newStream.startCapture()
 
             let accepted = state.withLock { s -> Bool in
                 guard s.phase == .running else { return false }
                 s.stream = newStream
+                s.matchedBundleIDs = matchedBundleIDs
                 return true
             }
 
             if accepted {
-                logger.info("SCStream rebuilt successfully after device change")
+                logger.info("SCStream rebuilt successfully after device/app change")
                 normalizerResetFlags.withLock {
                     $0.remote = true
                     $0.mic = true
@@ -474,11 +532,29 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         }
     }
 
+    /// 解析 `.apps(bundleIDs:)` 对应的运行中应用；若无目标应用在运行，发出可识别状态事件但不抛错。
+    private func resolveMatchedBundleIDs(for filter: CaptureFilter) async throws -> [String] {
+        guard case .apps(let bundleIDs) = filter else {
+            return []
+        }
+        let runningApps = try await applicationProvider.runningApplications(includeIcons: false)
+        let targetSet = Set(bundleIDs)
+        let matched = runningApps
+            .map(\.bundleIdentifier)
+            .filter { targetSet.contains($0) }
+
+        if matched.isEmpty {
+            logger.info("no target apps currently running for filter; remote audio will stay silent")
+            emitEvent(.error(Self.noTargetAppsRunningError(bundleIDs: bundleIDs)))
+        }
+        return matched
+    }
+
     private static func makeDefaultStreamFactory(configuration: Configuration) -> StreamFactory {
         return { filter, capture in
             let content: SCShareableContent
             do {
-                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             } catch {
                 throw Self.mapStreamError(error)
             }
@@ -486,16 +562,22 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
                 throw ScribeError.deviceUnavailable("no display available for SCStream")
             }
             let contentFilter: SCContentFilter
+            let capturesAudio: Bool
             switch filter {
             case .allSystemAudio:
                 contentFilter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+                capturesAudio = true
             case .apps(let bundleIDs):
-                // A-4 正式实现；此处按 bundle ID 选取运行中的应用（未实测）。
-                let apps = content.applications.filter { bundleIDs.contains($0.bundleIdentifier) }
-                guard !apps.isEmpty else {
-                    throw ScribeError.deviceUnavailable("none of the requested apps are running")
+                let targetSet = Set(bundleIDs)
+                let apps = content.applications.filter { targetSet.contains($0.bundleIdentifier) }
+                if apps.isEmpty {
+                    // 无目标应用在运行时保持流开启（仅静音系统声音），麦克风不受影响。
+                    contentFilter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+                    capturesAudio = false
+                } else {
+                    contentFilter = SCContentFilter(display: display, including: apps, exceptingWindows: [])
+                    capturesAudio = true
                 }
-                contentFilter = SCContentFilter(display: display, including: apps, exceptingWindows: [])
             }
 
             let config = SCStreamConfiguration()
@@ -504,7 +586,7 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             config.minimumFrameInterval = CMTime(value: 1, timescale: 1) // 1 fps
             config.queueDepth = 3
             config.showsCursor = false
-            config.capturesAudio = true
+            config.capturesAudio = capturesAudio
             config.sampleRate = Int(configuration.sampleRate)
             config.channelCount = configuration.channelCount
             config.excludesCurrentProcessAudio = true
@@ -515,7 +597,9 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
 
             let stream = SCStream(filter: contentFilter, configuration: config, delegate: capture)
             try stream.addStreamOutput(capture, type: .screen, sampleHandlerQueue: capture.screenQueue)
-            try stream.addStreamOutput(capture, type: .audio, sampleHandlerQueue: capture.audioQueue)
+            if capturesAudio {
+                try stream.addStreamOutput(capture, type: .audio, sampleHandlerQueue: capture.audioQueue)
+            }
             try stream.addStreamOutput(capture, type: .microphone, sampleHandlerQueue: capture.micQueue)
             return stream
         }

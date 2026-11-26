@@ -164,4 +164,22 @@ public final class FailingMockRepository: ScribeRepository, @unchecked Sendable 
     public func fetchSegmentsAsync(forSession sessionId: UUID) async throws -> [Segment] {
         try await underlying.fetchSegmentsAsync(forSession: sessionId)
     }
+
+    public func fetchUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> [UnfinishedSession] {
+        try await underlying.fetchUnfinishedSessions(excluding: activeSessionId)
+    }
+
+    @discardableResult
+    public func recover(sessionId: UUID) async throws -> SessionRecord {
+        try await underlying.recover(sessionId: sessionId)
+    }
+
+    public func discard(sessionId: UUID) async throws {
+        try await underlying.discard(sessionId: sessionId)
+    }
+
+    @discardableResult
+    public func cleanupEmptyUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> Int {
+        try await underlying.cleanupEmptyUnfinishedSessions(excluding: activeSessionId)
+    }
 }

@@ -278,4 +278,37 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.sessionState, .idle)
         XCTAssertGreaterThanOrEqual(windowManager.showCallCount, 1)
     }
+
+    /// 验证录制中启动崩溃恢复检测时，会排除当前活跃录制会话（activeSessionId）。
+    func testStartupCrashRecoveryCheckExcludesActiveRecordingSession() async throws {
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
+
+        await model.start()
+        try await waitForCondition {
+            model.sessionState == .recording && model.currentSessionRecord != nil
+        }
+
+        let activeID = try XCTUnwrap(model.activeSessionId)
+        XCTAssertEqual(model.historyViewModel.activeSessionId, activeID)
+
+        await model.performStartupCrashRecoveryCheck()
+        XCTAssertFalse(model.historyViewModel.visibleUnfinishedSessions.contains(where: { $0.id == activeID }))
+
+        await model.stop()
+        try await waitForCondition {
+            model.sessionState == .idle
+        }
+        await model.waitForPendingPersistence()
+        XCTAssertNil(model.activeSessionId)
+    }
 }

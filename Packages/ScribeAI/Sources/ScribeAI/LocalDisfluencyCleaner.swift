@@ -6,6 +6,11 @@ import Foundation
 /// 专为中文口语场景设计，清理无意义语气词与重复叠词，补全句末标点，规范中文标点。
 public enum LocalDisfluencyCleaner {
     /// 清理单个文本字符串。
+    ///
+    /// 句末标点补全遵循保守原则：仅当句末出现明确疑问语气词（`吗`/`呢`/`吧`）、
+    /// 句末疑问短语（如`怎么样`/`是不是`/`对不对`/`能不能`/`可不可以`/`会不会`/`多少`/`几点`），
+    /// 或句首以礼貌发问词`请问`开头时补全`？`；无法确定语气的句子一律补全`。`，
+    /// 避免将包含疑问代词的陈述句误改写为问句。
     public static func clean(_ text: String) -> String {
         var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !result.isEmpty else { return "" }
@@ -135,6 +140,11 @@ public enum LocalDisfluencyCleaner {
         return str.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 补全句末标点。
+    ///
+    /// 采用保守原则：仅根据句末明确疑问标记（`吗`/`呢`/`吧` 或常见句末疑问短语）
+    /// 以及句首礼貌发问词 `请问` 补全 `？`；无法确定语气时一律补全 `。`，
+    /// 防止把句中含「谁」「怎么」「什么时候」「多少」「如何」等词的陈述句误改为问句。
     private static func completeSentencePunctuation(_ text: String) -> String {
         var str = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let lastChar = str.last else { return str }
@@ -150,11 +160,12 @@ public enum LocalDisfluencyCleaner {
             return str
         }
 
-        // 疑问词检查
-        let questionKeywords = [
-            "吗", "呢", "怎么", "为什么", "是否", "如何", "什么时候", "多少", "哪里", "几时", "谁", "能不能", "可不可以", "会不会"
+        // 仅依据句末疑问语气词/疑问短语或句首礼貌发问词「请问」判定疑问句；其余保守补「。」
+        let questionEndings = [
+            "吗", "呢", "吧",
+            "怎么样", "是不是", "对不对", "能不能", "可不可以", "会不会", "多少", "几点"
         ]
-        let isQuestion = questionKeywords.contains { str.contains($0) }
+        let isQuestion = questionEndings.contains { str.hasSuffix($0) } || str.hasPrefix("请问")
         if isQuestion {
             str.append("？")
         } else {

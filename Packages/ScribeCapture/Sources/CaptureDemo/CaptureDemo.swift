@@ -4,11 +4,13 @@ import Foundation
 import ScribeCapture
 import ScribeCore
 
-/// 0-2 / A-1 / A-2 验收 demo：同时采集系统声音与麦克风 N 秒（默认 10），打印两路 buffer 数、累计时长、格式与时间戳偏差。
+/// 0-2 / A-1 / A-2 / A-4 验收 demo：同时采集系统声音与麦克风 N 秒（默认 10），打印两路 buffer 数、累计时长、格式与时间戳偏差。
 ///
-/// 用法：`swift run CaptureDemo [秒数] [--pause]`
+/// 用法：`swift run CaptureDemo [秒数] [--pause] [--apps <bundleID1,bundleID2,...>] [--list-apps]`
 /// - 在运行期间插拔耳机，可观察 CoreAudio 设备事件触发与 `[event] deviceChanged` 流重建（任务 A-1）。
 /// - 传入 `--pause`，将在中间自动暂停 3 秒并恢复，验证暂停期间无 buffer/level 输出（任务 A-2）。
+/// - 传入 `--apps com.google.Chrome`，只采集指定应用的系统声音（任务 A-4）。
+/// - 传入 `--list-apps`，列出当前可共享应用与内置会议软件预设后退出。
 @main
 struct CaptureDemo {
     struct Stats: Sendable {
@@ -52,12 +54,51 @@ struct CaptureDemo {
         return stats
     }
 
+    static func parseAppBundleIDs(from args: [String]) -> [String]? {
+        if let idx = args.firstIndex(of: "--apps"), idx + 1 < args.count {
+            let ids = args[idx + 1]
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return ids.isEmpty ? nil : ids
+        }
+        if let arg = args.first(where: { $0.hasPrefix("--apps=") }) {
+            let value = String(arg.dropFirst("--apps=".count))
+            let ids = value
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return ids.isEmpty ? nil : ids
+        }
+        return nil
+    }
+
     static func main() async {
-        let args = CommandLine.arguments.dropFirst()
+        let args = Array(CommandLine.arguments.dropFirst())
+        if args.contains("--list-apps") {
+            print("=== 内置会议软件预设 ===")
+            for preset in ScreenCaptureKitCapture.meetingAppPresets {
+                print("- \(preset.name): \(preset.bundleIDs.joined(separator: ", ")) (\(preset.verificationNote))")
+            }
+            print("\n=== 当前可共享运行中应用 ===")
+            do {
+                let apps = try await ScreenCaptureKitCapture.availableApplications()
+                for app in apps {
+                    print("- \(app.applicationName) [\(app.bundleIdentifier)] (pid: \(app.processID))")
+                }
+            } catch {
+                print("获取应用列表失败: \(error)")
+            }
+            exit(0)
+        }
+
         let shouldTestPause = args.contains("--pause")
+        let appBundleIDs = parseAppBundleIDs(from: args)
+        let filter: CaptureFilter = appBundleIDs.map { .apps(bundleIDs: $0) } ?? .allSystemAudio
         let seconds = args.first(where: { Double($0) != nil }).flatMap(Double.init) ?? 10
         let permissions = SystemCapturePermissionChecker()
         print("权限: \(permissions.currentStatus())")
+        print("过滤模式: \(filter)")
         if permissions.screenRecordingState() != .granted {
             print("屏幕录制未授权，调用 CGRequestScreenCaptureAccess() 请求（授权后需重启终端）。")
             _ = CGRequestScreenCaptureAccess()
@@ -92,7 +133,7 @@ struct CaptureDemo {
 
         let startedAt = Date()
         do {
-            try await capture.start(filter: .allSystemAudio)
+            try await capture.start(filter: filter)
         } catch {
             print("start 失败: \(error)")
             await capture.stop()

@@ -115,6 +115,13 @@ public struct ScribeStorageMigrator: Sendable {
             try db.execute(sql: "INSERT INTO segments_fts(segments_fts) VALUES('rebuild');")
         }
 
+        // v3: 为 sessions.ended_at 建立索引，加速崩溃恢复未完成会话查询（D-5）
+        migrator.registerMigration("v3_sessions_ended_at_index") { db in
+            try db.execute(sql: """
+                CREATE INDEX idx_sessions_ended_at ON sessions(ended_at);
+            """)
+        }
+
         return migrator
     }
 

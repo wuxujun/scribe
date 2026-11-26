@@ -471,7 +471,12 @@ final class WhisperEngineTests: XCTestCase {
         await engine.finish()
 
         let segments = try await collectTask.value
-        XCTAssertGreaterThan(segments.count, 0)
+        XCTAssertGreaterThanOrEqual(segments.count, 75, "75 个滑动窗口的有效新内容都应完整保留，不得因无词时间戳跨边界而被整段丢弃")
+        let allText = segments.map(\.text).joined()
+        XCTAssertTrue(allText.contains("第0个窗口"), "第 0 个窗口内容不应被丢弃")
+        XCTAssertTrue(allText.contains("第1个窗口"), "第 1 个窗口内容不应被丢弃")
+        XCTAssertTrue(allText.contains("第73个窗口"), "第 73 个窗口内容不应被丢弃")
+        XCTAssertTrue(allText.contains("第74个窗口"), "第 74 个窗口内容不应被丢弃")
         XCTAssertEqual(mockBackend.transcribeCallCount, 75)
 
         // 验证 1：相邻片段无重复句
@@ -982,6 +987,57 @@ final class WhisperEngineTests: XCTestCase {
         XCTAssertEqual(volatiles.count, 1)
         XCTAssertEqual(volatiles[0].text, "尾部重叠草稿")
         XCTAssertEqual(volatiles[0].id, finals[1].id, "尾部不定稿的 volatile 与下一窗定稿后的 final 必须共享同一 id")
+    }
+
+    /// 第 1 条验证（关闭中间推理）：尾部重叠区内容不出现在本窗口 final，也不输出 volatile，留待下一窗口定稿；finish 整窗定稿。
+    func testRule1_TailOverlapDeferredWithoutInterimAndFinalizedInNextWindow() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        var callIdx = 0
+        mockBackend.transcribeHandler = { _, _ in
+            callIdx += 1
+            if callIdx == 1 {
+                // 窗口 1（[0.0s, 5.0s]，安全定稿线 4.0s）：
+                let s1 = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 3.6, text: "前半段安全定稿")
+                let s2 = TranscriptionSegment(id: 2, seek: 0, start: 4.1, end: 4.9, text: "尾部重叠内容")
+                return [TranscriptionResult(text: "前半段安全定稿 尾部重叠内容", segments: [s1, s2], language: "zh", timings: TranscriptionTimings())]
+            } else {
+                // 窗口 2（[4.0s, 6.0s]，finish 尾窗）：整窗定稿
+                let s3 = TranscriptionSegment(id: 1, seek: 0, start: 0.1, end: 2.0, text: "尾部重叠内容完整句子")
+                return [TranscriptionResult(text: "尾部重叠内容完整句子", segments: [s3], language: "zh", timings: TranscriptionTimings())]
+            }
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: false
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        let buf1 = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.2)
+        let buf2 = makeDummyBuffer(sampleRate: 16000, frames: 16000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf1, hostTime: sessionOrigin))
+        engine.feed(TimedBuffer(buffer: buf2, hostTime: sessionOrigin + timeConverter.secondsToTicks(5.0)))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertTrue(segments.allSatisfy(\.isFinal), "关闭中间推理时不应输出 volatile")
+        XCTAssertEqual(segments.map(\.text), ["前半段安全定稿", "尾部重叠内容完整句子"])
+        XCTAssertLessThanOrEqual(segments[0].end, 4.0 + 1e-4)
+        XCTAssertGreaterThanOrEqual(segments[1].start, 4.0 - 1e-4)
     }
 
     /// 第 2 条验证：启用词级时间戳后，窗口末尾按词切分不定稿，下一窗口丢弃 start < lastFinalEnd 的重叠词。
