@@ -1184,3 +1184,129 @@ ad-hoc 签名的 App 由 cdhash 识别,每次重新构建 cdhash 变化,系统�
     "select s.title, count(g.id) from sessions s left join segments g on g.session_id = s.id group by s.id order by s.started_at desc limit 5;"
 回复:变更文件、验证结果、已知限制。
 ```
+
+---
+
+# 第五批任务(2026-11-25)
+
+> 并行:Agent-B(KI-1)、Agent-E(KI-2,即「E-3 后续」)、Agent-D(D-5 存储部分 → Agent-F 接入)、
+> Agent-A(A-4)、Agent-G(G-1 → G-2 → G-3 → G-4)。AGENTS.md 第 1 节已新增第 13–17 条,开工前必读。
+> 每段末尾仍附「所有 Agent 通用补充」。
+
+## KI-1 · Agent-B · Whisper 窗口尾部不定稿
+
+```
+你是 Scribe 项目的 Agent-B。先阅读 Docs/known-issues.md(KI-1)与本文件「B-2 后续」。
+范围:只修改 Packages/ScribeASR/。
+现状:B-2 后续已实现模糊对齐与词级时间戳裁剪,但「窗口尾部重叠区不定稿」(B-2 后续第 1 条)未实现,
+相邻窗口在交界处仍可能重复或截断(语速越快越明显)。
+修改:实现 B-2 后续第 1 条——每个窗口只把 end ≤ 窗口结束 − overlapDuration 的片段定稿为 final;
+尾部重叠区内容留给下一窗口,并以同一 id 继续输出 volatile(若启用中间推理);finish 时最后一窗整窗定稿。
+与已有的模糊对齐、词级时间戳裁剪共存:先按时间不定稿,再做文本兜底。
+验收:B-2 后续中列出的全部测试(含实测序列「然后我们主相去 / 我们主相确认」)通过;
+新增:尾部内容不出现在本窗口 final、出现在下一窗口;finish 整窗定稿;B-3 id 稳定性测试仍通过。
+实测:say 生成的 /tmp/long.wav 与一段 1 分钟以上中文音频各跑一次 ASRDemo --whisper-only,附输出,无重复句。
+回复:变更文件、验证结果(附 ASRDemo 输出)、已知限制。
+```
+
+## KI-2 · Agent-E · 句末疑问判定
+
+见本文件「E-3 后续」一节,原样执行。
+
+## D-5 · Agent-D → Agent-F · 崩溃恢复
+
+### Agent-D(只修改 Packages/ScribeStorage/)
+
+```
+你是 Scribe 项目的 Agent-D。先阅读 Docs/ARCHITECTURE.md(D-2、KI-6 记录)与 SessionRecorder 文档注释。
+任务:D-5 崩溃恢复(存储部分)
+背景:SessionRecorder.begin 立即插入 endedAt == nil 的会话;进程被强杀后该会话保持 endedAt == nil。
+输出:
+1. Repository 增加 async 查询 fetchUnfinishedSessions(excluding activeSessionId: UUID?):
+   返回 endedAt == nil 的会话及其片段数、最后一个片段的 end(用于估算时长)。
+2. 恢复操作(async,单事务):
+   - recover(sessionId:):把 endedAt 设为「startedAt + 最后片段 end」(无片段时为 startedAt),标题追加「(已恢复)」;
+   - discard(sessionId:):删除会话(级联删除片段);
+   - 无片段的未完成会话提供 cleanupEmptyUnfinishedSessions():直接删除,返回删除条数。
+3. 迁移:如需索引(ended_at)以加速查询,追加新迁移,不修改已有迁移。
+4. 注意:正在录制的会话也是 endedAt == nil,查询必须能排除当前活跃会话。
+验收:临时目录数据库测试——模拟强杀(begin + 若干 record 后丢弃 recorder,重新打开数据库)后能查到该会话及片段数;
+recover 后 endedAt 正确、片段保留;discard 级联删除;排除活跃会话;空会话清理;全部既有测试通过;依赖检查通过。
+回复:变更文件、验证结果、已知限制。
+```
+
+### Agent-F(只修改 App/,Agent-D 验收后)
+
+```
+你是 Scribe 项目的 Agent-F。先阅读 AGENTS.md 第 1 节第 14、16 条与 Agent-D 本次新增的接口。
+任务:D-5 崩溃恢复(界面部分)
+输出:
+1. App 启动后(权限检查之后、开始任何录制之前)在后台调用 cleanupEmptyUnfinishedSessions 与
+   fetchUnfinishedSessions;有结果时显示恢复提示(菜单栏横幅 + 历史窗口顶部提示条):
+   「发现 N 个未正常结束的会话」,操作:恢复全部 / 逐个查看 / 删除。
+2. 逐个查看:在历史窗口中打开该会话详情(F-4 已支持),提供「恢复」「删除」按钮;
+   F-4 中「未完成」标记的会话同样提供这两个操作。删除可撤销(沿用 F-4 的 5 秒撤销)。
+3. 正在录制时不得把当前会话当作未完成会话(传入 activeSessionId)。
+4. 测试宿主中不得触碰真实数据库(AGENTS.md 第 14 条,已有 RuntimeEnvironment)。
+验收:视图模型单元测试——有 / 无未完成会话时的提示状态;恢复、删除调用正确的接口;录制中排除当前会话;
+xcodebuild Debug / Release build 与 test 通过;依赖检查通过。
+手测(项目负责人):录制中 pkill -9 Scribe → 重新打开出现恢复提示 → 恢复后历史中可见且有片段。
+回复:变更文件、验证结果、已知限制。
+```
+
+## A-4 · Agent-A · 按应用过滤
+
+```
+你是 Scribe 项目的 Agent-A。先阅读 Packages/ScribeCapture/README.md 与 Docs/capture-notes.md。
+任务:A-4 CaptureFilter.apps(bundleIDs:) 正式实现
+范围:只修改 Packages/ScribeCapture/。
+现状:makeDefaultStreamFactory 已有按 bundle ID 选取应用的雏形(标注「未实测」),
+所选应用未运行时直接抛 deviceUnavailable。
+输出:
+1. 过滤:使用 SCContentFilter 只包含指定应用的音频(API 以 SDK 头文件为准);
+   系统声音只来自这些应用,麦克风不受影响。
+2. 应用列表:提供 async 方法列出当前可共享的应用(名称、bundle ID、图标可选),供设置页选择;
+   内置常见会议软件的 bundle ID 预设(腾讯会议、Zoom、Teams、飞书、钉钉、Google Chrome / Safari 用于网页会议),
+   bundle ID 须查证后填写,无法确认的标注「待确认」。
+3. 动态变化:录制中目标应用启动 / 退出 / 重启时,复用 A-1 的重建流程自动更新过滤,发 deviceChanged;
+   一个目标应用都没在运行时不抛错,采集保持运行(系统声音一路为静音),并通过 events 发出可识别的状态
+   (若需要新增 CaptureEvent case,先提变更请求)。
+4. 实测记录:各会议软件的 remote 声音是否只来自该应用、切换应用后的行为,写入 Docs/capture-notes.md(只追加)。
+验收:单元测试(注入 streamFactory 与应用列表替身):过滤参数正确;目标应用启动 / 退出触发重建;无目标应用时不抛错;
+既有 39 测试通过;依赖检查通过。手测:CaptureDemo 增加 --apps 参数,播放 Chrome 视频同时运行另一个发声应用,只有目标应用的声音被采集。
+回复:变更文件、验证结果、bundle ID 查证来源、已知限制。App 设置页的接入由 Agent-F 另行完成。
+```
+
+## G-1 ~ G-4 · Agent-G · 发布脚本(证书配置留空)
+
+```
+你是 Scribe 项目的 Agent-G。先阅读 AGENTS.md(第 1 节第 15 条、第 2 节)、App/README.md、
+App/Signing.xcconfig、App/Resources/Scribe.entitlements、Scribe-Agent分工文档.md 4.8 节。
+范围:只修改 Scripts/ 与 Release/(两个目录由你创建)。不得修改 App/ 与 Packages/;需要改工程设置时提出变更请求。
+
+重要前提:Developer ID Application 证书与 notarytool 公证需要付费 Apple Developer Program 会员;
+项目负责人目前只有 Apple Development 证书。所有凭据相关配置留空,由本地不提交的配置文件提供;
+无法实测的步骤标注「未实测」,不得编造输出。
+
+输出:
+1. Scripts/release.env.example(提交)+ Scripts/release.env(不提交,加入 .gitignore 的申请写在回复中):
+   DEVELOPER_ID_APPLICATION、TEAM_ID、NOTARY_PROFILE(xcrun notarytool store-credentials 保存的钥匙串配置名)、
+   SPARKLE_KEY_ACCOUNT、APPCAST_URL、DOWNLOAD_URL_PREFIX 等,全部为空占位。
+2. G-1 Scripts/build.sh:xcodebuild archive(Release)→ exportArchive(developer-id,ExportOptions.plist 由脚本生成)
+   → 校验 Hardened Runtime、entitlements(只应有 audio-input)、codesign --verify --deep --strict;
+   未配置证书时给出明确提示并退出,不静默降级为 ad-hoc。
+3. G-2 Scripts/notarize.sh:notarytool submit --wait,失败自动拉取 notarytool log;stapler staple / validate;
+   spctl --assess --type execute -vv;全部输出存 Release/logs/。
+4. G-3 Scripts/make-dmg.sh:只用系统工具(hdiutil),含 /Applications 快捷方式;DMG 签名、公证、staple。
+5. G-4 Sparkle 2:Sparkle 是白名单依赖,但集成需改 App/(SPUStandardUpdaterController、Info.plist 的
+   SUFeedURL / SUPublicEDKey)——这部分写成变更请求与补丁说明交给 Agent-F,本任务只做:
+   Scripts/appcast.sh(调用 Sparkle 的 generate_appcast,工具路径可配置)、EdDSA 密钥生成与备份说明
+   (私钥只在钥匙串,绝不进仓库)、Release/appcast 模板。Sparkle 版本先查最新稳定版,不要凭记忆。
+6. Release/CHECKLIST.md:从零发布一版的步骤清单(版本号更新、构建、公证、DMG、appcast、上传、回滚)。
+7. 所有脚本:set -euo pipefail;--dry-run 打印将执行的命令;shellcheck 无警告(若本机无 shellcheck,注明)。
+
+验收:在未配置证书的机器上,每个脚本 --dry-run 能正确打印步骤,真实运行时给出清晰的缺少配置提示并以非零退出;
+build.sh 在只有 Apple Development 证书时能完成 archive 与本地校验步骤(export 为 developer-id 会失败,
+需明确提示原因);提供 Release/CHECKLIST.md。
+回复:变更文件、每个脚本的 dry-run 输出摘要、未实测项、需要 Agent-F / Agent-0 处理的变更请求(.gitignore、Sparkle 集成)。
+```

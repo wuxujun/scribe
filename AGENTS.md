@@ -24,6 +24,16 @@
 10. 不得在日志中输出转写全文以外的用户敏感信息;默认日志级别 info。
 11. 测试用 Mock(`MockCaptureService`、`MockTranscriber`、`TimedBuffer.silence`)来自 `ScribeCoreTesting` product,只允许在 testTarget 中依赖;App 与各包的生产 target 不得依赖它。
 12. 除 ScribeCore 外,各包只依赖 ScribeCore 与白名单第三方库,包之间不得互相依赖;具体实现由 App 层注入。
+13. 所有生产代码中的 AsyncStream 必须显式设置 bufferingPolicy,并在文档注释写明上限与丢弃策略(不能丢的数据流可无界,但须写明理由)。
+14. 测试隔离:App 单元测试以 Scribe.app 为宿主进程运行。新增的 `default…()` 工厂或任何触碰真实资源
+    (数据库文件、全局快捷键、Keychain、UserDefaults、文件系统中的用户目录)的代码,必须在
+    `RuntimeEnvironment.isRunningUnitTests` 为 true 时改用隔离实现(内存数据库、Mock 后端、隔离 suite)。
+15. 签名:开发期签名身份放在不提交的 `App/Signing.local.xcconfig`(见 App/README.md);
+    提交的 `App/Signing.xcconfig` 保持 ad-hoc,不得写入 Team ID 或个人证书信息。
+    Hardened Runtime 下所需的 entitlements 只加在 `App/Resources/Scribe.entitlements`,新增项须说明理由。
+16. 生命周期约定:`SessionManager`、采集与转写实例一次性使用(每次录制新建);`SessionRecorder` 可复用
+    (begin → record* → end → begin …)。App 在会话 `.done` 且合并流消费完之后才调用 recorder.end。
+17. 日志中的错误描述使用 `privacy: .public`(不含转写文本),便于现场诊断;丢弃类日志须限频或汇总。
 
 ## 2. 目录结构与归属
 
@@ -269,7 +279,12 @@ CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
 - M0 参考代码未经编译验证,API 签名以实际 SDK 为准。
 - SpeechAnalyzer 中文准确率、热词支持程度。
 - WhisperKit 模型名称与 DecodingOptions 字段,以所用版本为准。
-- 屏幕录制授权在重签名后是否需要重新授权。
+- 屏幕录制授权在重签名后是否需要重新授权:**已实测**——ad-hoc 签名每次重新构建都会失效(KI-3);
+  固定 Apple Development 签名后重新构建保持授权。Developer ID 签名(G-1)下待验证。
+- 屏幕录制授权后是否需要重启 App 才生效:待 M1 手测 T-3 确认(F-0 已提供重启提示)。
+- SpeechAnalyzer 输入时间轴:`AnalyzerInput.bufferStartTime` 只在首个 buffer 与间隙重新定位时设置,
+  其余传 nil 按样本连续(KI-5 修复后实测稳定)。SpeechAnalyzer 暂无自定义词汇接口,影响 B-5。
+- 已知问题与实测结论统一记录在 `Docs/known-issues.md`。
 
 ## 10. 单任务提示词模板(分发给 Agent 时使用)
 

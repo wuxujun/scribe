@@ -2,20 +2,22 @@
 
 > 维护者:Agent-0。对应 AGENTS.md 第 8 节场景 1–3,以及 A-1、F-1、F-2、F-3、D-2 欠的手测。
 > 每项填写「结果」(通过 / 失败 / 未测)与「备注」。失败项与观察到的现象汇总进 `Docs/known-issues.md`。
-> 已知缺陷:B-2 跨窗口重复(见 ARCHITECTURE.md「B-2 缺陷」),测试中出现重复句时记录即可,不算新问题。
+> 已知问题(出现时在备注记录即可,不算新问题):KI-1 Whisper 跨窗口重复;KI-7 Whisper 中间推理慢。
+> 建议以 **Apple 引擎** 为主测试;Whisper 只在 T-13 等需要对比时使用。
 
 ## 0. 准备
 
 | 项 | 内容 |
 |---|---|
 | 机器 / 系统 | 填写:型号、macOS 版本 |
-| 构建 | `xcodebuild -project App/Scribe.xcodeproj -scheme Scribe -configuration Debug -derivedDataPath build build`,然后 `open build/Build/Products/Debug/Scribe.app` |
+| 构建 | `pkill -x Scribe; xcodebuild -project App/Scribe.xcodeproj -scheme Scribe -configuration Release -derivedDataPath build build`,然后 `open build/Build/Products/Release/Scribe.app`(签名已固定,重新构建无需重新授权) |
 | 全新权限状态 | `tccutil reset ScreenCapture com.scribe.app` 和 `tccutil reset Microphone com.scribe.app`(只重置 Scribe) |
 | 数据库位置 | `~/Library/Application Support/Scribe/scribe.sqlite` |
 | 查看片段 | `sqlite3 ~/Library/Application\ Support/Scribe/scribe.sqlite "select speaker, round(start,1), text from segments order by start desc limit 10;"` |
 | 引擎 | macOS 26 默认 AppleSpeech,macOS 15 默认 Whisper tiny;两种都测时注明 |
 
-注意:开发期为本地签名(Sign to Run Locally),重新构建后系统可能要求重新授权。若出现,记录在 T-3 备注中(对应 AGENTS.md 第 9 节未验证项)。
+注意:签名已改为 Apple Development(KI-3 已修复),重新构建后权限应保持。若仍被要求重新授权,记录在 T-3 备注中。
+查看日志:`log show --last 10m --info --predicate 'subsystem BEGINSWITH "com.scribe" AND process == "Scribe"' | grep -v debug.dylib | tail -40`
 
 ## 1. 启动与权限(F-1、F-3)
 
