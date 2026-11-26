@@ -58,6 +58,10 @@ public struct MenuBarView: View {
                 )
             }
 
+            if let waitingNotice = model.waitingForTargetAppsNotice {
+                infoBanner(message: waitingNotice)
+            }
+
             // 两路电平展示
             LevelMeterView(levels: model.levels)
 
@@ -346,6 +350,24 @@ public struct MenuBarView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 6)
                 .stroke(Color.orange.opacity(0.3), lineWidth: 1)
+        )
+    }
+
+    private func infoBanner(message: String) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            Image(systemName: "hourglass")
+                .foregroundColor(.blue)
+                .imageScale(.small)
+            Text(message)
+                .font(.caption)
+                .foregroundColor(.primary)
+                .lineLimit(2)
+            Spacer()
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.blue.opacity(0.1))
         )
     }
 

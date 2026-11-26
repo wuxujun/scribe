@@ -141,6 +141,26 @@ public struct SubtitleStyleSnapshot: Sendable, Equatable {
     }
 }
 
+/// 音频采集范围偏好（下一次录制生效）。
+public enum CaptureScopeMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    /// 采集全部系统声音（默认）。
+    case allSystemAudio
+    /// 仅采集指定应用的系统声音。
+    case selectedApps
+
+    public var id: String { rawValue }
+
+    /// 界面展示名称。
+    public var displayName: String {
+        switch self {
+        case .allSystemAudio:
+            return NSLocalizedString("全部系统声音", comment: "")
+        case .selectedApps:
+            return NSLocalizedString("只采集指定应用", comment: "")
+        }
+    }
+}
+
 /// 录制会话配置快照（每次点击「开始录制」时从 `SettingsStore` 读取，确保下一次录制生效）。
 public struct SessionConfigurationSnapshot: Sendable, Equatable {
     /// 转写引擎偏好。
@@ -155,6 +175,8 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
     public var localeIdentifier: String
     /// 选定的麦克风设备 `uniqueID`（`nil` 表示系统默认麦克风）。
     public var microphoneDeviceID: String?
+    /// 系统声音采集过滤条件（全部系统声音或指定应用）。
+    public var captureFilter: CaptureFilter
     /// 是否启用串音去重。
     public var crosstalkEnabled: Bool
     /// 串音去重相似度阈值（0.5 ... 0.95）。
@@ -167,6 +189,7 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
         enableScriptNormalization: Bool = true,
         localeIdentifier: String = "zh-CN",
         microphoneDeviceID: String? = nil,
+        captureFilter: CaptureFilter = .allSystemAudio,
         crosstalkEnabled: Bool = true,
         crosstalkSimilarityThreshold: Double = 0.8
     ) {
@@ -176,6 +199,7 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
         self.enableScriptNormalization = enableScriptNormalization
         self.localeIdentifier = localeIdentifier
         self.microphoneDeviceID = microphoneDeviceID
+        self.captureFilter = captureFilter
         self.crosstalkEnabled = crosstalkEnabled
         self.crosstalkSimilarityThreshold = crosstalkSimilarityThreshold
     }
@@ -206,6 +230,8 @@ public enum SettingKey: String, CaseIterable, Sendable {
     // 音频
     case microphoneDeviceID = "audio.microphoneDeviceID"
     case microphoneDeviceName = "audio.microphoneDeviceName"
+    case captureScopeMode = "audio.captureScopeMode"
+    case captureTargetBundleIDs = "audio.captureTargetBundleIDs"
     case isWearingHeadphones = "audio.isWearingHeadphones"
     case crosstalkEnabled = "audio.crosstalkEnabled"
     case crosstalkSimilarityThreshold = "audio.crosstalkSimilarityThreshold"

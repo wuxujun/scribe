@@ -15,3 +15,9 @@ Models/
 Benchmarks/audio/
 Benchmarks/results/
 App/Signing.local.xcconfig
+# 发布凭据配置(不提交,示例见 Scripts/release.env.example)
+Scripts/release.env
+# 发布产物与日志
+Release/logs/
+Release/build/
+*.dmg

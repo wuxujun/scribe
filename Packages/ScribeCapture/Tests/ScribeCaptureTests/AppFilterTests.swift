@@ -141,7 +141,7 @@ final class AppFilterTests: XCTestCase {
             receivedEvents.append(event)
         }
         XCTAssertTrue(
-            receivedEvents.contains(.error(ScreenCaptureKitCapture.noTargetAppsRunningError(bundleIDs: targetBundleIDs))),
+            receivedEvents.contains(.noTargetAppsRunning(bundleIDs: targetBundleIDs)),
             "未检测到目标应用时应发出可识别状态事件"
         )
     }
@@ -202,7 +202,7 @@ final class AppFilterTests: XCTestCase {
         let deviceChangedCount = receivedEvents.filter { $0 == .deviceChanged }.count
         XCTAssertEqual(deviceChangedCount, 2, "启动和退出各应发出一次 deviceChanged")
         XCTAssertTrue(
-            receivedEvents.contains(.error(ScreenCaptureKitCapture.noTargetAppsRunningError(bundleIDs: targetBundleIDs)))
+            receivedEvents.contains(.noTargetAppsRunning(bundleIDs: targetBundleIDs))
         )
     }
 }

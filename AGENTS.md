@@ -107,6 +107,7 @@ public protocol AudioCaptureService: AnyObject, Sendable {
 
 public enum CaptureEvent: Sendable, Equatable {
     case deviceChanged, permissionLost(PermissionStatus), error(ScribeError)
+    case noTargetAppsRunning(bundleIDs: [String])   // A-4:按应用过滤时无目标应用在运行(正常状态,非错误)
 }
 public enum CaptureFilter: Sendable, Equatable { case allSystemAudio, apps(bundleIDs: [String]) }
 

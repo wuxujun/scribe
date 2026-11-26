@@ -34,6 +34,26 @@ public struct SubtitleView: View {
                     .opacity(isHovering || !viewModel.isClickThrough ? 1 : 0)
                     .animation(.easeInOut(duration: 0.2), value: isHovering)
 
+                if let waitingNotice = viewModel.waitingForTargetAppsNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hourglass")
+                            .font(.caption2)
+                            .foregroundColor(.cyan)
+                        Text(waitingNotice)
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.blue.opacity(0.28))
+                    )
+                    .padding(.bottom, 4)
+                }
+
                 // 字幕列表主体
                 subtitleContent
             }

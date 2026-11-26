@@ -189,7 +189,10 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         try await SystemShareableApplicationProvider().runningApplications(includeIcons: includeIcons)
     }
 
-    /// 构造「未检测到任何目标应用在运行」的可识别错误状态（任务 A-4）。
+    /// 构造「未检测到任何目标应用在运行」的错误描述（任务 A-4）。
+    /// - Note: 采集不再以错误发出该状态,而是发出 `CaptureEvent.noTargetAppsRunning(bundleIDs:)`。
+    ///   本方法仅为兼容保留。
+    @available(*, deprecated, message: "使用 CaptureEvent.noTargetAppsRunning(bundleIDs:)")
     public static func noTargetAppsRunningError(bundleIDs: [String]) -> ScribeError {
         let joined = bundleIDs.joined(separator: ", ")
         return .deviceUnavailable("no target apps running (\(joined))")
@@ -545,7 +548,7 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
 
         if matched.isEmpty {
             logger.info("no target apps currently running for filter; remote audio will stay silent")
-            emitEvent(.error(Self.noTargetAppsRunningError(bundleIDs: bundleIDs)))
+            emitEvent(.noTargetAppsRunning(bundleIDs: bundleIDs))
         }
         return matched
     }

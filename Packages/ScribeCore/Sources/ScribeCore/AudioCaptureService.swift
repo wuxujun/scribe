@@ -10,6 +10,12 @@ public enum CaptureEvent: Sendable, Equatable {
     case permissionLost(PermissionStatus)
     /// 非致命错误，采集可能已中断。
     case error(ScribeError)
+    /// 按应用过滤(`CaptureFilter.apps`)时,当前没有任何目标应用在运行(任务 A-4)。
+    ///
+    /// 采集保持运行:系统声音一路静音,麦克风照常输出。目标应用启动后采集自动重建并发出 `.deviceChanged`。
+    /// 这是正常状态而非错误,消费方应展示为提示(例如「等待腾讯会议启动」),不得结束会话。
+    /// - Parameter bundleIDs: 过滤条件中的目标应用 Bundle ID。
+    case noTargetAppsRunning(bundleIDs: [String])
 }
 
 /// 采集哪些系统声音。

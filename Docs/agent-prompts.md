@@ -1310,3 +1310,26 @@ build.sh 在只有 Apple Development 证书时能完成 archive 与本地校验�
 需明确提示原因);提供 Release/CHECKLIST.md。
 回复:变更文件、每个脚本的 dry-run 输出摘要、未实测项、需要 Agent-F / Agent-0 处理的变更请求(.gitignore、Sparkle 集成)。
 ```
+
+---
+
+## A-4 接入 · Agent-F · 按应用过滤设置与提示(2026-11-26)
+
+```
+你是 Scribe 项目的 Agent-F。先阅读 AGENTS.md 第 3 节(CaptureEvent.noTargetAppsRunning)、
+Packages/ScribeCapture/Sources/ScribeCapture/ShareableApplications.swift、Docs/capture-notes.md(A-4)。
+范围:只修改 App/。
+输出:
+1. 设置 → 音频:「采集范围」——全部系统声音(默认)/ 只采集指定应用。
+   指定应用时:列出 AppFilterPreset.meetingPresets(勾选)与 ScreenCaptureKitCapture.availableApplications()
+   返回的运行中应用(名称 + 图标,可搜索);选择结果存 SettingsStore(bundle ID 列表),下一次录制生效
+   (CaptureFilter.apps(bundleIDs:))。预设中标注「待确认」的 bundle ID 原样显示其备注。
+2. 录制中收到 SessionManager.events 的 .noTargetAppsRunning(bundleIDs:):菜单栏与字幕窗显示非错误提示
+   「等待目标应用启动:腾讯会议、Zoom…」(按预设名或应用名显示,找不到名称时显示 bundle ID);
+   收到 .deviceChanged 且系统声音恢复后提示消失。不得显示为错误、不得结束会话。
+3. 测试宿主隔离(AGENTS.md 第 1 节第 14 条):列出运行中应用的调用在测试中用替身。
+验收:视图模型单元测试——设置持久化与快照;noTargetAppsRunning 显示提示且会话状态不变;deviceChanged 后提示消失;
+xcodebuild Debug / Release build 与 test 通过;依赖检查通过。
+手测:只选 Chrome → 开始录制(Chrome 未运行)出现等待提示 → 打开 Chrome 播放视频 → 提示消失并出现对方字幕。
+回复:变更文件、验证结果、已知限制。
+```

@@ -51,6 +51,8 @@ public final class AppModel {
     public private(set) var errorMessage: String?
     /// 本次会话落盘失败时的提示（转写不受影响）；新会话开始时清空。
     public private(set) var persistenceWarning: String?
+    /// 按应用过滤时等待目标应用启动的非错误提示（nil 表示无等待提示）。
+    public private(set) var waitingForTargetAppsNotice: String?
 
     /// 当前活动会话的管理器实例。
     public private(set) var currentSessionManager: SessionManager?
@@ -265,6 +267,7 @@ public final class AppModel {
         meTrackErrorMessage = nil
         remoteTrackErrorMessage = nil
         errorMessage = nil
+        waitingForTargetAppsNotice = nil
         recentSegments.removeAll()
         subtitleViewModel.clear()
         recordingDuration = 0
@@ -342,7 +345,7 @@ public final class AppModel {
         }
 
         do {
-            try await manager.start()
+            try await manager.start(filter: configSnapshot.captureFilter)
         } catch let scribeError as ScribeError {
             logger.error("Failed to start session: \(scribeError.localizedDescription)")
             handleScribeError(scribeError)
@@ -581,6 +584,16 @@ public final class AppModel {
             }
         }
         streamTasks.append(remoteTrackTask)
+
+        // 7. 采集事件监听（设备变化、按应用过滤等待目标应用启动等）
+        let eventsStream = await manager.events
+        let eventsTask = Task { [weak self] in
+            for await event in eventsStream {
+                guard let self else { break }
+                self.handleCaptureEvent(event)
+            }
+        }
+        streamTasks.append(eventsTask)
     }
 
     private func handleStateChange(_ newState: SessionState) {
@@ -594,6 +607,8 @@ public final class AppModel {
         case .done:
             stopDurationTimer()
             levels = AudioLevels(remote: 0, mic: 0, hostTime: 0)
+            waitingForTargetAppsNotice = nil
+            subtitleViewModel.waitingForTargetAppsNotice = nil
             self.sessionState = .idle
             self.currentSessionManager = nil
             // KI-6:先让合并流把尾部 final 全部交给 recorder,再 end,最后才取消订阅
@@ -671,6 +686,51 @@ public final class AppModel {
         }
     }
 
+    private func handleCaptureEvent(_ event: CaptureEvent) {
+        switch event {
+        case let .noTargetAppsRunning(bundleIDs):
+            let notice = formatWaitingForTargetAppsNotice(bundleIDs: bundleIDs)
+            self.waitingForTargetAppsNotice = notice
+            self.subtitleViewModel.waitingForTargetAppsNotice = notice
+        case .deviceChanged:
+            self.waitingForTargetAppsNotice = nil
+            self.subtitleViewModel.waitingForTargetAppsNotice = nil
+        case .permissionLost, .error:
+            break
+        }
+    }
+
+    private func formatWaitingForTargetAppsNotice(bundleIDs: [String]) -> String {
+        var displayNames: [String] = []
+        var seen = Set<String>()
+
+        for bundleID in bundleIDs {
+            let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            let resolvedName: String
+            if let preset = AppFilterPreset.meetingPresets.first(where: { $0.bundleIDs.contains(trimmed) }) {
+                resolvedName = preset.name
+            } else if let runningApp = settingsStore.availableRunningApplications.first(where: { $0.bundleIdentifier == trimmed }) {
+                resolvedName = runningApp.applicationName
+            } else {
+                resolvedName = trimmed
+            }
+
+            if seen.insert(resolvedName).inserted {
+                displayNames.append(resolvedName)
+            }
+        }
+
+        if displayNames.isEmpty {
+            return NSLocalizedString("等待目标应用启动", comment: "")
+        }
+        return String(
+            format: NSLocalizedString("等待目标应用启动:%@", comment: ""),
+            displayNames.joined(separator: "、")
+        )
+    }
+
     private func handleRuntimeError(_ error: Error) {
         if let scribeError = error as? ScribeError {
             handleScribeError(scribeError)
@@ -728,6 +788,8 @@ public final class AppModel {
     private func cleanupManager() async {
         cancelExistingTasks()
         stopDurationTimer()
+        self.waitingForTargetAppsNotice = nil
+        self.subtitleViewModel.waitingForTargetAppsNotice = nil
         self.sessionState = .idle
         self.currentSessionManager = nil
         syncHistoryActiveSessionId()

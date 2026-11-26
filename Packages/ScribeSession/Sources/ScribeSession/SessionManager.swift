@@ -617,7 +617,8 @@ public actor SessionManager {
             for await event in capture.events {
                 eventsContinuation.yield(event)
                 switch event {
-                case .deviceChanged:
+                case .deviceChanged, .noTargetAppsRunning:
+                    // 只转发给 UI,不改变会话状态(A-1 / A-4)
                     break
                 case .error(let err):
                     errorContinuation.yield(err)

@@ -566,6 +566,31 @@ final class SessionManagerTests: XCTestCase {
         XCTAssertTrue(errors.contains(where: { ($0 as? ScribeError) == glitch }))
     }
 
+    /// A-4:无目标应用在运行是正常状态——只转发事件,不进入错误流,不改变会话状态。
+    func testNoTargetAppsRunningForwardedWithoutErrorOrStateChange() async throws {
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let manager = SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+
+        let eventStream = await manager.events
+        let errorStream = await manager.errors
+        let eventTask = Task { try await self.collect(eventStream) }
+        let errorTask = Task { try await self.collect(errorStream) }
+
+        try await manager.start()
+        capture.push(.event(.noTargetAppsRunning(bundleIDs: ["com.tencent.meeting"])))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let midState = await manager.state
+        XCTAssertEqual(midState, .recording)
+
+        try await manager.stop()
+        let events = try await eventTask.value
+        XCTAssertEqual(events, [.noTargetAppsRunning(bundleIDs: ["com.tencent.meeting"])])
+        let errors = try await errorTask.value
+        XCTAssertTrue(errors.isEmpty, "无目标应用不应进入错误流")
+    }
+
     /// 验证工厂构造：每次 start() 新建转写与采集实例。
     func testFactoryCreatesNewInstancesPerSession() async throws {
         let meCounter = Counter()

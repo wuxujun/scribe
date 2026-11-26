@@ -23,6 +23,9 @@ public final class SubtitleViewModel {
     /// 展示的字幕片段列表。
     public private(set) var segments: [Segment] = []
 
+    /// 按应用过滤时等待目标应用启动的非错误提示（nil 表示无等待提示）。
+    public var waitingForTargetAppsNotice: String? = nil
+
     /// 最多保留的片段条数（默认 50，可配置以控制内存）。
     public var maxSegmentsCount: Int {
         didSet {
@@ -152,6 +155,7 @@ public final class SubtitleViewModel {
     /// 清空字幕内容（如开始新会话时调用）。
     public func clear() {
         segments.removeAll()
+        waitingForTargetAppsNotice = nil
     }
 
     /// 切换点击穿透状态。

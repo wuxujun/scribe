@@ -5,6 +5,7 @@ import ScribeCapture
 import ScribeCore
 import ScribeCoreTesting
 import ScribeSession
+import ScribeStorage
 import XCTest
 
 @MainActor
@@ -311,4 +312,88 @@ final class AppModelTests: XCTestCase {
         await model.waitForPendingPersistence()
         XCTAssertNil(model.activeSessionId)
     }
+
+    /// 验证收到 `.noTargetAppsRunning` 时显示非错误等待提示且会话状态不变，收到 `.deviceChanged` 后提示消失。
+    func testNoTargetAppsRunningNoticeAndDeviceChangedClearsNotice() async throws {
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+
+        let db = try ScribeDatabase.inMemory()
+        let store = SettingsStore(
+            repository: db.repository,
+            keychain: InMemoryKeychainStore(),
+            microphoneProvider: EmptyMicrophoneDeviceProvider(),
+            runningApplicationProvider: StubRunningAppProvider(apps: [
+                ShareableApplication(bundleIdentifier: "com.example.meeting", applicationName: "示例会议", processID: 201)
+            ]),
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        await store.refreshRunningApplications()
+        store.captureScopeMode = .selectedApps
+        store.captureTargetBundleIDs = ["com.tencent.meeting", "us.zoom.xos", "com.example.meeting", "com.unknown.app"]
+
+        let model = AppModel(
+            configuredSessionManagerFactory: { snapshot in
+                XCTAssertEqual(
+                    snapshot.captureFilter,
+                    .apps(bundleIDs: ["com.tencent.meeting", "us.zoom.xos", "com.example.meeting", "com.unknown.app"])
+                )
+                return (SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote), nil)
+            },
+            settingsStore: store,
+            permissionChecker: checker,
+            subtitleViewModel: SubtitleViewModel(),
+            subtitleWindowManager: MockSubtitleWindowManager()
+        )
+
+        await model.start()
+        try await waitForCondition {
+            model.sessionState == .recording
+        }
+        XCTAssertEqual(
+            capture.lastFilter,
+            .apps(bundleIDs: ["com.tencent.meeting", "us.zoom.xos", "com.example.meeting", "com.unknown.app"])
+        )
+
+        // 1. 发出 .noTargetAppsRunning：菜单栏与字幕窗显示非错误提示，会话保持录制状态
+        capture.push(.event(.noTargetAppsRunning(bundleIDs: [
+            "com.tencent.meeting",
+            "us.zoom.xos",
+            "com.example.meeting",
+            "com.unknown.app"
+        ])))
+
+        let expectedNotice = "等待目标应用启动:腾讯会议、Zoom、示例会议、com.unknown.app"
+        try await waitForCondition {
+            model.waitingForTargetAppsNotice == expectedNotice
+                && model.subtitleViewModel.waitingForTargetAppsNotice == expectedNotice
+        }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.sessionState, .recording)
+
+        // 2. 发出 .deviceChanged：提示消失，会话仍保持录制状态
+        capture.push(.event(.deviceChanged))
+        try await waitForCondition {
+            model.waitingForTargetAppsNotice == nil && model.subtitleViewModel.waitingForTargetAppsNotice == nil
+        }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.sessionState, .recording)
+
+        await model.stop()
+        try await waitForCondition {
+            model.sessionState == .idle
+        }
+    }
+}
+
+private struct EmptyMicrophoneDeviceProvider: MicrophoneDeviceProviding {
+    func availableMicrophones() -> [MicrophoneDevice] { [] }
+}
+
+private struct StubRunningAppProvider: RunningApplicationProviding {
+    let apps: [ShareableApplication]
+    func availableApplications(includeIcons: Bool) async throws -> [ShareableApplication] { apps }
 }

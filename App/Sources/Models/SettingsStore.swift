@@ -4,6 +4,7 @@ import Observation
 import os
 import ScribeAI
 import ScribeASR
+import ScribeCapture
 import ScribeCore
 import ScribeStorage
 
@@ -51,6 +52,8 @@ public final class SettingsStore {
     public static let defaultIsWearingHeadphones: Bool = false
     public static let defaultCrosstalkEnabled: Bool = true
     public static let defaultCrosstalkSimilarityThreshold: Double = 0.8
+    public static let defaultCaptureScopeMode: CaptureScopeMode = .allSystemAudio
+    public static let defaultCaptureTargetBundleIDs: [String] = []
 
     public static let defaultSubtitleMeColor: CodableColor = .defaultMe
     public static let defaultSubtitleRemoteColor: CodableColor = .defaultRemote
@@ -77,6 +80,7 @@ public final class SettingsStore {
     private let repository: (any ScribeRepository)?
     private let keychain: any KeychainStoring
     private let microphoneProvider: any MicrophoneDeviceProviding
+    private let runningApplicationProvider: any RunningApplicationProviding
     private let llmClientFactory: LLMClientFactory
     private let userDefaults: UserDefaults
     private let logger = Logger(subsystem: "com.scribe.app", category: "SettingsStore")
@@ -187,6 +191,36 @@ public final class SettingsStore {
 
     /// 当已选麦克风拔出时展示的回退提示（为 `nil` 表示无异常）。
     public private(set) var disconnectedMicrophoneNotice: String? = nil
+
+    /// 系统声音采集范围偏好（全部系统声音 / 只采集指定应用；下一次录制生效）。
+    public var captureScopeMode: CaptureScopeMode = defaultCaptureScopeMode {
+        didSet {
+            guard !isApplyingLoadedValues else { return }
+            persist(captureScopeMode, forKey: .captureScopeMode)
+        }
+    }
+
+    /// 指定采集目标应用的 Bundle ID 列表（下一次录制生效）。
+    public var captureTargetBundleIDs: [String] = defaultCaptureTargetBundleIDs {
+        didSet {
+            let normalized = Self.normalizeBundleIDs(captureTargetBundleIDs)
+            if captureTargetBundleIDs != normalized {
+                captureTargetBundleIDs = normalized
+                return
+            }
+            guard !isApplyingLoadedValues else { return }
+            persist(captureTargetBundleIDs, forKey: .captureTargetBundleIDs)
+        }
+    }
+
+    /// 当前可共享的运行中应用列表（通过 `RunningApplicationProviding` 刷新）。
+    public private(set) var availableRunningApplications: [ShareableApplication] = []
+
+    /// 是否正在刷新运行中应用列表。
+    public private(set) var isLoadingRunningApplications: Bool = false
+
+    /// 刷新运行中应用列表失败时的提示。
+    public private(set) var runningApplicationsErrorMessage: String? = nil
 
     /// 「我在戴耳机」快捷开关：开启后自动关闭串音去重，关闭后恢复开启串音去重。
     public var isWearingHeadphones: Bool = defaultIsWearingHeadphones {
@@ -401,6 +435,9 @@ public final class SettingsStore {
         repository: (any ScribeRepository)? = nil,
         keychain: any KeychainStoring = SystemKeychainStore(),
         microphoneProvider: any MicrophoneDeviceProviding = SystemMicrophoneDeviceProvider(),
+        runningApplicationProvider: any RunningApplicationProviding = RuntimeEnvironment.isRunningUnitTests
+            ? EmptyRunningApplicationProvider()
+            : SystemRunningApplicationProvider(),
         llmClientFactory: @escaping LLMClientFactory = { OpenAICompatibleClient(configuration: $0) },
         macOSMajorVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
         userDefaults: UserDefaults = .standard,
@@ -410,6 +447,7 @@ public final class SettingsStore {
         self.repository = repository
         self.keychain = keychain
         self.microphoneProvider = microphoneProvider
+        self.runningApplicationProvider = runningApplicationProvider
         self.llmClientFactory = llmClientFactory
         self.macOSMajorVersion = macOSMajorVersion
         self.userDefaults = userDefaults
@@ -468,6 +506,10 @@ public final class SettingsStore {
             ? .auto
             : enginePreference
 
+        let effectiveFilter: CaptureFilter = (captureScopeMode == .selectedApps)
+            ? .apps(bundleIDs: Self.normalizeBundleIDs(captureTargetBundleIDs))
+            : .allSystemAudio
+
         return SessionConfigurationSnapshot(
             enginePreference: effectivePreference,
             whisperModelName: trimmedModel.isEmpty ? nil : trimmedModel,
@@ -475,6 +517,7 @@ public final class SettingsStore {
             enableScriptNormalization: enableScriptNormalization,
             localeIdentifier: localeIdentifier,
             microphoneDeviceID: effectiveMicrophoneDeviceID,
+            captureFilter: effectiveFilter,
             crosstalkEnabled: crosstalkEnabled,
             crosstalkSimilarityThreshold: crosstalkSimilarityThreshold
         )
@@ -562,6 +605,13 @@ public final class SettingsStore {
         }
         if shouldApply(.microphoneDeviceName) {
             self.selectedMicrophoneName = decodeOptional(String.self, from: rawSettings[.microphoneDeviceName], key: .microphoneDeviceName)
+        }
+        if shouldApply(.captureScopeMode) {
+            self.captureScopeMode = decode(CaptureScopeMode.self, from: rawSettings[.captureScopeMode], defaultValue: Self.defaultCaptureScopeMode, key: .captureScopeMode)
+        }
+        if shouldApply(.captureTargetBundleIDs) {
+            let decoded = decode([String].self, from: rawSettings[.captureTargetBundleIDs], defaultValue: Self.defaultCaptureTargetBundleIDs, key: .captureTargetBundleIDs)
+            self.captureTargetBundleIDs = Self.normalizeBundleIDs(decoded)
         }
         if shouldApply(.isWearingHeadphones) {
             self.isWearingHeadphones = decode(Bool.self, from: rawSettings[.isWearingHeadphones], defaultValue: Self.defaultIsWearingHeadphones, key: .isWearingHeadphones)
@@ -662,6 +712,73 @@ public final class SettingsStore {
     public func resetMicrophoneToSystemDefault() {
         microphoneDeviceID = nil
         disconnectedMicrophoneNotice = nil
+    }
+
+    // MARK: - 采集应用列表与选择（A-4）
+
+    /// 刷新当前可共享的运行中应用列表（含应用图标）。
+    public func refreshRunningApplications() async {
+        isLoadingRunningApplications = true
+        runningApplicationsErrorMessage = nil
+        defer { isLoadingRunningApplications = false }
+
+        do {
+            availableRunningApplications = try await runningApplicationProvider.availableApplications(includeIcons: true)
+        } catch {
+            runningApplicationsErrorMessage = error.localizedDescription
+            logger.warning("Failed to load running applications: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// 判断预设应用是否已全部勾选。
+    public func isPresetSelected(_ preset: AppFilterPreset) -> Bool {
+        !preset.bundleIDs.isEmpty && preset.bundleIDs.allSatisfy { captureTargetBundleIDs.contains($0) }
+    }
+
+    /// 勾选或取消勾选一个预设应用（同步增删其全部关联 Bundle ID）。
+    public func setPreset(_ preset: AppFilterPreset, selected: Bool) {
+        var updated = captureTargetBundleIDs
+        if selected {
+            for id in preset.bundleIDs where !updated.contains(id) {
+                updated.append(id)
+            }
+        } else {
+            let removeSet = Set(preset.bundleIDs)
+            updated.removeAll { removeSet.contains($0) }
+        }
+        captureTargetBundleIDs = updated
+    }
+
+    /// 判断单个 Bundle ID 是否已勾选。
+    public func isBundleIDSelected(_ bundleID: String) -> Bool {
+        captureTargetBundleIDs.contains(bundleID)
+    }
+
+    /// 勾选或取消勾选单个 Bundle ID。
+    public func setBundleID(_ bundleID: String, selected: Bool) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var updated = captureTargetBundleIDs
+        if selected {
+            if !updated.contains(trimmed) {
+                updated.append(trimmed)
+            }
+        } else {
+            updated.removeAll { $0 == trimmed }
+        }
+        captureTargetBundleIDs = updated
+    }
+
+    /// 去重并清理空白 Bundle ID，保持选择顺序。
+    public static func normalizeBundleIDs(_ bundleIDs: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in bundleIDs {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
     }
 
     private func validateSelectedMicrophone() {

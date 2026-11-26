@@ -2,6 +2,7 @@ import Foundation
 @testable import Scribe
 import ScribeAI
 import ScribeASR
+import ScribeCapture
 import ScribeCore
 import ScribeCoreTesting
 import ScribeSession
@@ -23,6 +24,24 @@ private final class MockMicrophoneDeviceProvider: MicrophoneDeviceProviding, @un
 
     func availableMicrophones() -> [MicrophoneDevice] {
         lock.withLock { devices }
+    }
+}
+
+/// 测试用运行中应用枚举替身（隔离 ScreenCaptureKit）。
+private final class MockRunningApplicationProvider: RunningApplicationProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var applications: [ShareableApplication]
+
+    init(applications: [ShareableApplication] = []) {
+        self.applications = applications
+    }
+
+    func setApplications(_ newApps: [ShareableApplication]) {
+        lock.withLock { applications = newApps }
+    }
+
+    func availableApplications(includeIcons: Bool) async throws -> [ShareableApplication] {
+        lock.withLock { applications }
     }
 }
 
@@ -487,6 +506,68 @@ final class SettingsStoreTests: XCTestCase {
 
         await model.stop()
         try await waitForState(model, .idle)
+    }
+
+    // MARK: - 采集范围（A-4）持久化、快照与替身隔离
+
+    func testCaptureScopePersistenceAndSessionSnapshot() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let appProvider = MockRunningApplicationProvider(applications: [
+            ShareableApplication(bundleIdentifier: "com.google.Chrome", applicationName: "Google Chrome", processID: 101),
+            ShareableApplication(bundleIdentifier: "com.spotify.client", applicationName: "Spotify", processID: 102)
+        ])
+
+        let store = SettingsStore(
+            repository: db.repository,
+            keychain: InMemoryKeychainStore(),
+            microphoneProvider: MockMicrophoneDeviceProvider(devices: []),
+            runningApplicationProvider: appProvider,
+            userDefaults: makeIsolatedUserDefaults(),
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+
+        XCTAssertEqual(store.captureScopeMode, .allSystemAudio)
+        XCTAssertEqual(store.captureTargetBundleIDs, [])
+        XCTAssertEqual(store.makeSessionConfiguration().captureFilter, .allSystemAudio)
+
+        await store.refreshRunningApplications()
+        XCTAssertEqual(store.availableRunningApplications.count, 2)
+
+        store.captureScopeMode = .selectedApps
+        if let chromePreset = AppFilterPreset.meetingPresets.first(where: { $0.bundleIDs.contains("com.google.Chrome") }) {
+            store.setPreset(chromePreset, selected: true)
+            XCTAssertTrue(store.isPresetSelected(chromePreset))
+        }
+        store.setBundleID("com.spotify.client", selected: true)
+        store.setBundleID("  com.spotify.client  ", selected: true) // 去重验证
+
+        XCTAssertEqual(store.captureTargetBundleIDs, ["com.google.Chrome", "com.spotify.client"])
+        XCTAssertEqual(
+            store.makeSessionConfiguration().captureFilter,
+            .apps(bundleIDs: ["com.google.Chrome", "com.spotify.client"])
+        )
+
+        await store.flushPendingWrites()
+
+        // 重新从同一数据库加载验证持久化
+        let reloaded = SettingsStore(
+            repository: db.repository,
+            keychain: InMemoryKeychainStore(),
+            microphoneProvider: MockMicrophoneDeviceProvider(devices: []),
+            runningApplicationProvider: MockRunningApplicationProvider(),
+            userDefaults: makeIsolatedUserDefaults(),
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        await reloaded.reload()
+
+        XCTAssertEqual(reloaded.captureScopeMode, .selectedApps)
+        XCTAssertEqual(reloaded.captureTargetBundleIDs, ["com.google.Chrome", "com.spotify.client"])
+        XCTAssertEqual(
+            reloaded.makeSessionConfiguration().captureFilter,
+            .apps(bundleIDs: ["com.google.Chrome", "com.spotify.client"])
+        )
     }
 
     // MARK: - 辅助方法
