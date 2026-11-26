@@ -91,3 +91,6 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 | E-3 验收 | `TranscriptCleaner`(本地规则 `LocalDisfluencyCleaner` 与 LLM 两种模式,默认关闭)、`CleaningSafetyGuard`(编辑距离 > 30%、数字 / 英文变化、长度异常 → 回退原文)、`CleanedSegment` 同时保留原文与清理结果,不修改 `Segment`;22 组对照样例。ScribeAI 共 82 测试。**E-3 关闭。** 后续:本地规则的疑问句判定过宽(见 agent-prompts.md「E-3 后续」)。 |
 | B-2 缺陷 | 实测发现跨窗重复:「然后我们主相去」(7.44–9.04 s)之后又出「我们主相确认」(9.04–9.40 s)。原因:窗口末尾被截断的词在两个窗口里识别结果不同,精确前后缀匹配失效。修复见 agent-prompts.md「B-2 后续」。 |
 | KI-6 修复 | Agent-0 经授权代修 ScribeStorage / App:`SessionRecorder` 同一实例可服务多个会话(生命周期写入文档注释);AppModel 落盘失败可见。 |
+| F-0 / F-4 / F-5 / F-6 验收 | 固定签名(Signing.xcconfig + 本地 Signing.local.xcconfig)、重启提示;设置页(SettingsStore + Keychain);历史 / 搜索 / 详情 / 导出 / 摘要入口;Carbon 全局快捷键。**关闭。** |
+| KI-5 / KI-6 修复 | AppleSpeechTranscriber:AnalyzerTimeline + TaskGroup 协调 + 自动重建;SessionRecorder 可复用,AppModel 在会话 done 且合并流消费完后再 end。Release 手测:同一次启动 3 次录制片段 12 / 11 / 6,无 backpressure、无 track stopped。 |
+| KI-8 修复 | `RuntimeEnvironment.isRunningUnitTests`:测试宿主中使用内存数据库、Mock 热键后端、内存 Keychain、隔离 UserDefaults,App 入口不自动弹引导 / 注册热键。App 共 75 测试。 |

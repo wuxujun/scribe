@@ -147,7 +147,7 @@ public final class SubtitleWindowController: NSWindowController, SubtitleWindowM
     // MARK: - 窗口位置持久化
 
     private func restoreWindowFrame() {
-        if let savedString = UserDefaults.standard.string(forKey: "ScribeSubtitleWindowFrame") {
+        if let savedString = RuntimeEnvironment.appUserDefaults.string(forKey: "ScribeSubtitleWindowFrame") {
             panel.setFrame(from: savedString)
         } else {
             // 默认居中偏底部（距离屏幕底边缘 80pt）
@@ -163,6 +163,6 @@ public final class SubtitleWindowController: NSWindowController, SubtitleWindowM
     }
 
     @objc private func windowDidMoveOrResize() {
-        UserDefaults.standard.set(panel.frameDescriptor, forKey: "ScribeSubtitleWindowFrame")
+        RuntimeEnvironment.appUserDefaults.set(panel.frameDescriptor, forKey: "ScribeSubtitleWindowFrame")
     }
 }

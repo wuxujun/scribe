@@ -3,9 +3,10 @@ import SwiftUI
 /// Scribe 菜单栏应用入口。
 @main
 struct ScribeApp: App {
+    // KI-8:作为单元测试宿主运行时,不自动弹权限引导、不注册全局快捷键
     @State private var appModel = AppModel(
-        autoCheckPermissionsOnInit: true,
-        autoRegisterGlobalShortcuts: true
+        autoCheckPermissionsOnInit: !RuntimeEnvironment.isRunningUnitTests,
+        autoRegisterGlobalShortcuts: !RuntimeEnvironment.isRunningUnitTests
     )
 
     var body: some Scene {

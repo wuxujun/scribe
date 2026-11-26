@@ -69,7 +69,7 @@ public final class SubtitleViewModel {
     /// 是否开启鼠标点击穿透（纯窗口交互状态，保留在 UserDefaults）。
     public var isClickThrough: Bool {
         didSet {
-            UserDefaults.standard.set(isClickThrough, forKey: "ScribeSubtitleClickThrough")
+            RuntimeEnvironment.appUserDefaults.set(isClickThrough, forKey: "ScribeSubtitleClickThrough")
             onClickThroughChanged?(isClickThrough)
         }
     }
@@ -77,7 +77,7 @@ public final class SubtitleViewModel {
     /// 字幕窗是否可见（纯窗口显示状态，保留在 UserDefaults）。
     public var isVisible: Bool {
         didSet {
-            UserDefaults.standard.set(isVisible, forKey: "ScribeSubtitleVisible")
+            RuntimeEnvironment.appUserDefaults.set(isVisible, forKey: "ScribeSubtitleVisible")
             onVisibilityChanged?(isVisible)
         }
     }
@@ -105,13 +105,13 @@ public final class SubtitleViewModel {
         self.remoteColor = remoteColor
         self.fontSize = min(max(fontSize, 11.0), 28.0)
 
-        let savedOpacity = UserDefaults.standard.object(forKey: "ScribeSubtitleOpacity") as? Double ?? 0.85
+        let savedOpacity = RuntimeEnvironment.appUserDefaults.object(forKey: "ScribeSubtitleOpacity") as? Double ?? 0.85
         self.opacity = opacity ?? min(max(savedOpacity, 0.2), 1.0)
 
-        let savedClickThrough = UserDefaults.standard.bool(forKey: "ScribeSubtitleClickThrough")
+        let savedClickThrough = RuntimeEnvironment.appUserDefaults.bool(forKey: "ScribeSubtitleClickThrough")
         self.isClickThrough = isClickThrough ?? savedClickThrough
 
-        let savedVisible = UserDefaults.standard.object(forKey: "ScribeSubtitleVisible") as? Bool ?? true
+        let savedVisible = RuntimeEnvironment.appUserDefaults.object(forKey: "ScribeSubtitleVisible") as? Bool ?? true
         self.isVisible = isVisible ?? savedVisible
     }
 

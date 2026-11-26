@@ -146,7 +146,11 @@ public final class AppModel {
         self.subtitleWindowManager = subtitleWindowManager ?? SubtitleWindowController.shared
         self.sessionRecorder = sessionRecorder
         self.historyViewModel = AppModel.defaultHistoryViewModel(settingsStore: self.settingsStore)
-        self.shortcutManager = GlobalShortcutManager(backend: hotKeyBackend ?? CarbonHotKeyBackend())
+        // KI-8:测试宿主进程中不注册真实的全局快捷键
+        let defaultBackend: any HotKeyRegistering = RuntimeEnvironment.isRunningUnitTests
+            ? MockHotKeyBackend()
+            : CarbonHotKeyBackend()
+        self.shortcutManager = GlobalShortcutManager(backend: hotKeyBackend ?? defaultBackend)
         self.isGlobalShortcutsEnabled = autoRegisterGlobalShortcuts
 
         // 字幕样式设置与悬浮字幕窗双向同步（立即生效）
@@ -807,6 +811,14 @@ public final class AppModel {
     /// 生产环境下默认的 SettingsStore 实例（复用共享数据库与系统 Keychain）。
     public static func defaultSettingsStore() -> SettingsStore {
         let repo = DatabaseManager.shared.sharedDatabase()?.repository
+        if RuntimeEnvironment.isRunningUnitTests {
+            // KI-8:测试中不读写真实 Keychain 与 UserDefaults
+            return SettingsStore(
+                repository: repo,
+                keychain: InMemoryKeychainStore(),
+                userDefaults: RuntimeEnvironment.testUserDefaults
+            )
+        }
         return SettingsStore(repository: repo)
     }
 
