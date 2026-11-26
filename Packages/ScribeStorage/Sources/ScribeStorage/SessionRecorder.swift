@@ -96,7 +96,18 @@ public struct SessionRecorderConfiguration: Sendable, Equatable {
 ///    当积压超过 `maxBacklogSize`（默认 500 条）时丢弃最旧的记录并记录警告；任何写入失败绝不抛给转写链路或阻塞调用方；
 /// 6. `end(endedAt:)`: 冲刷剩余待落盘批次，并持久化更新会话的 `endedAt`。
 /// 7. 强杀约束：进程在任意时刻被强杀时，最多丢失一个批次（≤ 20 条或 ≤ 2 秒）。
+///
+/// ### 生命周期（KI-6）
+/// 同一个实例可以依次服务多个会话：`begin` → `record`* → `end` → `begin` → …
+/// - `end` 完成冲刷与 `endedAt` 更新后回到空闲状态，可以再次 `begin`；
+/// - `end` 进行中调用 `begin`，会先等待该 `end` 完成，保证新旧会话的片段不串；
+/// - 已有未结束的会话时调用 `begin` 抛出 `StorageError.invalidData`；
+/// - 空闲时（未 `begin` 或已 `end`）调用 `record` 会被忽略并计入 `ignoredInactiveCount`，
+///   每个空闲期只记录一条日志。
+/// 指标（`writtenCount` 等）为实例生命周期内的累计值。
 public actor SessionRecorder {
+    private enum Phase: Equatable { case idle, recording, ending }
+
     private let repository: ScribeRepository
     public let configuration: SessionRecorderConfiguration
     private let clockWrapper: any ClockWrapper
@@ -107,13 +118,17 @@ public actor SessionRecorder {
     private var isFlushing: Bool = false
     private var lastFlushTime: Duration = .zero
     private var timerTask: Task<Void, Never>?
-    private var isEnded: Bool = false
+    private var phase: Phase = .idle
+    private var endTask: Task<Void, Never>?
+    private var hasLoggedInactiveRecord = false
 
     // MARK: - 可观测性指标
     public private(set) var writtenCount: Int = 0
     public private(set) var failureCount: Int = 0
     public private(set) var ignoredNonFinalCount: Int = 0
     public private(set) var droppedCount: Int = 0
+    /// 空闲时（未 begin 或已 end）收到而被忽略的片段总数。
+    public private(set) var ignoredInactiveCount: Int = 0
 
     public var pendingCount: Int {
         pendingSegments.count
@@ -136,7 +151,7 @@ public actor SessionRecorder {
 
     /// 会话是否处于活跃记录状态。
     public var isRecording: Bool {
-        activeSession != nil && !isEnded
+        phase == .recording
     }
 
     // MARK: - 初始化
@@ -173,9 +188,13 @@ public actor SessionRecorder {
 
     /// 开始会话记录：立即将初始会话插入数据库（确保 `endedAt == nil`），并启动定时写入检查。
     /// - Parameter session: 会话记录。
-    /// - Throws: 若已有活跃会话或底层插入失败则抛出错误。
+    /// - Throws: 若已有未结束的会话或底层插入失败则抛出错误。
     public func begin(session: SessionRecord) async throws {
-        guard activeSession == nil else {
+        // 上一个会话的 end 仍在进行：等待其完成，避免新旧会话片段交错
+        if let pendingEnd = endTask {
+            await pendingEnd.value
+        }
+        guard phase == .idle else {
             throw StorageError.invalidData("SessionRecorder already has an active session.")
         }
         var recordToInsert = session
@@ -183,6 +202,9 @@ public actor SessionRecorder {
         recordToInsert.endedAt = nil
         try await repository.insertSessionAsync(recordToInsert)
         self.activeSession = recordToInsert
+        self.pendingSegments = []
+        self.phase = .recording
+        self.hasLoggedInactiveRecord = false
         self.lastFlushTime = clockWrapper.now()
         startTimer()
     }
@@ -194,8 +216,12 @@ public actor SessionRecorder {
     /// - 绝不抛错，绝不阻塞调用方。
     /// - Parameter segment: 转写片段。
     public func record(_ segment: Segment) async {
-        guard !isEnded else {
-            logger.warning("Attempted to record segment after session has ended. Ignored.")
+        guard phase == .recording else {
+            ignoredInactiveCount += 1
+            if !hasLoggedInactiveRecord {
+                hasLoggedInactiveRecord = true
+                logger.warning("SessionRecorder received a segment while no session is recording; ignoring until next begin (KI-6).")
+            }
             return
         }
 
@@ -259,29 +285,56 @@ public actor SessionRecorder {
     /// 结束会话记录：冲刷全部剩余片段并持久化更新会话的 `endedAt`。
     /// - Parameter endedAt: 会话结束时间，默认为当前时间。
     public func end(endedAt: Date = Date()) async {
-        guard !isEnded else { return }
-        isEnded = true
+        if let pendingEnd = endTask {
+            await pendingEnd.value
+            return
+        }
+        guard phase == .recording else { return }
+        phase = .ending
         timerTask?.cancel()
         timerTask = nil
 
-        // 冲刷剩余待落盘片段
+        let task = Task { await self.performEnd(endedAt: endedAt) }
+        endTask = task
+        await task.value
+        endTask = nil
+    }
+
+    private func performEnd(endedAt: Date) async {
+        // 等待 record 触发的批量写入完成（actor 重入期间 flush 会因 isFlushing 直接返回）
+        while isFlushing {
+            await Task.yield()
+        }
+        // 冲刷剩余待落盘片段（失败时再试一次）
         await flush()
+        if !pendingSegments.isEmpty {
+            await flush()
+        }
+        if !pendingSegments.isEmpty {
+            droppedCount += pendingSegments.count
+            logger.error("SessionRecorder end: \(self.pendingSegments.count, privacy: .public) segment(s) could not be written and were dropped.")
+        }
 
         // 更新会话的 endedAt
         if var session = activeSession {
             session.endedAt = endedAt
             do {
                 try await repository.updateSessionAsync(session)
-                self.activeSession = session
             } catch {
                 logger.error("Failed to update session endedAt: \(error.localizedDescription, privacy: .public)")
             }
         }
+
+        // 回到空闲状态，允许下一次 begin
+        activeSession = nil
+        pendingSegments = []
+        hasLoggedInactiveRecord = false
+        phase = .idle
     }
 
     /// 定时器周期触发检查（也可供测试在时间推进后手动调用）。
     public func timerTick() async {
-        guard !isEnded, activeSession != nil else { return }
+        guard phase == .recording, activeSession != nil else { return }
         guard !pendingSegments.isEmpty else { return }
 
         let now = clockWrapper.now()

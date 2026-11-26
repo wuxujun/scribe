@@ -10,6 +10,9 @@ import ScribeStorage
 /// 会话管理器工厂闭包类型，便于测试注入 Mock 驱动的 SessionManager。
 public typealias SessionManagerFactory = @Sendable () async throws -> SessionManager
 
+/// 基于设置快照的会话管理器工厂闭包类型（同时返回 ASRFactory 最近一次决策）。
+public typealias ConfiguredSessionManagerFactory = @Sendable (SessionConfigurationSnapshot) async throws -> (manager: SessionManager, decision: ASRFactoryDecision?)
+
 /// Scribe 菜单栏应用的核心视图模型（MVVM）。
 ///
 /// 职责：
@@ -46,12 +49,20 @@ public final class AppModel {
 
     /// 通用错误描述。
     public private(set) var errorMessage: String?
+    /// 本次会话落盘失败时的提示（转写不受影响）；新会话开始时清空。
+    public private(set) var persistenceWarning: String?
 
     /// 当前活动会话的管理器实例。
     public private(set) var currentSessionManager: SessionManager?
 
     /// 当前正在落盘记录的会话记录。
     public private(set) var currentSessionRecord: SessionRecord?
+
+    /// ASRFactory 最近一次构建转写器产生的决策与回退原因。
+    public private(set) var lastASRDecision: ASRFactoryDecision?
+
+    /// 全局设置存储（所有设置的唯一入口）。
+    public let settingsStore: SettingsStore
 
     /// 权限检查器（支持注入 Mock）。
     public let permissionChecker: any CapturePermissionChecking
@@ -68,39 +79,106 @@ public final class AppModel {
     /// 会话落盘记录器（注入 SessionRecorder 或 Mock）。
     public var sessionRecorder: (any SessionRecording)?
 
-    private let sessionManagerFactory: SessionManagerFactory
+    /// 历史记录与会话详情视图模型。
+    public private(set) var historyViewModel: HistoryViewModel
+
+    /// 全局快捷键管理器（支持注入 Mock 后端进行单元测试）。
+    public let shortcutManager: GlobalShortcutManager
+
+    private let configuredSessionManagerFactory: ConfiguredSessionManagerFactory
+    private let isGlobalShortcutsEnabled: Bool
+    private var isUpdatingShortcutLocally: Bool = false
     private var streamTasks: [Task<Void, Never>] = []
     private var durationTimerTask: Task<Void, Never>?
     private var isSessionRecordingEnded: Bool = false
+    private var persistenceTail: Task<Void, Never>?
     private let logger = Logger(subsystem: "com.scribe.app", category: "AppModel")
+    /// 当前会话的合并片段消费任务;会话结束时等待它消费完再 end 落盘(KI-6)。
+    private var mergedSegmentsTask: Task<Void, Never>?
+    /// 上一会话「等待合并流消费完再排入 end」的任务;新会话开始前先等它(KI-6)。
+    private var pendingEndScheduling: Task<Void, Never>?
 
     /// 最多保留的最近片段展示条数。
     public let maxRecentSegmentsCount: Int = 8
 
     /// 使用指定的依赖初始化模型。
     /// - Parameters:
-    ///   - sessionManagerFactory: 会话管理器工厂，默认使用生产双引擎与采集服务。
+    ///   - sessionManagerFactory: 简化会话管理器工厂（兼容旧测试；若为 nil 则按 `configuredSessionManagerFactory` 与 `settingsStore` 构建）。
+    ///   - configuredSessionManagerFactory: 接收 `SessionConfigurationSnapshot` 的会话管理器工厂，默认使用 `AppModel.makeSessionManager(using:)`。
+    ///   - settingsStore: 全局设置存储，默认接入共享数据库与系统 Keychain。
     ///   - permissionChecker: 权限检查器，默认使用系统底层检查器。
     ///   - windowManager: 权限窗口管理器，默认使用独立窗口控制器。
     ///   - subtitleViewModel: 字幕视图模型，默认使用系统单例/全新实例。
     ///   - subtitleWindowManager: 字幕窗口管理器。
     ///   - sessionRecorder: 会话落盘记录器，默认从生产数据库初始化。
+    ///   - hotKeyBackend: 全局热键底层实现，默认使用 `CarbonHotKeyBackend`。
     ///   - autoCheckPermissionsOnInit: 是否在初始化后异步自动检查权限并弹出引导（App 入口使用）。
+    ///   - autoRegisterGlobalShortcuts: 是否自动向底层注册全局快捷键（App 入口与快捷键测试传入 `true`）。
     public init(
-        sessionManagerFactory: @escaping SessionManagerFactory = AppModel.defaultSessionManagerFactory,
+        sessionManagerFactory: SessionManagerFactory? = nil,
+        configuredSessionManagerFactory: ConfiguredSessionManagerFactory? = nil,
+        settingsStore: SettingsStore? = nil,
         permissionChecker: any CapturePermissionChecking = SystemCapturePermissionChecker(),
         windowManager: (any PermissionsWindowManaging)? = nil,
         subtitleViewModel: SubtitleViewModel? = nil,
         subtitleWindowManager: (any SubtitleWindowManaging)? = nil,
         sessionRecorder: (any SessionRecording)? = AppModel.defaultSessionRecorder(),
-        autoCheckPermissionsOnInit: Bool = false
+        hotKeyBackend: (any HotKeyRegistering)? = nil,
+        autoCheckPermissionsOnInit: Bool = false,
+        autoRegisterGlobalShortcuts: Bool = false
     ) {
-        self.sessionManagerFactory = sessionManagerFactory
+        if let configuredSessionManagerFactory {
+            self.configuredSessionManagerFactory = configuredSessionManagerFactory
+        } else if let sessionManagerFactory {
+            self.configuredSessionManagerFactory = { _ in
+                (try await sessionManagerFactory(), nil)
+            }
+        } else {
+            self.configuredSessionManagerFactory = { snapshot in
+                try await AppModel.makeSessionManager(using: snapshot)
+            }
+        }
+
+        self.settingsStore = settingsStore ?? AppModel.defaultSettingsStore()
         self.permissionChecker = permissionChecker
         self.windowManager = windowManager ?? PermissionsWindowController.shared
         self.subtitleViewModel = subtitleViewModel ?? SubtitleWindowController.shared.viewModel
         self.subtitleWindowManager = subtitleWindowManager ?? SubtitleWindowController.shared
         self.sessionRecorder = sessionRecorder
+        self.historyViewModel = AppModel.defaultHistoryViewModel(settingsStore: self.settingsStore)
+        self.shortcutManager = GlobalShortcutManager(backend: hotKeyBackend ?? CarbonHotKeyBackend())
+        self.isGlobalShortcutsEnabled = autoRegisterGlobalShortcuts
+
+        // 字幕样式设置与悬浮字幕窗双向同步（立即生效）
+        let subVM = self.subtitleViewModel
+        let store = self.settingsStore
+        subVM.applyStyle(store.subtitleStyleSnapshot)
+        store.onSubtitleStyleChanged = { [weak subVM] style in
+            subVM?.applyStyle(style)
+        }
+        subVM.onUserOpacityChanged = { [weak store] newOpacity in
+            guard let store, abs(store.subtitleOpacity - newOpacity) > 0.0001 else { return }
+            store.subtitleOpacity = newOpacity
+        }
+
+        // 全局快捷键回调：统一派发到 AppModel 公共动作方法，与菜单栏按钮走同一路径
+        self.shortcutManager.onActionTriggered = { [weak self] action in
+            Task { @MainActor [weak self] in
+                await self?.performShortcutAction(action)
+            }
+        }
+        store.onShortcutsChanged = { [weak self] bindings in
+            guard let self, self.isGlobalShortcutsEnabled, !self.isUpdatingShortcutLocally else { return }
+            self.shortcutManager.applyBindings(bindings)
+        }
+        if autoRegisterGlobalShortcuts {
+            self.shortcutManager.applyBindings(store.shortcutBindings)
+        }
+
+        // 使用默认引导窗口时，把自身注入为其会话控制（重新启动前正常停止会话，F-3）
+        if windowManager == nil {
+            PermissionsWindowController.shared.viewModel.sessionController = self
+        }
 
         if autoCheckPermissionsOnInit {
             Task { @MainActor [weak self] in
@@ -166,6 +244,12 @@ public final class AppModel {
             return
         }
 
+        // KI-6:上一会话的 end 必须先排入落盘队列,新会话的 begin 才能排在它后面
+        if let pending = pendingEndScheduling {
+            await pending.value
+            pendingEndScheduling = nil
+        }
+
         // 清理上一次的错误与片段
         permissionAlertKind = nil
         meTrackErrorMessage = nil
@@ -186,10 +270,17 @@ public final class AppModel {
             return
         }
 
+        // 等待设置初始化加载完成后，读取最新配置快照
+        await settingsStore.waitForInitialLoad()
+        let configSnapshot = settingsStore.makeSessionConfiguration()
+
         // 新建会话管理器并订阅其流
         let manager: SessionManager
+        let decision: ASRFactoryDecision?
         do {
-            manager = try await sessionManagerFactory()
+            let result = try await configuredSessionManagerFactory(configSnapshot)
+            manager = result.manager
+            decision = result.decision
         } catch let scribeError as ScribeError {
             logger.error("Failed to create session manager: \(scribeError.localizedDescription)")
             handleScribeError(scribeError)
@@ -201,6 +292,9 @@ public final class AppModel {
             await cleanupManager()
             return
         }
+        if let decision {
+            self.lastASRDecision = decision
+        }
         self.currentSessionManager = manager
 
         await subscribeToManager(manager)
@@ -211,19 +305,27 @@ public final class AppModel {
             title: "会话 \(DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .medium))",
             startedAt: Date(),
             endedAt: nil,
-            engine: ASRFactory.defaultEngine(),
+            engine: decision?.selectedEngine ?? ASRFactory.defaultEngine(),
             audioPath: nil,
             summary: nil
         )
         self.currentSessionRecord = session
         self.isSessionRecordingEnded = false
 
+        self.persistenceWarning = nil
         if let recorder = self.sessionRecorder {
-            Task.detached(priority: .utility) {
+            let sessionID = session.id
+            enqueuePersistence { [weak self] in
                 do {
                     try await recorder.begin(session: session)
                 } catch {
-                    // 数据库启动失败不阻塞转写正常运行
+                    // 数据库启动失败不阻塞转写，但必须可见（KI-6）
+                    let description = error.localizedDescription
+                    await MainActor.run {
+                        guard let self, self.currentSessionRecord?.id == sessionID else { return }
+                        self.logger.error("SessionRecorder.begin failed: \(description, privacy: .public)")
+                        self.persistenceWarning = NSLocalizedString("本次录制未能保存到历史", comment: "")
+                    }
                 }
             }
         }
@@ -274,13 +376,97 @@ public final class AppModel {
     /// 停止录制并完成转写。
     public func stop() async {
         guard sessionState == .recording || sessionState == .paused else { return }
-        endSessionRecording()
+        // KI-6:不能在这里先 end。停止时 SessionManager 会冲刷尾部 final 片段(C-1 / C-2),
+        // 这些片段要在 end 之前交给 recorder;end 改由 .done 时在合并流消费完之后执行。
+        guard let manager = currentSessionManager else {
+            // 没有 SessionManager(预览状态或启动未完成):不会收到 .done,直接收尾落盘
+            endSessionRecording()
+            return
+        }
         do {
-            try await currentSessionManager?.stop()
+            try await manager.stop()
         } catch {
             logger.error("Failed to stop session: \(error.localizedDescription)")
             self.errorMessage = error.localizedDescription
+            // 停止失败时同样不会进入 .done:直接收尾,避免会话永远不结束
+            endSessionRecording()
         }
+    }
+
+    /// 切换录制状态（空闲时开始录制，录制中或暂停时停止录制）。
+    public func toggleRecording() async {
+        if canStart {
+            await start()
+        } else if isRecording || isPaused {
+            await stop()
+        }
+    }
+
+    /// 切换暂停 / 继续录制（仅在录制中或暂停时生效）。
+    public func togglePauseResume() async {
+        if isRecording {
+            await pause()
+        } else if isPaused {
+            await resume()
+        }
+    }
+
+    /// 切换悬浮字幕窗显示 / 隐藏（菜单栏按钮与全局快捷键共用路径）。
+    public func toggleSubtitleVisibility() {
+        subtitleViewModel.toggleVisibility()
+    }
+
+    /// 切换悬浮字幕窗鼠标点击穿透（菜单栏按钮与全局快捷键共用路径）。
+    public func toggleSubtitleClickThrough() {
+        subtitleViewModel.toggleClickThrough()
+    }
+
+    /// 执行全局快捷键对应的应用动作（与菜单栏按钮走同一条 AppModel 路径）。
+    public func performShortcutAction(_ action: ShortcutAction) async {
+        switch action {
+        case .toggleRecording:
+            await toggleRecording()
+        case .togglePauseResume:
+            await togglePauseResume()
+        case .toggleSubtitleVisibility:
+            toggleSubtitleVisibility()
+        case .toggleSubtitleClickThrough:
+            toggleSubtitleClickThrough()
+        }
+    }
+
+    /// 更新单个动作的全局快捷键：校验冲突并向底层注册，成功后持久化到 `SettingsStore`。
+    /// - Returns: 注册成功返回 `nil`；失败返回错误且保留原有绑定。
+    @discardableResult
+    public func updateShortcut(_ combination: KeyCombination, for action: ShortcutAction) -> ShortcutRegistrationError? {
+        if let error = shortcutManager.tryRegister(
+            combination,
+            for: action,
+            against: settingsStore.shortcutBindings
+        ) {
+            return error
+        }
+
+        isUpdatingShortcutLocally = true
+        defer { isUpdatingShortcutLocally = false }
+        settingsStore.setShortcut(combination, for: action)
+        return nil
+    }
+
+    /// 清除单个动作的全局快捷键并持久化。
+    public func clearShortcut(for action: ShortcutAction) {
+        shortcutManager.clear(action: action)
+        isUpdatingShortcutLocally = true
+        defer { isUpdatingShortcutLocally = false }
+        settingsStore.setShortcut(nil, for: action)
+    }
+
+    /// 将全部全局快捷键恢复为默认值、重新注册并持久化。
+    public func resetShortcutsToDefault() {
+        isUpdatingShortcutLocally = true
+        settingsStore.resetShortcutsToDefault()
+        isUpdatingShortcutLocally = false
+        shortcutManager.applyBindings(settingsStore.shortcutBindings)
     }
 
     /// 打开系统偏好设置中对应的隐私设置面板。
@@ -337,6 +523,7 @@ public final class AppModel {
             }
         }
         streamTasks.append(segmentsTask)
+        self.mergedSegmentsTask = segmentsTask
 
         // 4. 运行期错误监听
         let errorsStream = await manager.errors
@@ -387,21 +574,49 @@ public final class AppModel {
             stopDurationTimer()
             levels = AudioLevels(remote: 0, mic: 0, hostTime: 0)
             self.sessionState = .idle
-            cancelExistingTasks()
             self.currentSessionManager = nil
-            endSessionRecording()
+            // KI-6:先让合并流把尾部 final 全部交给 recorder,再 end,最后才取消订阅
+            // 只取消本会话的订阅任务:如果用户立刻开始新会话,新会话的任务不受影响
+            let pendingMerged = self.mergedSegmentsTask
+            let finishedTasks = self.streamTasks
+            self.streamTasks.removeAll()
+            self.mergedSegmentsTask = nil
+            // 等合并流消费完(尾部 final 的 record 已全部排入落盘队列)后再排入 end;
+            // 新会话的 begin 会先等待本任务,保证顺序:本会话 record… → end → 下一会话 begin
+            self.pendingEndScheduling = Task { [weak self] in
+                await pendingMerged?.value
+                for task in finishedTasks { task.cancel() }
+                self?.endSessionRecording()
+            }
         case .idle, .preparing, .finishing:
             break
         }
     }
 
+    /// 结束本会话落盘(排在本会话所有 record 之后)。
     private func endSessionRecording() {
         guard !isSessionRecordingEnded, let recorder = self.sessionRecorder else { return }
         isSessionRecordingEnded = true
         let endedAt = Date()
-        Task.detached(priority: .utility) {
+        enqueuePersistence {
             await recorder.end(endedAt: endedAt)
         }
+    }
+
+    /// 把落盘操作追加到串行队列（非主线程执行）：保证 begin → record → end 的顺序，
+    /// 且可通过 `waitForPendingPersistence()` 等待全部完成。
+    private func enqueuePersistence(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = persistenceTail
+        persistenceTail = Task.detached(priority: .utility) {
+            await previous?.value
+            await operation()
+        }
+    }
+
+    /// 等待当前已排队的全部落盘操作完成（重新启动 / 退出前调用）。
+    public func waitForPendingPersistence() async {
+        await pendingEndScheduling?.value
+        await persistenceTail?.value
     }
 
     private func handleSegmentMutation(_ mutation: MergedSegmentMutation) {
@@ -428,7 +643,7 @@ public final class AppModel {
 
         // 3. 实时落盘：仅处理 isFinal == true 的片段，非主线程异步写入
         if mutation.isFinal, let segment = mutation.segment, let recorder = self.sessionRecorder {
-            Task.detached(priority: .utility) {
+            enqueuePersistence {
                 await recorder.record(segment)
             }
         }
@@ -497,23 +712,84 @@ public final class AppModel {
 
     // MARK: - 生产默认工厂实现
 
-    /// 生产环境下默认的 SessionManager 创建工厂（使用 ASRFactory 决策创建转写器）。
-    @Sendable nonisolated public static func defaultSessionManagerFactory() async throws -> SessionManager {
-        let meConfig = ASRConfig.default(speaker: .me)
-        let remoteConfig = ASRConfig.default(speaker: .remote)
-        let meTranscriber = try await ASRFactory.make(config: meConfig)
-        let remoteTranscriber = try await ASRFactory.make(config: remoteConfig)
-        return SessionManager(
+    /// 生产环境下根据设置快照创建 SessionManager 与 ASRFactory 决策。
+    @Sendable nonisolated public static func makeSessionManager(
+        using snapshot: SessionConfigurationSnapshot,
+        environment: (any ASREnvironment)? = nil
+    ) async throws -> (manager: SessionManager, decision: ASRFactoryDecision) {
+        let locale = Locale(identifier: snapshot.localeIdentifier)
+        let requestedEngine: ASREngineKind
+        switch snapshot.enginePreference {
+        case .auto:
+            requestedEngine = ASRFactory.defaultEngine(for: environment ?? DefaultASREnvironment.shared)
+        case .whisper:
+            requestedEngine = .whisper
+        case .appleSpeech:
+            requestedEngine = .appleSpeech
+        }
+
+        let enableInterim = snapshot.enableInterimResults
+        let options = ASRFactoryOptions(
+            modelName: snapshot.whisperModelName,
+            allowFallback: true,
+            useDefaultEngine: snapshot.enginePreference == .auto,
+            customWhisperBuilder: { effectiveConfig, opts in
+                var whisperOptions = WhisperEngineOptions()
+                whisperOptions.enableInterimResults = enableInterim
+                whisperOptions.enableScriptNormalization = opts.enableScriptNormalization
+                return WhisperEngine(
+                    config: effectiveConfig,
+                    modelName: opts.modelName,
+                    modelFolder: opts.modelFolder,
+                    backend: opts.whisperBackend,
+                    bufferLimit: opts.whisperBufferLimit,
+                    options: whisperOptions,
+                    scriptNormalizer: opts.scriptNormalizer
+                )
+            },
+            enableScriptNormalization: snapshot.enableScriptNormalization
+        )
+
+        let meConfig = ASRConfig(locale: locale, hotwords: [], engine: requestedEngine, speaker: .me)
+        let remoteConfig = ASRConfig(locale: locale, hotwords: [], engine: requestedEngine, speaker: .remote)
+
+        let (meTranscriber, decision) = try await ASRFactory.makeWithDecision(
+            config: meConfig,
+            options: options,
+            environment: environment
+        )
+        let (remoteTranscriber, _) = try await ASRFactory.makeWithDecision(
+            config: remoteConfig,
+            options: options,
+            environment: environment
+        )
+
+        let captureConfig = ScreenCaptureKitCapture.Configuration(
+            microphoneDeviceID: snapshot.microphoneDeviceID
+        )
+        let crosstalkConfig = CrosstalkFilterConfiguration(
+            isEnabled: snapshot.crosstalkEnabled,
+            similarityThreshold: snapshot.crosstalkSimilarityThreshold
+        )
+
+        let manager = SessionManager(
             captureServiceFactory: {
-                ScreenCaptureKitCapture()
+                ScreenCaptureKitCapture(configuration: captureConfig)
             },
             meTranscriberFactory: {
                 meTranscriber
             },
             remoteTranscriberFactory: {
                 remoteTranscriber
-            }
+            },
+            crosstalkConfiguration: crosstalkConfig
         )
+        return (manager, decision)
+    }
+
+    /// 生产环境下默认的 SessionManager 创建工厂（使用默认配置快照）。
+    @Sendable nonisolated public static func defaultSessionManagerFactory() async throws -> SessionManager {
+        try await makeSessionManager(using: SessionConfigurationSnapshot()).manager
     }
 
     /// 生产环境下按 ASRFactory 决策创建默认转写器。
@@ -524,8 +800,24 @@ public final class AppModel {
 
     /// 生产环境下默认的 SessionRecorder 实例。
     nonisolated public static func defaultSessionRecorder() -> (any SessionRecording)? {
-        guard let db = DatabaseManager.shared.openDatabase() else { return nil }
+        guard let db = DatabaseManager.shared.sharedDatabase() else { return nil }
         return SessionRecorder(database: db)
+    }
+
+    /// 生产环境下默认的 SettingsStore 实例（复用共享数据库与系统 Keychain）。
+    public static func defaultSettingsStore() -> SettingsStore {
+        let repo = DatabaseManager.shared.sharedDatabase()?.repository
+        return SettingsStore(repository: repo)
+    }
+
+    /// 生产环境下默认的 HistoryViewModel 实例（复用共享数据库）。
+    public static func defaultHistoryViewModel(settingsStore: SettingsStore) -> HistoryViewModel {
+        let db = DatabaseManager.shared.sharedDatabase()
+        return HistoryViewModel(
+            repository: db?.repository,
+            searchService: db?.searchService,
+            settingsStore: settingsStore
+        )
     }
 
 #if DEBUG
@@ -547,6 +839,20 @@ public final class AppModel {
             previewSubVM.handleMutation(.upsert(seg))
         }
 
+        let previewSettings = SettingsStore(
+            repository: nil,
+            keychain: InMemoryKeychainStore(),
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        let previewHistoryVM = HistoryViewModel(
+            repository: nil,
+            searchService: nil,
+            settingsStore: previewSettings,
+            databaseErrorMessage: nil,
+            autoStartObserving: false
+        )
+
         self.init(
             sessionManagerFactory: {
                 SessionManager(
@@ -555,12 +861,17 @@ public final class AppModel {
                     remoteTranscriberFactory: { PreviewTranscriber() }
                 )
             },
+            settingsStore: previewSettings,
             permissionChecker: permissionChecker,
             windowManager: windowManager,
             subtitleViewModel: previewSubVM,
             subtitleWindowManager: subtitleWindowManager ?? MockSubtitleWindowManager(),
-            sessionRecorder: sessionRecorder
+            sessionRecorder: sessionRecorder,
+            hotKeyBackend: MockHotKeyBackend(),
+            autoRegisterGlobalShortcuts: false
         )
+        self.historyViewModel.stopObserving()
+        self.historyViewModel = previewHistoryVM
         self.sessionState = previewState
         self.levels = levels
         self.recordingDuration = duration
@@ -568,4 +879,24 @@ public final class AppModel {
         self.permissionAlertKind = permissionAlertKind
     }
 #endif
+}
+
+// MARK: - RecordingSessionControlling（F-3 重新启动）
+
+extension AppModel: RecordingSessionControlling {
+    /// 是否有需要在重新启动前停止的会话。
+    public var hasActiveSession: Bool {
+        switch sessionState {
+        case .recording, .paused, .preparing, .finishing:
+            return true
+        case .idle, .done:
+            return false
+        }
+    }
+
+    /// 走 `stop()` 正常停止路径，并等待落盘队列（D-2）完成。
+    public func stopSessionForRestart() async {
+        await stop()
+        await waitForPendingPersistence()
+    }
 }

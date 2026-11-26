@@ -131,4 +131,101 @@ final class TextOverlapDeduplicatorTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(out[i].end, out[i].start)
         }
     }
+
+    // MARK: - 模糊重叠对齐专项测试
+
+    /// 末字截断错识：前一窗口末尾「去」为被截断词的错识，下一窗口「我们主相确认」仅裁掉「我们主相」保留「确认」。
+    func testFuzzyOverlap_TruncatedTrailingChar() {
+        let deduplicator = TextOverlapDeduplicator()
+
+        let seg1 = Segment(id: UUID(), speaker: .remote, start: 7.44, end: 9.04, text: "然后我们主相去", isFinal: true)
+        let out1 = deduplicator.deduplicate(segments: [seg1])
+        XCTAssertEqual(out1.map(\.text), ["然后我们主相去"])
+
+        let seg2 = Segment(id: UUID(), speaker: .remote, start: 8.00, end: 9.40, text: "我们主相确认", isFinal: true)
+        let out2 = deduplicator.deduplicate(segments: [seg2])
+        XCTAssertEqual(out2.count, 1)
+        XCTAssertEqual(out2[0].text, "确认", "应精准裁掉重叠的「我们主相」且不误吞「确」")
+    }
+
+    /// 同音字替换：重叠区存在 1 处同音字替换（「享」→「相」），模糊对齐应正常去重。
+    func testFuzzyOverlap_HomophoneSubstitution() {
+        let deduplicator = TextOverlapDeduplicator()
+
+        let seg1 = Segment(id: UUID(), speaker: .remote, start: 0.0, end: 4.0, text: "看一下共享文档里的数据", isFinal: true)
+        _ = deduplicator.deduplicate(segments: [seg1])
+
+        let seg2 = Segment(id: UUID(), speaker: .remote, start: 3.0, end: 6.0, text: "共相文档里的数据分析", isFinal: true)
+        let out2 = deduplicator.deduplicate(segments: [seg2])
+        XCTAssertEqual(out2.count, 1)
+        XCTAssertEqual(out2[0].text, "分析")
+    }
+
+    /// 重叠区多一个字：新窗口重叠前缀多出 1 个虚词「的」，模糊对齐应正常裁剪。
+    func testFuzzyOverlap_ExtraCharacterInCandidate() {
+        let deduplicator = TextOverlapDeduplicator()
+
+        let seg1 = Segment(id: UUID(), speaker: .remote, start: 0.0, end: 4.0, text: "看一下共享文档数据", isFinal: true)
+        _ = deduplicator.deduplicate(segments: [seg1])
+
+        let seg2 = Segment(id: UUID(), speaker: .remote, start: 3.0, end: 6.0, text: "共享的文档数据分析", isFinal: true)
+        let out2 = deduplicator.deduplicate(segments: [seg2])
+        XCTAssertEqual(out2.count, 1)
+        XCTAssertEqual(out2[0].text, "分析")
+    }
+
+    /// 重叠区少一个字：新窗口重叠前缀漏掉 1 个字「里」，模糊对齐应正常裁剪。
+    func testFuzzyOverlap_MissingCharacterInCandidate() {
+        let deduplicator = TextOverlapDeduplicator()
+
+        let seg1 = Segment(id: UUID(), speaker: .remote, start: 0.0, end: 4.0, text: "看一下共享文档里的数据", isFinal: true)
+        _ = deduplicator.deduplicate(segments: [seg1])
+
+        let seg2 = Segment(id: UUID(), speaker: .remote, start: 3.0, end: 6.0, text: "共享文档的数据分析", isFinal: true)
+        let out2 = deduplicator.deduplicate(segments: [seg2])
+        XCTAssertEqual(out2.count, 1)
+        XCTAssertEqual(out2[0].text, "分析")
+    }
+
+    /// 不误删：相邻窗口内容完全不同（无重叠）时不得裁剪任何字符。
+    func testFuzzyOverlap_NoOverlapNotTrimmed() {
+        let deduplicator = TextOverlapDeduplicator()
+
+        let seg1 = Segment(id: UUID(), speaker: .me, start: 0.0, end: 4.0, text: "今天会议讨论第三季度的预算安排", isFinal: true)
+        _ = deduplicator.deduplicate(segments: [seg1])
+
+        let seg2 = Segment(id: UUID(), speaker: .me, start: 4.0, end: 8.0, text: "明天上午确认项目整体交付时间", isFinal: true)
+        let out2 = deduplicator.deduplicate(segments: [seg2])
+        XCTAssertEqual(out2.count, 1)
+        XCTAssertEqual(out2[0].text, "明天上午确认项目整体交付时间")
+    }
+
+    /// 对齐长度 < 2 个字时不裁剪，防止偶发单字重合导致误删。
+    func testFuzzyOverlap_ShortOverlapBelowMinLengthNotTrimmed() {
+        let deduplicator = TextOverlapDeduplicator()
+
+        let seg1 = Segment(id: UUID(), speaker: .me, start: 0.0, end: 4.0, text: "讨论这个方案的", isFinal: true)
+        _ = deduplicator.deduplicate(segments: [seg1])
+
+        let seg2 = Segment(id: UUID(), speaker: .me, start: 4.0, end: 7.0, text: "的具体细节明天再说", isFinal: true)
+        let out2 = deduplicator.deduplicate(segments: [seg2])
+        XCTAssertEqual(out2.count, 1)
+        XCTAssertEqual(out2[0].text, "的具体细节明天再说")
+    }
+
+    /// 可配置阈值验证：关闭模糊容忍（maxEditDistanceRatio = 0.0）时同音字替换不裁剪，0.25 时正常裁剪。
+    func testFuzzyOverlap_ConfigurableEditDistanceRatio() {
+        let strictDedup = TextOverlapDeduplicator(maxEditDistanceRatio: 0.0)
+        let seg1 = Segment(id: UUID(), speaker: .remote, start: 0.0, end: 4.0, text: "看一下共享文档里的数据", isFinal: true)
+        let seg2 = Segment(id: UUID(), speaker: .remote, start: 3.0, end: 6.0, text: "共相文档里的数据分析", isFinal: true)
+
+        _ = strictDedup.deduplicate(segments: [seg1])
+        let strictOut = strictDedup.deduplicate(segments: [seg2])
+        XCTAssertEqual(strictOut[0].text, "共相文档里的数据分析")
+
+        let fuzzyDedup = TextOverlapDeduplicator(maxEditDistanceRatio: 0.25)
+        _ = fuzzyDedup.deduplicate(segments: [seg1])
+        let fuzzyOut = fuzzyDedup.deduplicate(segments: [seg2])
+        XCTAssertEqual(fuzzyOut[0].text, "分析")
+    }
 }

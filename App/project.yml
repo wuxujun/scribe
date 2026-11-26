@@ -4,7 +4,9 @@ options:
   deploymentTarget:
     macOS: "15.0"
   xcodeVersion: "16.0"
-  createIntermediateGroups: true
+  # false:XcodeGen 2.46 对根目录下的 configFiles(Signing.xcconfig)创建中间组时会生成随机 TEMP_ id;
+  # 本工程的 sources 均为顶层目录,关闭后其余分组不变。
+  createIntermediateGroups: false
 packages:
   ScribeCore:
     path: ../Packages/ScribeCore
@@ -16,6 +18,8 @@ packages:
     path: ../Packages/ScribeSession
   ScribeStorage:
     path: ../Packages/ScribeStorage
+  ScribeAI:
+    path: ../Packages/ScribeAI
 targets:
   Scribe:
     type: application
@@ -24,6 +28,11 @@ targets:
     sources:
       - path: Sources
       - path: Resources
+        excludes:
+          - "*.entitlements"
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
     settings:
       base:
         PRODUCT_NAME: Scribe
@@ -31,11 +40,10 @@ targets:
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         ENABLE_HARDENED_RUNTIME: YES
-        CODE_SIGN_IDENTITY: "-"
-        CODE_SIGN_STYLE: Automatic
         MACOSX_DEPLOYMENT_TARGET: "15.0"
         GENERATE_INFOPLIST_FILE: NO
         COMBINE_HIDPI_IMAGES: YES
+        CODE_SIGN_ENTITLEMENTS: Resources/Scribe.entitlements
     dependencies:
       - package: ScribeCore
         product: ScribeCore
@@ -47,6 +55,8 @@ targets:
         product: ScribeSession
       - package: ScribeStorage
         product: ScribeStorage
+      - package: ScribeAI
+        product: ScribeAI
 
   ScribeTests:
     type: bundle.unit-test
@@ -54,14 +64,15 @@ targets:
     deploymentTarget: "15.0"
     sources:
       - path: Tests
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
     settings:
       base:
         PRODUCT_NAME: ScribeTests
         PRODUCT_BUNDLE_IDENTIFIER: com.scribe.app.tests
         SWIFT_VERSION: "5.0"
         MACOSX_DEPLOYMENT_TARGET: "15.0"
-        CODE_SIGN_IDENTITY: "-"
-        CODE_SIGN_STYLE: Automatic
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: Scribe

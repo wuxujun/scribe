@@ -5,21 +5,41 @@ import ScribeCore
 ///
 /// 职责：
 /// 1. 过滤完全落在上一窗口已输出 final 区间内的片段（`seg.end <= lastFinalEnd`）；
-/// 2. 比对上一窗口输出文本的后缀与当前片段前缀（中文按字符，忽略标点与空白），去除重复重叠部分；
-/// 3. 保证输出片段的时间戳单调不减，且 id 唯一稳定。
+/// 2. 在上一已定稿文本尾部（最多 `maxTailCompareLength` 个字符）与当前片段头部之间执行模糊对齐
+///    （基于归一化 Levenshtein 编辑距离，允许少量替换/增删，忽略标点与空白并统一繁简），只裁掉对齐成功的部分；
+/// 3. 对齐长度小于 `minFuzzyOverlapLength`（默认 2 个字）时不裁剪，避免误删；
+/// 4. 保证输出片段的时间戳单调不减，且 id 唯一稳定。
 public final class TextOverlapDeduplicator: @unchecked Sendable {
     /// 迄今已输出 final 片段的最大结束时间（秒）。
     public private(set) var lastFinalEnd: TimeInterval = 0.0
 
-    /// 近期输出的规范化文字缓存（用于前后缀匹配）。
+    /// 近期输出的规范化文字缓存（用于跨窗模糊对齐）。
     private var recentNormalizedText: [Character] = []
-    /// 保持的最大比对字符数。
+    /// 保持的最大历史字符数。
     private let maxHistoryLength: Int
+    /// 参与模糊对齐比对的上一 final 尾部最大字符数（N，待实测）。
+    public let maxTailCompareLength: Int
+    /// 触发裁剪的最小对齐字符数（默认 2，待实测）。
+    public let minFuzzyOverlapLength: Int
+    /// 允许的最大归一化编辑距离比例（`distance / max(tailSliceLen, prefixLen)`，默认 0.25，待实测）。
+    public let maxEditDistanceRatio: Double
 
     /// 创建去重器。
-    /// - Parameter maxHistoryLength: 参与比对的历史最大字符数（默认 200）。
-    public init(maxHistoryLength: Int = 200) {
-        self.maxHistoryLength = maxHistoryLength
+    /// - Parameters:
+    ///   - maxHistoryLength: 内部保留的历史最大字符数（默认 200）。
+    ///   - maxTailCompareLength: 参与模糊对齐的尾部最大字符数 N（默认 30，待实测）。
+    ///   - minFuzzyOverlapLength: 对齐长度低于该值时不裁剪（默认 2，待实测）。
+    ///   - maxEditDistanceRatio: 允许的最大归一化编辑距离比例（默认 0.25，即约每 4 字允许 1 处差异，待实测）。
+    public init(
+        maxHistoryLength: Int = 200,
+        maxTailCompareLength: Int = 30,
+        minFuzzyOverlapLength: Int = 2,
+        maxEditDistanceRatio: Double = 0.25
+    ) {
+        self.maxHistoryLength = max(2, maxHistoryLength)
+        self.maxTailCompareLength = max(2, maxTailCompareLength)
+        self.minFuzzyOverlapLength = max(1, minFuzzyOverlapLength)
+        self.maxEditDistanceRatio = max(0.0, min(1.0, maxEditDistanceRatio))
     }
 
     /// 重置状态（用于会话重启或跨会话测试）。
@@ -48,8 +68,8 @@ public final class TextOverlapDeduplicator: @unchecked Sendable {
             let segNormChars = Self.normalizeToCharacters(originalText)
             guard !segNormChars.isEmpty else { continue }
 
-            // 2. 文本前后缀匹配（比对已输出文本后缀与新片段前缀）
-            let matchLength = findLongestOverlap(
+            // 2. 文本模糊重叠对齐（在上一 final 尾部最多 N 字与新片段头部之间寻找最佳重叠）
+            let matchLength = findBestFuzzyOverlap(
                 history: recentNormalizedText,
                 candidate: segNormChars
             )
@@ -102,23 +122,78 @@ public final class TextOverlapDeduplicator: @unchecked Sendable {
 
     // MARK: - 内部比对与清洗方法
 
-    /// 寻找 candidate 前缀与 history 后缀的最长匹配字符数。
-    private func findLongestOverlap(
+    /// 在 `history` 尾部（最多 `maxTailCompareLength` 字）与 `candidate` 头部之间寻找最佳模糊重叠，
+    /// 返回应从 `candidate` 头部裁掉的规范化字符数。对齐长度小于 `minFuzzyOverlapLength` 时返回 0。
+    internal func findBestFuzzyOverlap(
         history: [Character],
         candidate: [Character]
     ) -> Int {
-        guard !history.isEmpty, !candidate.isEmpty else { return 0 }
+        guard !history.isEmpty, candidate.count >= minFuzzyOverlapLength else { return 0 }
 
-        let maxSearch = min(history.count, candidate.count)
-        // 从最长可能匹配依次递减尝试
-        for k in stride(from: maxSearch, through: 1, by: -1) {
-            let historySuffix = history[(history.count - k)...]
-            let candidatePrefix = candidate[..<k]
-            if historySuffix.elementsEqual(candidatePrefix) {
-                return k
+        let tailStart = max(0, history.count - maxTailCompareLength)
+        let tail = Array(history[tailStart...])
+        let tailCount = tail.count
+
+        // 候选前缀最大检查长度：不超过尾部长度按允许编辑比例放宽后的上界
+        let maxCandidatePrefix = min(
+            candidate.count,
+            tailCount + max(2, Int(ceil(Double(tailCount) * maxEditDistanceRatio)) + 1)
+        )
+        guard maxCandidatePrefix >= minFuzzyOverlapLength else { return 0 }
+
+        var bestCandLen = 0
+        var bestDistance = Int.max
+        var bestRatio = Double.infinity
+
+        // 对每个尾部后缀 tail[(tailCount - hLen)..<tailCount] 计算到 candidate[0..<cLen] 的 Levenshtein 距离
+        for hLen in 1...tailCount {
+            let suffixStart = tailCount - hLen
+            var prevRow = Array(0...maxCandidatePrefix)
+            var currRow = Array(repeating: 0, count: maxCandidatePrefix + 1)
+
+            for i in 1...hLen {
+                currRow[0] = i
+                let hChar = tail[suffixStart + i - 1]
+                for j in 1...maxCandidatePrefix {
+                    let cost = (hChar == candidate[j - 1]) ? 0 : 1
+                    let deletion = prevRow[j] + 1
+                    let insertion = currRow[j - 1] + 1
+                    let substitution = prevRow[j - 1] + cost
+                    currRow[j] = min(deletion, min(insertion, substitution))
+                }
+                swap(&prevRow, &currRow)
+            }
+
+            // prevRow[cLen] 即为 tail[suffixStart..<tailCount] 与 candidate[0..<cLen] 的编辑距离
+            for cLen in minFuzzyOverlapLength...maxCandidatePrefix {
+                let dist = prevRow[cLen]
+                let maxLen = max(hLen, cLen)
+                let ratio = Double(dist) / Double(maxLen)
+
+                guard ratio <= maxEditDistanceRatio + 1e-9 else { continue }
+
+                // 边界防吞字约束：
+                // 若延伸到 candidate[cLen - 1] 并未降低编辑距离（即该末尾字符并未匹配，只是白占了编辑预算），
+                // 则不吞掉这个属于新句的字符（例如「然后我们主相去」vs「我们主相确认」不应吞掉「确」）。
+                // 例外：当整个 candidate 均为重复片段（cLen == candidate.count 且 hLen == cLen）时允许整段判重。
+                let isFullCandidateDuplicate = (cLen == candidate.count && hLen == cLen)
+                if !isFullCandidateDuplicate && prevRow[cLen - 1] <= dist {
+                    continue
+                }
+
+                // 优先选择更长的对齐前缀；长度相同时优先编辑距离更小、比例更低者
+                if cLen > bestCandLen
+                    || (cLen == bestCandLen && dist < bestDistance)
+                    || (cLen == bestCandLen && dist == bestDistance && ratio < bestRatio)
+                {
+                    bestCandLen = cLen
+                    bestDistance = dist
+                    bestRatio = ratio
+                }
             }
         }
-        return 0
+
+        return bestCandLen
     }
 
     /// 将字符串按字符切分并过滤标点符号与空白字符，并统一繁简以便跨窗口比对。

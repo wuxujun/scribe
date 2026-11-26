@@ -151,7 +151,7 @@ public struct SubtitleView: View {
             // 字幕文本
             VStack(alignment: .leading, spacing: 2) {
                 Text(segment.text)
-                    .font(.system(size: 15, weight: segment.isFinal ? .regular : .light))
+                    .font(.system(size: viewModel.fontSize, weight: segment.isFinal ? .regular : .light))
                     .foregroundColor(segment.isFinal ? .white : .white.opacity(0.65))
                     .italic(!segment.isFinal)
                     .shadow(color: .black.opacity(0.6), radius: 1, x: 0, y: 1)

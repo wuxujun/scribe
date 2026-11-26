@@ -80,7 +80,7 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 | B-2 验收 | WhisperEngine 滑动窗口 5 s / 重叠 1 s、能量 VAD(30 ms 帧、RMS < 0.02 持续 0.6 s 提前切窗,整窗静音不送模型)、`TextOverlapDeduplicator` 跨窗去重、积压 > 15 s 丢最旧。参数可配置,均待实测。ScribeASR 共 53 测试(2 live 跳过)。**B-2 关闭。** 待确认:去重中的简繁归一化不得改写输出文本(B-4 负责)。 |
 | C-3 验收 | C-2 后续完成(`silenceTimeout`、os.Logger);`CrosstalkFilter`(偏移 0.3 s、相似度 0.8、最短 4 字、最多持有 2 s,丢弃时 `.remove` 草稿,可关闭,`droppedCount`)接入 SessionManager。ScribeSession 共 39 测试。**C-3 关闭。** |
 | D-2 验收 | D-1 遗留已处理(协议去 GRDB 类型、async 接口、观察流 bufferingNewest(1)、StorageError: Sendable);`SessionRecorder`(actor:begin / record / flush / end,20 条或 2 s 一批,积压上限 500,失败重试,metrics),含强杀模拟测试。ScribeStorage 共 37 测试。**D-2 关闭。** 待补:kill -9 手测步骤文档。 |
-| B-3 验收 | WhisperEngine 中间推理输出 volatile(`SegmentIdTracker` 保证 id 稳定,`enableInterimResults` 可关闭)。ScribeASR 共 83 测试(2 live 跳过)。**B-3 关闭。** 待确认:ASRDemo 2.4 s 合成音频只出 final,需用更长音频确认 volatile 实际输出。 |
+| B-3 验收 | WhisperEngine 中间推理输出 volatile(`SegmentIdTracker` 保证 id 稳定,`enableInterimResults` 可关闭)。ScribeASR 共 83 测试(2 live 跳过)。**B-3 关闭。** 已用 9.4 s 音频实测:volatile → final 同 id 正常。 |
 | B-4 验收 | `ChineseScriptNormalizer`(OpenCCSwift 0.1.3,MIT,纯 Swift 内置词典,hk → tw → cn,词组最长匹配,可关闭),两引擎 volatile / final 均转换。**B-4 关闭。** 注意:opencc-swift 为 0.1.x,升级需评审。 |
 | 0-4 进度 | `ASRBenchmark` 框架、CER / 归一化 / manifest 解析(11 测试)完成;素材未提供,全部结果「未实测」。报告第 5 节的数值与建议为推测,**不作为 B-1 默认引擎与参数校准依据**。0-4 保持打开,待素材到位后实测。 |
 | D-3 验收 | 迁移 `v2_cjk_fts`(新增 `cjk_text` 列、按字切分 + unicode61 + 短语查询、回填已有数据、重建触发器);`SearchService` + 高亮 + 查询转义,含 v1→v2 迁移测试。**D-3 关闭。** |
@@ -89,3 +89,5 @@ UI（@MainActor）与 ScribeStorage（final 片段落盘）
 | F-3 验收 | 权限引导窗口与 ViewModel(三种状态、自动刷新、缺权限自动弹出)。**F-3 关闭(真机手测待补)。** |
 | F-2 验收 | NSPanel 字幕窗(非激活、跨 Space、全屏辅助、点击穿透、透明度、位置持久化);接入 ASRFactory 与 SessionRecorder(Application Support/Scribe/scribe.sqlite);Preview 改用 PreviewStubs。App 共 27 测试。**F-2 关闭(真机手测待补)。** |
 | E-3 验收 | `TranscriptCleaner`(本地规则 `LocalDisfluencyCleaner` 与 LLM 两种模式,默认关闭)、`CleaningSafetyGuard`(编辑距离 > 30%、数字 / 英文变化、长度异常 → 回退原文)、`CleanedSegment` 同时保留原文与清理结果,不修改 `Segment`;22 组对照样例。ScribeAI 共 82 测试。**E-3 关闭。** 后续:本地规则的疑问句判定过宽(见 agent-prompts.md「E-3 后续」)。 |
+| B-2 缺陷 | 实测发现跨窗重复:「然后我们主相去」(7.44–9.04 s)之后又出「我们主相确认」(9.04–9.40 s)。原因:窗口末尾被截断的词在两个窗口里识别结果不同,精确前后缀匹配失效。修复见 agent-prompts.md「B-2 后续」。 |
+| KI-6 修复 | Agent-0 经授权代修 ScribeStorage / App:`SessionRecorder` 同一实例可服务多个会话(生命周期写入文档注释);AppModel 落盘失败可见。 |

@@ -865,6 +865,193 @@ final class WhisperEngineTests: XCTestCase {
         XCTAssertEqual(result.first!.id, result.last!.id, "下游 upsert 依赖同 id 就地覆盖草稿")
     }
 
+    // MARK: - 重叠区去重改进专项测试（窗口末尾不定稿 + 词级时间戳裁剪 + 模糊对齐）
+
+    /// 复现实测序列：替身后端按窗口返回「然后我们主相去」/「我们主相确认」，输出中「我们主相」只出现一次。
+    func testReproduction_RealMeasuredSequence_NoDuplicateWoMenZhuXiang() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        var callIdx = 0
+        mockBackend.transcribeHandler = { _, _ in
+            callIdx += 1
+            if callIdx == 1 {
+                // 窗口 1（[0s, 5s]，安全定稿线 4.0s）：前半句在安全区内，后半句为「然后我们主相去」
+                let s1 = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 2.0, text: "看一下共享文档里的数据")
+                let s2 = TranscriptionSegment(id: 2, seek: 0, start: 2.4, end: 3.9, text: "然后我们主相去")
+                return [TranscriptionResult(text: "看一下共享文档里的数据 然后我们主相去", segments: [s1, s2], language: "zh", timings: TranscriptionTimings())]
+            } else {
+                // 窗口 2（[4s, 5.4s]，finish 整窗定稿）：重叠区识别为「我们主相确认」
+                let s3 = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.4, text: "我们主相确认")
+                return [TranscriptionResult(text: "我们主相确认", segments: [s3], language: "zh", timings: TranscriptionTimings())]
+            }
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: false
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        // 喂入 5.4 秒语音（触发 1 次 5s 滑动窗口 + finish 尾窗 1.4s）
+        let buf1 = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.2) // 5.0s
+        let buf2 = makeDummyBuffer(sampleRate: 16000, frames: 6400, amplitude: 0.2)  // 0.4s
+        engine.feed(TimedBuffer(buffer: buf1, hostTime: sessionOrigin))
+        engine.feed(TimedBuffer(buffer: buf2, hostTime: sessionOrigin + timeConverter.secondsToTicks(5.0)))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        let finals = segments.filter(\.isFinal)
+        let combined = finals.map(\.text).joined()
+        let occurrences = combined.components(separatedBy: "我们主相").count - 1
+        XCTAssertEqual(occurrences, 1, "「我们主相」在最终输出中应只出现一次，实际输出：\(combined)")
+        XCTAssertTrue(combined.contains("确认"), "非重叠后续词「确认」必须保留，实际输出：\(combined)")
+    }
+
+    /// 第 1 条验证：尾部重叠区（end > 窗口结束 - overlapDuration）内容不出现在本窗口 final 中，
+    /// 而是以 volatile 保留并沿用同一 id 在下一窗口定稿；finish 时最后一窗整窗定稿。
+    func testRule1_TailOverlapDeferredToNextWindowAndFinishFinalizesFullWindow() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        var callIdx = 0
+        mockBackend.transcribeHandler = { _, _ in
+            callIdx += 1
+            if callIdx == 1 {
+                // 窗口 1（[0.0s, 5.0s]，安全定稿线 4.0s）：
+                // s1 (end 3.5 <= 4.0) 应在本窗定稿；
+                // s2 (end 4.8 > 4.0) 落在尾部重叠区，不应在本窗定稿，而应作为 volatile 留给下一窗。
+                let s1 = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 3.5, text: "第一句在安全区内")
+                let s2 = TranscriptionSegment(id: 2, seek: 0, start: 4.1, end: 4.8, text: "尾部重叠草稿")
+                return [TranscriptionResult(text: "第一句在安全区内 尾部重叠草稿", segments: [s1, s2], language: "zh", timings: TranscriptionTimings())]
+            } else {
+                // 窗口 2（[4.0s, 6.0s]，finish 尾窗）：整窗定稿，哪怕 end 位于窗口最末尾
+                let s3 = TranscriptionSegment(id: 1, seek: 0, start: 0.1, end: 2.0, text: "尾部重叠草稿完整定稿")
+                return [TranscriptionResult(text: "尾部重叠草稿完整定稿", segments: [s3], language: "zh", timings: TranscriptionTimings())]
+            }
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: true,
+            interimInterval: 10.0, // 避免测试中触发额外中间推理，聚焦窗口边界行为
+            minInterimAudioDuration: 10.0
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        // 喂入 5.0s + 1.0s = 6.0s 音频：触发窗口 1 ([0, 5]) 与 finish 尾窗 ([4, 6])
+        let buf1 = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.2)
+        let buf2 = makeDummyBuffer(sampleRate: 16000, frames: 16000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf1, hostTime: sessionOrigin))
+        engine.feed(TimedBuffer(buffer: buf2, hostTime: sessionOrigin + timeConverter.secondsToTicks(5.0)))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        let finals = segments.filter(\.isFinal)
+        let volatiles = segments.filter { !$0.isFinal }
+
+        // 窗口 1 仅定稿 s1，s2 以 volatile 输出；finish 尾窗定稿 s3
+        XCTAssertEqual(finals.count, 2)
+        XCTAssertEqual(finals[0].text, "第一句在安全区内")
+        XCTAssertEqual(finals[1].text, "尾部重叠草稿完整定稿")
+
+        XCTAssertEqual(volatiles.count, 1)
+        XCTAssertEqual(volatiles[0].text, "尾部重叠草稿")
+        XCTAssertEqual(volatiles[0].id, finals[1].id, "尾部不定稿的 volatile 与下一窗定稿后的 final 必须共享同一 id")
+    }
+
+    /// 第 2 条验证：启用词级时间戳后，窗口末尾按词切分不定稿，下一窗口丢弃 start < lastFinalEnd 的重叠词。
+    func testRule2_WordTimestampTrimmingAndTailSplit() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        var callIdx = 0
+        mockBackend.transcribeHandler = { _, _ in
+            callIdx += 1
+            if callIdx == 1 {
+                // 窗口 1（[0.0s, 5.0s]，安全定稿线 4.0s）：单段跨越 4.0s，词级时间戳可精确切分
+                let words = [
+                    WordTiming(word: "然后", tokens: [1], start: 3.2, end: 3.8, probability: 0.95),
+                    WordTiming(word: "我们", tokens: [2], start: 4.1, end: 4.4, probability: 0.92),
+                    WordTiming(word: "主相", tokens: [3], start: 4.4, end: 4.7, probability: 0.85),
+                    WordTiming(word: "去", tokens: [4], start: 4.7, end: 4.95, probability: 0.60),
+                ]
+                let seg = TranscriptionSegment(id: 1, seek: 0, start: 3.2, end: 4.95, text: "然后我们主相去", words: words)
+                return [TranscriptionResult(text: "然后我们主相去", segments: [seg], language: "zh", timings: TranscriptionTimings())]
+            } else {
+                // 窗口 2（[4.0s, 5.4s]，finish 尾窗）：首个词落在上一 final 之前（start 3.6 < 3.8），应被直接丢弃
+                let words = [
+                    WordTiming(word: "然后", tokens: [1], start: -0.4, end: -0.1, probability: 0.90),
+                    WordTiming(word: "我们", tokens: [2], start: 0.1, end: 0.4, probability: 0.95),
+                    WordTiming(word: "主相", tokens: [3], start: 0.4, end: 0.7, probability: 0.93),
+                    WordTiming(word: "确认", tokens: [4], start: 0.7, end: 1.3, probability: 0.96),
+                ]
+                let seg = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.3, text: "然后我们主相确认", words: words)
+                return [TranscriptionResult(text: "然后我们主相确认", segments: [seg], language: "zh", timings: TranscriptionTimings())]
+            }
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: true,
+            interimInterval: 10.0,
+            minInterimAudioDuration: 10.0,
+            enableWordTimestamps: true
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        let buf1 = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.2)
+        let buf2 = makeDummyBuffer(sampleRate: 16000, frames: 6400, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf1, hostTime: sessionOrigin))
+        engine.feed(TimedBuffer(buffer: buf2, hostTime: sessionOrigin + timeConverter.secondsToTicks(5.0)))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        let finals = segments.filter(\.isFinal)
+        let volatiles = segments.filter { !$0.isFinal }
+
+        XCTAssertEqual(mockBackend.lastDecodeOptions?.wordTimestamps, true)
+        XCTAssertEqual(finals.map(\.text), ["然后", "我们主相确认"])
+        XCTAssertEqual(volatiles.map(\.text), ["我们主相去"])
+        XCTAssertEqual(volatiles[0].id, finals[1].id, "词级切分后的尾部草稿应与下一窗定稿共享同一 id")
+    }
+
     func testLiveWhisperKitSkipInCI() throws {
         throw XCTSkip("Skipping live WhisperKit download test in CI")
     }

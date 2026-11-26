@@ -9,6 +9,9 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
     private var _endedAt: Date?
     private var _beginCount: Int = 0
     private var _endCount: Int = 0
+    private var _sessions: [(session: SessionRecord, segments: [Segment], ended: Bool)] = []
+    /// 为 true 时 begin 抛出错误（用于测试落盘失败提示，KI-6）。
+    public var failBegin: Bool = false
 
     public var activeSession: SessionRecord? {
         lock.withLock { _activeSession }
@@ -30,12 +33,23 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
         lock.withLock { _endCount }
     }
 
+    /// 每个会话的记录：会话、该会话期间收到的 final 片段、是否已 end。
+    public var sessions: [(session: SessionRecord, segments: [Segment], ended: Bool)] {
+        lock.withLock { _sessions }
+    }
+
     public init() {}
 
+    struct BeginFailure: Error, LocalizedError {
+        var errorDescription: String? { "mock begin failure" }
+    }
+
     public func begin(session: SessionRecord) async throws {
+        if failBegin { throw BeginFailure() }
         lock.withLock {
             _beginCount += 1
             _activeSession = session
+            _sessions.append((session, [], false))
         }
     }
 
@@ -43,6 +57,9 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
         guard segment.isFinal else { return }
         lock.withLock {
             _recordedSegments.append(segment)
+            if let last = _sessions.indices.last, !_sessions[last].ended {
+                _sessions[last].segments.append(segment)
+            }
         }
     }
 
@@ -50,6 +67,7 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
         lock.withLock {
             _endCount += 1
             _endedAt = endedAt
+            if let last = _sessions.indices.last { _sessions[last].ended = true }
         }
     }
 }

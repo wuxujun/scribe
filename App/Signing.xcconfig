@@ -1,0 +1,13 @@
+// Signing.xcconfig — Scribe 与 ScribeTests 的代码签名配置(KI-3)。
+//
+// 默认 ad-hoc 签名(CI 与没有本地签名配置的机器使用)。
+// ad-hoc 签名的 App 由 cdhash 识别,每次重新构建 cdhash 都会变化,屏幕录制授权随之失效。
+// 开发期需要固定签名身份时,复制 Signing.local.xcconfig.example 为 Signing.local.xcconfig
+// 并按其中说明修改;该文件已被 .gitignore 忽略,不会提交。详见 App/README.md。
+
+CODE_SIGN_IDENTITY = Apple Development
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM = 6Z39Y436K4
+
+// 可选包含:文件不存在时不报错。
+#include? "Signing.local.xcconfig"

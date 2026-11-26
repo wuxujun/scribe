@@ -1,0 +1,860 @@
+import Foundation
+@testable import Scribe
+import ScribeAI
+import ScribeCore
+import ScribeStorage
+import SwiftUI
+import XCTest
+
+// MARK: - 测试替身与可控时钟
+
+/// 可控异步时钟：用于确定性测试搜索防抖（300 ms）与删除撤销窗口（5 s），无需真实等待。
+private actor ControlledSleeper {
+    struct PendingSleep {
+        let id: UUID
+        let duration: Duration
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private var pending: [PendingSleep] = []
+    private var sleepWaiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var recordedDurations: [Duration] = []
+
+    func sleep(_ duration: Duration) async throws {
+        recordedDurations.append(duration)
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                pending.append(PendingSleep(id: id, duration: duration, continuation: cont))
+                let waiters = sleepWaiters
+                sleepWaiters.removeAll()
+                for w in waiters { w.resume() }
+            }
+        } onCancel: {
+            Task { await self.cancel(id: id) }
+        }
+    }
+
+    private func cancel(id: UUID) {
+        if let idx = pending.firstIndex(where: { $0.id == id }) {
+            let item = pending.remove(at: idx)
+            item.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    /// 等待直到至少有 `count` 个挂起中的 sleep（或已记录到该数量）。
+    func waitUntilRecorded(count: Int) async {
+        while recordedDurations.count < count {
+            await withCheckedContinuation { cont in
+                sleepWaiters.append(cont)
+            }
+        }
+    }
+
+    /// 放行最早的一个挂起 sleep。
+    func resumeNext() {
+        guard !pending.isEmpty else { return }
+        let first = pending.removeFirst()
+        first.continuation.resume(returning: ())
+    }
+
+    /// 放行所有挂起 sleep。
+    func resumeAll() {
+        let items = pending
+        pending.removeAll()
+        for item in items {
+            item.continuation.resume(returning: ())
+        }
+    }
+
+    var pendingCount: Int {
+        pending.count
+    }
+}
+
+/// 导出服务测试替身：记录所有传入参数，支持模拟失败。
+private final class SpyHistoryExporter: HistoryExporting, @unchecked Sendable {
+    struct Call: Equatable {
+        let session: SessionRecord
+        let segments: [Segment]
+        let format: ExportFormat
+        let options: ExportOptions
+        let destinationURL: URL
+    }
+
+    private let lock = NSLock()
+    private var _calls: [Call] = []
+    private var _errorToThrow: Error?
+
+    var calls: [Call] {
+        lock.withLock { _calls }
+    }
+
+    func setError(_ error: Error?) {
+        lock.withLock { _errorToThrow = error }
+    }
+
+    func export(
+        session: SessionRecord,
+        segments: [Segment],
+        format: ExportFormat,
+        options: ExportOptions,
+        to destinationURL: URL
+    ) async throws {
+        let err: Error? = lock.withLock {
+            _calls.append(Call(
+                session: session,
+                segments: segments,
+                format: format,
+                options: options,
+                destinationURL: destinationURL
+            ))
+            return _errorToThrow
+        }
+        if let err {
+            throw err
+        }
+    }
+}
+
+/// 搜索服务测试替身：记录调用次数与参数。
+private final class SpySearchService: SearchService, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _queries: [String] = []
+    private var _resultsProvider: @Sendable (String) -> [SearchResult]
+
+    init(resultsProvider: @escaping @Sendable (String) -> [SearchResult]) {
+        self._resultsProvider = resultsProvider
+    }
+
+    var queries: [String] {
+        lock.withLock { _queries }
+    }
+
+    func search(
+        query: String,
+        sessionId: UUID?,
+        sort: SearchSortOrder,
+        limit: Int,
+        offset: Int
+    ) async throws -> [SearchResult] {
+        let provider = lock.withLock { () -> (@Sendable (String) -> [SearchResult]) in
+            _queries.append(query)
+            return _resultsProvider
+        }
+        return provider(query)
+    }
+}
+
+/// 后处理器测试替身：支持控制多块进度、挂起以测试取消、记录调用次数。
+private final class StubHistoryPostProcessor: HistoryPostProcessing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _summarizeCallCount = 0
+    private var _actionItemsCallCount = 0
+    private var _translateCallCount = 0
+
+    var summarizeCallCount: Int { lock.withLock { _summarizeCallCount } }
+    var actionItemsCallCount: Int { lock.withLock { _actionItemsCallCount } }
+    var translateCallCount: Int { lock.withLock { _translateCallCount } }
+
+    var onSummarize: (@Sendable ([Segment], SessionRecord?, AsyncStream<PostProcessingProgress>.Continuation?) async throws -> MeetingSummary)?
+    var onExtractActionItems: (@Sendable ([Segment], AsyncStream<PostProcessingProgress>.Continuation?) async throws -> ActionItemResult)?
+    var onTranslate: (@Sendable ([Segment], String, AsyncStream<PostProcessingProgress>.Continuation?) async throws -> TranslationResult)?
+
+    func summarize(
+        segments: [Segment],
+        session: SessionRecord?,
+        progress: AsyncStream<PostProcessingProgress>.Continuation?
+    ) async throws -> MeetingSummary {
+        lock.withLock { _summarizeCallCount += 1 }
+        if let onSummarize {
+            return try await onSummarize(segments, session, progress)
+        }
+        return MeetingSummary(
+            title: session?.title ?? "测试会议",
+            keyPoints: ["要点 1", "要点 2"],
+            conclusion: "达成一致",
+            promptVersion: "v1"
+        )
+    }
+
+    func extractActionItems(
+        segments: [Segment],
+        progress: AsyncStream<PostProcessingProgress>.Continuation?
+    ) async throws -> ActionItemResult {
+        lock.withLock { _actionItemsCallCount += 1 }
+        if let onExtractActionItems {
+            return try await onExtractActionItems(segments, progress)
+        }
+        return ActionItemResult(items: [], promptVersion: "v1")
+    }
+
+    func translate(
+        segments: [Segment],
+        to targetLanguage: String,
+        progress: AsyncStream<PostProcessingProgress>.Continuation?
+    ) async throws -> TranslationResult {
+        lock.withLock { _translateCallCount += 1 }
+        if let onTranslate {
+            return try await onTranslate(segments, targetLanguage, progress)
+        }
+        return TranslationResult(
+            segments: segments.map {
+                TranslatedSegment(
+                    id: $0.id,
+                    speaker: $0.speaker,
+                    start: $0.start,
+                    end: $0.end,
+                    sourceText: $0.text,
+                    translatedText: "[\(targetLanguage)] \($0.text)",
+                    isFallback: false
+                )
+            },
+            targetLanguage: targetLanguage,
+            promptVersion: "v1"
+        )
+    }
+}
+
+/// 文本清理器测试替身。
+private final class StubHistoryCleaner: HistoryCleaning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _callCount = 0
+    var callCount: Int { lock.withLock { _callCount } }
+    var onClean: (@Sendable ([Segment], AsyncStream<CleaningProgress>.Continuation?) async throws -> TranscriptCleaningResult)?
+
+    func clean(
+        segments: [Segment],
+        progress: AsyncStream<CleaningProgress>.Continuation?
+    ) async throws -> TranscriptCleaningResult {
+        lock.withLock { _callCount += 1 }
+        if let onClean {
+            return try await onClean(segments, progress)
+        }
+        let cleaned = segments.map {
+            CleanedSegment(
+                id: $0.id,
+                speaker: $0.speaker,
+                start: $0.start,
+                end: $0.end,
+                originalText: $0.text,
+                cleanedText: $0.text.replacingOccurrences(of: "嗯那个", with: ""),
+                isFallback: false,
+                fallbackReason: nil
+            )
+        }
+        return TranscriptCleaningResult(
+            segments: cleaned,
+            mode: .ruleBased,
+            totalCount: cleaned.count,
+            cleanedCount: cleaned.count,
+            fallbackCount: 0
+        )
+    }
+}
+
+// MARK: - 单元测试套件
+
+@MainActor
+final class HistoryViewModelTests: XCTestCase {
+
+    // MARK: - 辅助工具
+
+    private func makeSettingsStore(
+        aiEnabled: Bool = false,
+        aiBaseURL: String = "https://api.example.com/v1",
+        aiModel: String = "gpt-4o-mini",
+        cleaningMode: AICleaningPreference = .off
+    ) -> SettingsStore {
+        let store = SettingsStore(
+            repository: nil,
+            keychain: InMemoryKeychainStore(),
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        store.aiEnabled = aiEnabled
+        store.aiBaseURL = aiBaseURL
+        store.aiModel = aiModel
+        store.aiCleaningMode = cleaningMode
+        return store
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval = 3.0,
+        condition: @MainActor () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    // MARK: - 1. 列表随数据库变化更新
+
+    func testSessionListUpdatesWithDatabaseChanges() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store
+        )
+        defer { vm.stopObserving() }
+
+        let older = SessionRecord(
+            id: UUID(),
+            title: "早会",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            endedAt: Date(timeIntervalSince1970: 1_700_000_600),
+            engine: .whisper
+        )
+        let newerIncomplete = SessionRecord(
+            id: UUID(),
+            title: "未结束的评审会",
+            startedAt: Date(timeIntervalSince1970: 1_700_003_600),
+            endedAt: nil,
+            engine: .appleSpeech
+        )
+
+        try await db.repository.insertSessionAsync(older)
+        try await db.repository.insertSessionAsync(newerIncomplete)
+
+        await waitUntil { vm.visibleSessions.count == 2 }
+
+        XCTAssertEqual(vm.visibleSessions.map(\.id), [newerIncomplete.id, older.id], "应按开始时间倒序排列")
+        XCTAssertNil(vm.visibleSessions[0].endedAt, "未正常结束的会话 endedAt 为 nil")
+
+        // 数据库更新标题后，列表应自动同步
+        var updatedOlder = older
+        updatedOlder.title = "产品早会（已更新）"
+        try await db.repository.saveSessionAsync(updatedOlder)
+
+        await waitUntil { vm.visibleSessions.last?.title == "产品早会（已更新）" }
+        XCTAssertEqual(vm.visibleSessions.last?.title, "产品早会（已更新）")
+    }
+
+    // MARK: - 2. 搜索防抖（测试时钟）与结果分组跳转
+
+    func testSearchDebounceAndResultSelection() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let sleeper = ControlledSleeper()
+
+        let sessionA = SessionRecord(
+            id: UUID(),
+            title: "项目复盘",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            endedAt: Date(timeIntervalSince1970: 1_700_001_000),
+            engine: .whisper
+        )
+        let seg1 = Segment(id: UUID(), speaker: .remote, start: 10, end: 15, text: "请整理会议纪要并同步给所有人", isFinal: true)
+        let seg2 = Segment(id: UUID(), speaker: .me, start: 20, end: 25, text: "收到，我马上发会议纪要", isFinal: true)
+        try await db.repository.insertSessionAsync(sessionA)
+        try await db.repository.saveSegmentsAsync([seg1, seg2], forSession: sessionA.id)
+
+        let spySearch = SpySearchService { query in
+            [
+                SearchResult(
+                    id: seg2.id,
+                    sessionId: sessionA.id,
+                    speaker: seg2.speaker,
+                    start: seg2.start,
+                    end: seg2.end,
+                    text: seg2.text,
+                    highlightRanges: [seg2.text.range(of: query)!]
+                )
+            ]
+        }
+
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: spySearch,
+            settingsStore: store,
+            sleeper: { try await sleeper.sleep($0) },
+            searchDebounceDuration: .milliseconds(300)
+        )
+        defer { vm.stopObserving() }
+
+        await waitUntil { vm.visibleSessions.count == 1 }
+
+        // 连续输入，前两次应被防抖取消，不会触发 SearchService
+        vm.searchQuery = "会"
+        await sleeper.waitUntilRecorded(count: 1)
+        vm.searchQuery = "会议"
+        await sleeper.waitUntilRecorded(count: 2)
+        vm.searchQuery = "会议纪要"
+        await sleeper.waitUntilRecorded(count: 3)
+
+        XCTAssertTrue(spySearch.queries.isEmpty, "防抖时间未到前不应触发搜索")
+
+        // 推进测试时钟完成 300 ms 等待
+        await sleeper.resumeAll()
+        await waitUntil { !vm.isSearching && !vm.searchGroups.isEmpty }
+
+        XCTAssertEqual(spySearch.queries, ["会议纪要"], "仅最终关键词触发一次搜索")
+        XCTAssertEqual(vm.searchGroups.count, 1)
+        XCTAssertEqual(vm.searchGroups[0].sessionId, sessionA.id)
+        XCTAssertEqual(vm.searchGroups[0].sessionTitle, "项目复盘")
+        XCTAssertEqual(vm.searchGroups[0].hits.count, 1)
+
+        // 点击命中结果：应选中会话并滚动高亮对应片段
+        vm.selectSearchResult(vm.searchGroups[0].hits[0])
+        await waitUntil { !vm.isLoadingSegments && vm.segments.count == 2 && vm.scrollTargetSegmentID == seg2.id }
+
+        XCTAssertEqual(vm.selectedSessionID, sessionA.id)
+        XCTAssertEqual(vm.highlightedSegmentID, seg2.id)
+        XCTAssertEqual(vm.scrollTargetSegmentID, seg2.id)
+    }
+
+    // MARK: - 3. 高亮范围转换（UTF-16 偏移含 Emoji / 代理对与越界防护）
+
+    func testSearchHighlightBuilderUTF16Conversion() {
+        // 包含 emoji（😀 占 2 个 UTF-16 code unit）与中英文混排
+        let text = "😀今天讨论会议纪要AI项目"
+        let matchRange = text.range(of: "会议纪要")!
+        let nsRange = NSRange(matchRange, in: text)
+        let utf16Range = nsRange.location..<(nsRange.location + nsRange.length)
+
+        // 验证 emoji 确实造成 UTF-16 偏移大于 Character 索引
+        XCTAssertEqual(nsRange.location, 6, "😀(2) + 今天讨论(4) = UTF-16 偏移 6")
+
+        let attributed = SearchHighlightBuilder.attributedString(
+            text: text,
+            utf16Ranges: [utf16Range]
+        )
+        XCTAssertEqual(String(attributed.characters), text)
+
+        var highlightedTexts: [String] = []
+        for run in attributed.runs {
+            if run.inlinePresentationIntent == .stronglyEmphasized {
+                highlightedTexts.append(String(attributed[run.range].characters))
+            }
+        }
+        XCTAssertEqual(highlightedTexts, ["会议纪要"])
+
+        // 越界与空范围应安全忽略，不崩溃
+        let safe = SearchHighlightBuilder.attributedString(
+            text: "短文本",
+            utf16Ranges: [-5..<2, 100..<200, 1..<1]
+        )
+        XCTAssertEqual(String(safe.characters), "短文本")
+    }
+
+    // MARK: - 4. 重命名与删除/撤销
+
+    func testRenameAndDeleteWithUndoAndExpiration() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let sleeper = ControlledSleeper()
+
+        let session = SessionRecord(
+            id: UUID(),
+            title: "原始标题",
+            startedAt: Date(),
+            endedAt: Date(),
+            engine: .whisper
+        )
+        try await db.repository.insertSessionAsync(session)
+
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            sleeper: { try await sleeper.sleep($0) },
+            undoDeleteDuration: .seconds(5)
+        )
+        defer { vm.stopObserving() }
+
+        await waitUntil { vm.visibleSessions.count == 1 }
+
+        // 1) 重命名
+        await vm.renameSession(id: session.id, newTitle: "重命名后的会议")
+        await waitUntil { vm.visibleSessions.first?.title == "重命名后的会议" }
+        let fetchedAfterRename = try await db.repository.fetchSessionAsync(id: session.id)
+        XCTAssertEqual(fetchedAfterRename?.title, "重命名后的会议")
+
+        // 2) 删除并撤销
+        let renamedSession = vm.visibleSessions[0]
+        vm.requestDeleteSession(renamedSession)
+        await sleeper.waitUntilRecorded(count: 1)
+
+        XCTAssertTrue(vm.visibleSessions.isEmpty, "删除请求后应立即从列表移除")
+        XCTAssertEqual(vm.pendingDeletion?.session.id, session.id)
+        // 数据库此时尚未真正删除
+        let stillInDB = try await db.repository.fetchSessionAsync(id: session.id)
+        XCTAssertNotNil(stillInDB, "撤销窗口内数据库记录仍应存在")
+
+        // 撤销删除
+        vm.undoDelete()
+        XCTAssertNil(vm.pendingDeletion)
+        XCTAssertEqual(vm.visibleSessions.count, 1, "撤销后应立即恢复到列表")
+
+        // 3) 再次删除并让 5 秒超时到期
+        vm.requestDeleteSession(renamedSession)
+        await sleeper.waitUntilRecorded(count: 2)
+        await sleeper.resumeAll()
+
+        await waitUntil {
+            (try? db.repository.fetchSession(id: session.id)) == nil && vm.pendingDeletion == nil
+        }
+
+        let deletedInDB = try await db.repository.fetchSessionAsync(id: session.id)
+        XCTAssertNil(deletedInDB, "5 秒超时后应真正从数据库删除")
+    }
+
+    // MARK: - 5. 导出调用参数正确与失败原位提示
+
+    func testExportPassesExactParametersAndHandlesError() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let spyExporter = SpyHistoryExporter()
+
+        let session = SessionRecord(
+            id: UUID(),
+            title: "季度评审",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            endedAt: Date(timeIntervalSince1970: 1_700_000_300),
+            engine: .whisper
+        )
+        let seg = Segment(id: UUID(), speaker: .me, start: 1.0, end: 3.5, text: "测试导出内容", isFinal: true)
+        try await db.repository.insertSessionAsync(session)
+        try await db.repository.saveSegmentAsync(seg, forSession: session.id)
+
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            exporter: spyExporter
+        )
+        defer { vm.stopObserving() }
+
+        await waitUntil { vm.visibleSessions.count == 1 }
+        vm.selectedSessionID = session.id
+        await waitUntil { !vm.isLoadingSegments && vm.segments.count == 1 }
+
+        let options = ExportOptions(
+            showSpeaker: true,
+            meSpeakerLabel: "主持人",
+            remoteSpeakerLabel: "嘉宾",
+            showTimestamp: true,
+            mergeAdjacentSpeakerSegments: true,
+            maxCharactersPerLine: 24,
+            maxSubtitleDuration: 6.0
+        )
+        let targetURL = FileManager.default.temporaryDirectory.appendingPathComponent("test-export.srt")
+
+        await vm.exportCurrentSession(format: .srt, options: options, to: targetURL)
+
+        XCTAssertEqual(spyExporter.calls.count, 1)
+        let call = spyExporter.calls[0]
+        XCTAssertEqual(call.session.id, session.id)
+        XCTAssertEqual(call.segments, [seg])
+        XCTAssertEqual(call.format, .srt)
+        XCTAssertEqual(call.options, options)
+        XCTAssertEqual(call.destinationURL, targetURL)
+        XCTAssertNil(vm.exportErrorMessage)
+        XCTAssertNotNil(vm.exportSuccessMessage)
+
+        // 模拟导出失败：应原位提示错误
+        spyExporter.setError(NSError(domain: "ExportTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "磁盘已满"]))
+        await vm.exportCurrentSession(format: .markdown, options: options, to: targetURL)
+        XCTAssertNotNil(vm.exportErrorMessage)
+        XCTAssertTrue(vm.exportErrorMessage?.contains("磁盘已满") == true)
+    }
+
+    // MARK: - 6. AI 未启用时不显示入口；发送前必须确认
+
+    func testAIDisabledHidesEntryAndRequiresConfirmationBeforeSending() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore(
+            aiEnabled: false,
+            aiBaseURL: "https://llm.internal.example.com:8443/v1",
+            aiModel: "qwen2.5:7b",
+            cleaningMode: .llm
+        )
+        let stubProcessor = StubHistoryPostProcessor()
+        let stubCleaner = StubHistoryCleaner()
+
+        let session = SessionRecord(id: UUID(), title: "AI 测试会话", startedAt: Date(), endedAt: Date(), engine: .whisper)
+        let seg = Segment(id: UUID(), speaker: .remote, start: 0, end: 4, text: "这是一段十个字的测试内容", isFinal: true)
+        try await db.repository.insertSessionAsync(session)
+        try await db.repository.saveSegmentAsync(seg, forSession: session.id)
+
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            postProcessorFactory: { _ in stubProcessor },
+            cleanerFactory: { _, _ in stubCleaner }
+        )
+        defer { vm.stopObserving() }
+
+        await waitUntil { vm.visibleSessions.count == 1 }
+        vm.selectedSessionID = session.id
+        await waitUntil { !vm.isLoadingSegments && vm.segments.count == 1 }
+
+        // AI 未启用时
+        XCTAssertFalse(vm.isAIEnabled)
+        vm.requestSummarize()
+        vm.requestTranslate(targetLanguage: "英语")
+        vm.requestCleanTranscript()
+        XCTAssertNil(vm.pendingAIConfirmation, "AI 未启用时不应弹出确认或触发请求")
+        XCTAssertEqual(stubProcessor.summarizeCallCount, 0)
+        XCTAssertEqual(stubProcessor.translateCallCount, 0)
+        XCTAssertEqual(stubCleaner.callCount, 0)
+
+        // 开启 AI 后，必须先弹确认框，确认前 0 次调用
+        store.aiEnabled = true
+        XCTAssertTrue(vm.isAIEnabled)
+
+        vm.requestSummarize()
+        let confirm = try XCTUnwrap(vm.pendingAIConfirmation)
+        XCTAssertEqual(confirm.action, .summarize)
+        XCTAssertEqual(confirm.segmentCount, 1)
+        XCTAssertEqual(confirm.characterCount, seg.text.count)
+        XCTAssertEqual(confirm.targetHost, "llm.internal.example.com:8443")
+        XCTAssertEqual(confirm.modelName, "qwen2.5:7b")
+        XCTAssertEqual(stubProcessor.summarizeCallCount, 0, "用户确认前绝不能发起网络请求")
+
+        // 用户取消确认：仍为 0 次调用
+        vm.cancelPendingAIAction()
+        XCTAssertNil(vm.pendingAIConfirmation)
+        XCTAssertEqual(stubProcessor.summarizeCallCount, 0)
+    }
+
+    // MARK: - 7. 摘要进度、取消与写回 SessionRecord.summary
+
+    func testSummarizeProgressCancellationAndPersistence() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore(aiEnabled: true, aiBaseURL: "http://localhost:11434/v1", aiModel: "qwen2.5:7b")
+
+        let session = SessionRecord(id: UUID(), title: "架构讨论", startedAt: Date(), endedAt: Date(), engine: .whisper)
+        let seg1 = Segment(id: UUID(), speaker: .remote, start: 5.0, end: 10.0, text: "我们需要完成接口冻结", isFinal: true)
+        let seg2 = Segment(id: UUID(), speaker: .me, start: 65.0, end: 70.0, text: "我周五前提交文档", isFinal: true)
+        try await db.repository.insertSessionAsync(session)
+        try await db.repository.saveSegmentsAsync([seg1, seg2], forSession: session.id)
+
+        // A) 先测试取消路径：在分块进行到第 1/3 块时取消
+        let stubCancelProcessor = StubHistoryPostProcessor()
+        stubCancelProcessor.onSummarize = { _, _, progress in
+            progress?.yield(PostProcessingProgress(currentStep: 1, totalSteps: 3, stage: .chunkSummarizing, message: "正在生成第 1/2 块要点"))
+            // 挂起直到取消
+            try await Task.sleep(for: .seconds(30))
+            return MeetingSummary(title: "不应写入", keyPoints: [], conclusion: "", promptVersion: "v1")
+        }
+
+        let cancelVM = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            postProcessorFactory: { _ in stubCancelProcessor }
+        )
+        defer { cancelVM.stopObserving() }
+
+        await waitUntil { cancelVM.visibleSessions.count == 1 }
+        cancelVM.selectedSessionID = session.id
+        await waitUntil { !cancelVM.isLoadingSegments && cancelVM.segments.count == 2 }
+
+        cancelVM.requestSummarize()
+        cancelVM.confirmPendingAIAction()
+
+        await waitUntil {
+            if case let .running(_, current, total, _) = cancelVM.aiStatus {
+                return current == 1 && total == 3
+            }
+            return false
+        }
+
+        // 取消运行中的摘要任务
+        cancelVM.cancelRunningAIAction()
+        await waitUntil { cancelVM.aiStatus == .idle }
+        let afterCancelSession = try await db.repository.fetchSessionAsync(id: session.id)
+        XCTAssertNil(afterCancelSession?.summary, "取消后不应写回 summary")
+
+        // B) 再测试正常完成路径：进度推进并写回 SessionRecord.summary + 可点击跳转的待办
+        let stubSuccessProcessor = StubHistoryPostProcessor()
+        stubSuccessProcessor.onSummarize = { _, sess, progress in
+            progress?.yield(PostProcessingProgress(currentStep: 1, totalSteps: 2, stage: .chunkSummarizing, message: "第 1 块"))
+            progress?.yield(PostProcessingProgress(currentStep: 2, totalSteps: 2, stage: .aggregating, message: "汇总中"))
+            return MeetingSummary(
+                title: sess?.title ?? "架构讨论",
+                keyPoints: ["确定接口契约"],
+                conclusion: "按计划推进",
+                promptVersion: "v1"
+            )
+        }
+        stubSuccessProcessor.onExtractActionItems = { _, _ in
+            ActionItemResult(
+                items: [
+                    ActionItem(
+                        content: "提交接口文档",
+                        assignee: "我",
+                        dueDate: "周五",
+                        timestamp: 65.0,
+                        sourceSegmentId: seg2.id
+                    )
+                ],
+                promptVersion: "v1"
+            )
+        }
+
+        let successVM = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            postProcessorFactory: { _ in stubSuccessProcessor }
+        )
+        defer { successVM.stopObserving() }
+
+        await waitUntil { successVM.visibleSessions.count == 1 }
+        successVM.selectedSessionID = session.id
+        await waitUntil { !successVM.isLoadingSegments && successVM.segments.count == 2 }
+
+        successVM.requestSummarize()
+        successVM.confirmPendingAIAction()
+
+        await waitUntil { !successVM.aiStatus.isRunning && successVM.selectedSession?.summary != nil }
+
+        let persisted = try await db.repository.fetchSessionAsync(id: session.id)
+        XCTAssertNotNil(persisted?.summary)
+        XCTAssertTrue(persisted?.summary?.contains("确定接口契约") == true)
+        XCTAssertTrue(persisted?.summary?.contains("[01:05] 提交接口文档") == true)
+        XCTAssertEqual(successVM.actionItems.count, 1)
+
+        // 点击待办来源时间戳应跳转到对应片段
+        let item = successVM.actionItems[0]
+        successVM.jumpToSegment(id: item.sourceSegmentId, timestamp: item.timestamp)
+        XCTAssertEqual(successVM.highlightedSegmentID, seg2.id)
+        XCTAssertEqual(successVM.scrollTargetSegmentID, seg2.id)
+    }
+
+    // MARK: - 8. 翻译与清理仅并排展示，不修改数据库原始片段
+
+    func testTranslateAndCleanDoNotModifyDatabaseSegments() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore(aiEnabled: true, cleaningMode: .ruleBased)
+        let stubProcessor = StubHistoryPostProcessor()
+        let stubCleaner = StubHistoryCleaner()
+
+        let session = SessionRecord(id: UUID(), title: "双语同步", startedAt: Date(), endedAt: Date(), engine: .whisper)
+        let seg1 = Segment(id: UUID(), speaker: .me, start: 0, end: 3, text: "嗯那个我们今天有 100 个任务", isFinal: true)
+        let seg2 = Segment(id: UUID(), speaker: .remote, start: 4, end: 7, text: "API 版本是 v2", isFinal: true)
+        try await db.repository.insertSessionAsync(session)
+        try await db.repository.saveSegmentsAsync([seg1, seg2], forSession: session.id)
+
+        stubCleaner.onClean = { segs, _ in
+            TranscriptCleaningResult(
+                segments: [
+                    CleanedSegment(
+                        id: segs[0].id,
+                        speaker: segs[0].speaker,
+                        start: segs[0].start,
+                        end: segs[0].end,
+                        originalText: segs[0].text,
+                        cleanedText: "我们今天有 100 个任务。",
+                        isFallback: false,
+                        fallbackReason: nil
+                    ),
+                    CleanedSegment(
+                        id: segs[1].id,
+                        speaker: segs[1].speaker,
+                        start: segs[1].start,
+                        end: segs[1].end,
+                        originalText: segs[1].text,
+                        cleanedText: segs[1].text,
+                        isFallback: true,
+                        fallbackReason: .englishMismatch
+                    )
+                ],
+                mode: .ruleBased,
+                totalCount: 2,
+                cleanedCount: 1,
+                fallbackCount: 1
+            )
+        }
+
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            postProcessorFactory: { _ in stubProcessor },
+            cleanerFactory: { _, _ in stubCleaner }
+        )
+        defer { vm.stopObserving() }
+
+        await waitUntil { vm.visibleSessions.count == 1 }
+        vm.selectedSessionID = session.id
+        await waitUntil { !vm.isLoadingSegments && vm.segments.count == 2 }
+
+        // 翻译：需确认，结果按 ID 对应，不写库
+        vm.requestTranslate(targetLanguage: "英语")
+        XCTAssertNotNil(vm.pendingAIConfirmation)
+        vm.confirmPendingAIAction()
+        await waitUntil { vm.translationResult != nil }
+
+        XCTAssertEqual(vm.translatedBySegmentID[seg1.id]?.translatedText, "[英语] \(seg1.text)")
+        XCTAssertEqual(vm.translatedBySegmentID[seg2.id]?.translatedText, "[英语] \(seg2.text)")
+
+        // 清理（本地规则模式直接执行，回退片段标注原因）
+        vm.requestCleanTranscript()
+        await waitUntil { vm.cleaningResult != nil }
+
+        XCTAssertEqual(vm.cleanedBySegmentID[seg1.id]?.cleanedText, "我们今天有 100 个任务。")
+        XCTAssertEqual(vm.cleanedBySegmentID[seg2.id]?.isFallback, true)
+        XCTAssertEqual(vm.cleanedBySegmentID[seg2.id]?.fallbackReason, .englishMismatch)
+
+        // 验证数据库中的原始片段未被改动
+        let storedSegments = try await db.repository.fetchSegmentsAsync(forSession: session.id)
+        XCTAssertEqual(storedSegments.map(\.text), [seg1.text, seg2.text])
+    }
+
+    // MARK: - 9. 数据库打开失败状态
+
+    func testDatabaseOpenFailureShowsErrorMessage() {
+        let store = makeSettingsStore()
+        let vm = HistoryViewModel(
+            repository: nil,
+            searchService: nil,
+            settingsStore: store
+        )
+        XCTAssertNotNil(vm.databaseErrorMessage)
+        XCTAssertTrue(vm.visibleSessions.isEmpty)
+    }
+
+    // MARK: - 10. 10,000 条片段加载与搜索性能基准
+
+    func testTenThousandSegmentsLoadAndSearchPerformance() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            sleeper: { _ in },
+            searchDebounceDuration: .zero
+        )
+        defer { vm.stopObserving() }
+
+        let insertStart = ContinuousClock.now
+        await vm.insertBenchmarkSession(segmentCount: 10_000)
+        let insertElapsed = ContinuousClock.now - insertStart
+
+        await waitUntil(timeout: 5.0) { !vm.isLoadingSegments && vm.segments.count == 10_000 }
+        XCTAssertEqual(vm.segments.count, 10_000)
+
+        let searchStart = ContinuousClock.now
+        vm.searchQuery = "会议纪要"
+        await waitUntil(timeout: 5.0) { !vm.isSearching && !vm.searchGroups.isEmpty }
+        let searchElapsed = ContinuousClock.now - searchStart
+
+        XCTAssertFalse(vm.searchGroups.isEmpty)
+        XCTAssertGreaterThan(vm.searchGroups[0].hits.count, 0)
+
+        // 记录性能数据到测试日志
+        print("[F-4 Benchmark] 10,000 segments insert+load: \(insertElapsed), FTS search '会议纪要': \(searchElapsed)")
+    }
+}

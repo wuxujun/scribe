@@ -35,6 +35,8 @@ public struct PermissionsGuideView: View {
             // 全部授权成功状态横幅
             if viewModel.isAllGranted {
                 allGrantedBanner
+            } else if viewModel.showsRestartHint {
+                restartHintBanner
             }
 
             Divider()
@@ -275,27 +277,7 @@ public struct PermissionsGuideView: View {
 
     private var footerSection: some View {
         VStack(spacing: 10) {
-            if !viewModel.isAllGranted {
-                HStack(spacing: 4) {
-                    Image(systemName: "info.circle")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Text(NSLocalizedString("提示：在 macOS 系统设置中授权屏幕录制后，系统可能需要重启应用才能完全生效。", comment: ""))
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                }
-            }
-
             HStack {
-                Button(action: {
-                    viewModel.restartApp()
-                }) {
-                    Label(NSLocalizedString("重新启动 Scribe", comment: ""), systemImage: "arrow.clockwise.circle")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
                 Button(action: {
                     viewModel.refresh()
                 }) {
@@ -332,6 +314,59 @@ public struct PermissionsGuideView: View {
                     .foregroundColor(.secondary)
                 }
             }
+
+            if viewModel.showsAdHocSigningHint {
+                adHocSigningHint
+            }
+        }
+    }
+
+    // MARK: - 重启提示（F-3）
+
+    private var restartHintBanner: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .foregroundColor(.orange)
+                .font(.title3)
+
+            Text(NSLocalizedString("在系统设置中开启后，需要重新启动 Scribe 才能生效", comment: ""))
+                .font(.caption.bold())
+                .foregroundColor(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer()
+
+            Button(action: {
+                Task { await viewModel.restartApp() }
+            }) {
+                Text(NSLocalizedString("重新启动 Scribe", comment: ""))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(viewModel.isRestarting)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.orange.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.orange.opacity(0.3), lineWidth: 1)
+        )
+    }
+
+    // MARK: - ad-hoc 签名开发提示（仅 Debug，KI-3）
+
+    private var adHocSigningHint: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "hammer")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text(NSLocalizedString("当前为 ad-hoc 签名，每次重新构建都需要重新授权，见 App/README.md", comment: ""))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Spacer()
         }
     }
 }
@@ -357,5 +392,13 @@ public struct PermissionsGuideView: View {
 #Preview("权限引导 - 全部已授权") {
     let mock = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
     PermissionsGuideView(viewModel: PermissionsGuideViewModel(checker: mock))
+}
+
+#Preview("权限引导 - 授权后需重启") {
+    let mock = MockPermissionChecker(screenRecording: .notDetermined, microphone: .granted)
+    let viewModel = PermissionsGuideViewModel(checker: mock, adHocSigningInspector: { true })
+    viewModel.openSystemSettings(for: .screenRecording)
+    viewModel.handleAppDidBecomeActive()
+    return PermissionsGuideView(viewModel: viewModel)
 }
 #endif

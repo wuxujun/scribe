@@ -107,19 +107,14 @@ final class PermissionsGuideViewModelTests: XCTestCase {
         XCTAssertEqual(mock.openedSettingsKinds, [.screenRecording, .microphone])
     }
 
-    /// 验证自定义重启回调触发。
-    func testRestartAppCallback() {
+    /// 验证重新启动调用注入的 relauncher（无活动会话时不需确认）。
+    func testRestartAppCallsRelauncher() async {
         let mock = MockPermissionChecker()
-        var restartCalled = false
-        let vm = PermissionsGuideViewModel(
-            checker: mock,
-            onRestartApp: {
-                restartCalled = true
-            }
-        )
+        let relauncher = SpyRelauncher()
+        let vm = PermissionsGuideViewModel(checker: mock, relauncher: relauncher)
 
-        vm.restartApp()
-        XCTAssertTrue(restartCalled)
+        await vm.restartApp()
+        XCTAssertEqual(relauncher.relaunchCount, 1)
     }
 
     /// 验证关闭回调触发。

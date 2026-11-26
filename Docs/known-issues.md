@@ -1,0 +1,23 @@
+# 已知问题
+
+> 维护者:Agent-0。来源:单元测试与代码审查之外的实测发现、AGENTS.md 第 8 / 9 节的实测结论。
+> 状态:待修 / 修复中 / 已修复 / 不修(说明原因)。
+
+| ID | 发现日期 | 模块 | 现象 | 复现 | 状态 | 负责 |
+|---|---|---|---|---|---|---|
+| KI-1 | 2026-11-25 | ScribeASR(B-2) | Whisper 相邻窗口重复输出:「然后我们主相去」之后又出「我们主相确认」 | `/tmp/long.wav`(9.4 s 合成中文),`swift run ASRDemo /tmp/long.wav --whisper-only` | 修复中(见 agent-prompts.md「B-2 后续」) | Agent-B |
+| KI-2 | 2026-11-25 | ScribeAI(E-3) | 本地清理规则把含「谁 / 怎么 / 什么时候」的陈述句补成问号 | 代码审查 | 待修(功能默认关闭,见「E-3 后续」) | Agent-E |
+| KI-3 | 2026-11-25 | App 签名(F-1 / G-1) | 系统设置中已开启屏幕录制,引导窗口仍显示「未授权」 | M1 手测 T-3;`codesign -dv` 显示 `Signature=adhoc`、`TeamIdentifier=not set` | 原因已确认:ad-hoc 签名的 App 由 cdhash 识别,每次重新构建 cdhash 变化,系统把它当成新 App,原授权失效。修复中:见 agent-prompts.md「F-0」 | Agent-F |
+| KI-5 | 2026-11-25 | ScribeASR(AppleSpeechTranscriber) | Apple 语音引擎:语速稍快时识别差 / 有时没有文字输出 | 用户实测(macOS 26);日志:18:28:08 起每 2 秒一条 `AnalyzerInput buffer dropped due to backpressure`(日志限频,实际为持续丢弃)持续约 77 秒,随后 `Remote track stopped` | 已修复(Agent-B:AnalyzerTimeline + TaskGroup 协调 + 自动重建;2026-11-25 Release 手测 3 次录制无 backpressure、无 track stopped) | Agent-B |
+| KI-6 | 2026-11-25 | App(F-2)+ ScribeStorage(D-2) | 第二次及之后的录制,final 片段全部不落盘:日志反复出现「Attempted to record segment after session has ended. Ignored.」 | 同一次启动 App 内录制两次以上;第二次起的片段在数据库中缺失 | 已修复(2026-11-25 手测:同一次启动连续 3 次录制,片段数 12 / 11 / 6,日志无异常) | Agent-0 |
+| KI-7 | 2026-11-25 | ScribeASR(WhisperEngine) | Whisper 中间推理单次耗时 1.0–2.1 s,超过 1.0 s 间隔后被自动关闭,之后只在整窗结束时出字(用户感受:又慢又少) | Release 构建,Whisper 引擎,App 内录制 | 待 0-4 评测时统一处理:按实测耗时自适应间隔,而非一次超时就永久关闭 | Agent-B |
+| KI-8 | 2026-11-25 | App(测试隔离) | App 单元测试在真实进程中写入真实数据库(产生空会话)、注册真实全局快捷键(OSStatus -9878 冲突) | 运行 xcodebuild test 后数据库出现 0 片段会话 | 待修:测试环境下使用内存数据库、不注册真实快捷键、不读写真实设置与 Keychain | Agent-F |
+## 待实测项(AGENTS.md 第 8 / 9 节)
+
+| 项 | 结论 | 来源 |
+|---|---|---|
+| 受保护流媒体(DRM)是否被静音 | 未实测 | §8-6 |
+| 重签名后屏幕录制授权是否失效 | ad-hoc 签名:每次重新构建都会失效(KI-3,已实测);固定签名身份下待验证 | §9 |
+| 屏幕录制授权后是否需要重启 App 才生效 | 未实测(M1 手测 T-3) | F-3 |
+| SpeechAnalyzer 中文准确率、热词支持 | 未实测(等 0-4 素材) | §9 |
+| 各会议软件的 remote 采集 | 未实测(M1 手测 T-14) | §8-2 |

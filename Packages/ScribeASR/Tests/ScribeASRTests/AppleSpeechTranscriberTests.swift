@@ -199,7 +199,11 @@ final class AppleSpeechTranscriberTests: XCTestCase {
         let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .appleSpeech, speaker: .me)
         let mockRunner = MockAppleSpeechRunner()
         mockRunner.shouldFailRun = true
-        let transcriber = AppleSpeechTranscriber(config: config, runner: mockRunner)
+        let transcriber = AppleSpeechTranscriber(
+            config: config,
+            runner: mockRunner,
+            recoveryOptions: AppleSpeechRecoveryOptions(maxRebuildRetries: 0, retryDelays: [])
+        )
 
         try await transcriber.start(sessionOrigin: 100)
 
@@ -311,6 +315,366 @@ final class AppleSpeechTranscriberTests: XCTestCase {
 
     func testLiveAppleSpeechTranscriberSkipInCI() throws {
         throw XCTSkip("Skipping live AppleSpeech system recognition test in CI (requires user speech recognition entitlement)")
+    }
+
+    // MARK: - KI-5 失败立即可见、自动重建与重试耗尽测试
+
+    /// 替身运行器：按运行次数执行自定义行为，记录每次 run 收到的 buffer hostTime 列表。
+    @available(macOS 26.0, *)
+    private final class ScriptedAppleSpeechRunner: AppleSpeechRunnerProtocol, @unchecked Sendable {
+        typealias RunHandler = @Sendable (
+            _ attempt: Int,
+            _ config: ASRConfig,
+            _ bufferStream: AsyncStream<TimedBuffer>,
+            _ recordBuffer: @Sendable (UInt64) -> Void,
+            _ segmentSink: @Sendable @escaping (Segment) -> Void
+        ) async throws -> Void
+
+        private let lock = NSLock()
+        private var _runCount = 0
+        private var _buffersPerAttempt: [[UInt64]] = []
+        private let handler: RunHandler
+
+        var runCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _runCount
+        }
+
+        var buffersPerAttempt: [[UInt64]] {
+            lock.lock()
+            defer { lock.unlock() }
+            return _buffersPerAttempt
+        }
+
+        init(handler: @escaping RunHandler) {
+            self.handler = handler
+        }
+
+        func isLocaleSupported(_ locale: Locale) async -> Bool { true }
+        func downloadAssetsIfNeeded(for locale: Locale) async throws {}
+        func bestAvailableAudioFormat(for locale: Locale) async -> AVAudioFormat? {
+            AudioConverter.standard16kMonoFloat32
+        }
+
+        private func recordBuffer(attempt: Int, hostTime: UInt64) {
+            lock.lock()
+            defer { lock.unlock() }
+            while _buffersPerAttempt.count < attempt {
+                _buffersPerAttempt.append([])
+            }
+            _buffersPerAttempt[attempt - 1].append(hostTime)
+        }
+
+        func run(
+            config: ASRConfig,
+            sessionOrigin: UInt64,
+            timeConverter: TimeConverter,
+            bufferStream: AsyncStream<TimedBuffer>,
+            segmentSink: @Sendable @escaping (Segment) -> Void
+        ) async throws {
+            let attempt: Int = {
+                lock.lock()
+                defer { lock.unlock() }
+                _runCount += 1
+                _buffersPerAttempt.append([])
+                return _runCount
+            }()
+            try await handler(
+                attempt,
+                config,
+                bufferStream,
+                { [weak self] hostTime in self?.recordBuffer(attempt: attempt, hostTime: hostTime) },
+                segmentSink
+            )
+        }
+
+        func finalizeAndFinishThroughEndOfInput() async throws {}
+    }
+
+    /// KI-5 验收：分析器中途失败 → 失败 run 的输入流立即停止写入 → 自动重建并继续输出，且重建后绝不复用旧 segment id。
+    func testMidStreamFailureImmediatelyStopsFailedRunRebuildsAndNeverReusesSegmentIds() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        let reusedId = UUID()
+        let firstRunFailedSignal = AsyncStream<Void>.makeStream()
+        let secondRunStartedSignal = AsyncStream<Void>.makeStream()
+
+        let scriptedRunner = ScriptedAppleSpeechRunner { attempt, config, bufferStream, recordBuffer, segmentSink in
+            if attempt == 1 {
+                // 消费 1 个 buffer 后产出一条片段并模拟分析器运行期失败
+                for await buf in bufferStream {
+                    recordBuffer(buf.hostTime)
+                    segmentSink(Segment(
+                        id: reusedId,
+                        speaker: config.speaker,
+                        start: 0.0,
+                        end: 0.5,
+                        text: "失败前片段",
+                        isFinal: true
+                    ))
+                    firstRunFailedSignal.continuation.yield(())
+                    throw ScribeError.underlying("Simulated SpeechAnalyzer mid-stream failure")
+                }
+            } else {
+                secondRunStartedSignal.continuation.yield(())
+                // 即使 runner 试图复用旧 reusedId，AppleSpeechTranscriber 也必须映射为全新 UUID
+                for await buf in bufferStream {
+                    recordBuffer(buf.hostTime)
+                    segmentSink(Segment(
+                        id: reusedId,
+                        speaker: config.speaker,
+                        start: 1.0,
+                        end: 1.5,
+                        text: "重建后片段-\(buf.hostTime)",
+                        isFinal: true
+                    ))
+                }
+            }
+        }
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .appleSpeech, speaker: .remote)
+        let recovery = AppleSpeechRecoveryOptions(
+            maxRebuildRetries: 3,
+            retryDelays: [0.08, 0.15, 0.3],
+            reanchorThreshold: 0.2
+        )
+        let transcriber = AppleSpeechTranscriber(
+            config: config,
+            runner: scriptedRunner,
+            bufferLimit: 100,
+            recoveryOptions: recovery
+        )
+
+        try await transcriber.start(sessionOrigin: 1000)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in transcriber.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        let buffer = makeDummyBuffer()
+        // 送入第 1 个 buffer，触发 attempt 1 失败
+        transcriber.feed(TimedBuffer(buffer: buffer, hostTime: 1001))
+
+        var failedIter = firstRunFailedSignal.stream.makeAsyncIterator()
+        _ = await failedIter.next()
+
+        // 在重建退避窗口内继续喂入音频：应被缓冲并在重建后送入 attempt 2（而非写入已失败的 attempt 1）
+        try await Task.sleep(nanoseconds: 20_000_000)
+        transcriber.feed(TimedBuffer(buffer: buffer, hostTime: 1002))
+        transcriber.feed(TimedBuffer(buffer: buffer, hostTime: 1003))
+
+        var secondIter = secondRunStartedSignal.stream.makeAsyncIterator()
+        _ = await secondIter.next()
+
+        // 重建完成后继续喂入音频
+        transcriber.feed(TimedBuffer(buffer: buffer, hostTime: 1004))
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await transcriber.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertEqual(scriptedRunner.runCount, 2, "应自动重建 1 次，共运行 2 次")
+        XCTAssertEqual(transcriber.rebuildCount, 1)
+
+        // 验证 attempt 1 在失败后立即停止接收输入，仅消费了 1001
+        XCTAssertEqual(scriptedRunner.buffersPerAttempt[0], [1001])
+        // 验证退避期间缓冲的 1002、1003 以及恢复后的 1004 全部按序送入 attempt 2
+        XCTAssertEqual(scriptedRunner.buffersPerAttempt[1], [1002, 1003, 1004])
+
+        // 验证重建后继续产出片段且绝不复用旧 id
+        XCTAssertEqual(segments.count, 4)
+        XCTAssertEqual(segments[0].text, "失败前片段")
+        let preRebuildId = segments[0].id
+        for seg in segments.dropFirst() {
+            XCTAssertNotEqual(seg.id, preRebuildId, "重建后产出的 segment id 绝不能复用旧 id")
+        }
+    }
+
+    /// KI-5 验收：重建退避期间缓冲超出上限时，按策略丢弃最旧的并保留最新音频。
+    func testRebuildBufferOverflowDropsOldestAndDeliversNewest() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        let firstRunFailed = AsyncStream<Void>.makeStream()
+        let secondRunStarted = AsyncStream<Void>.makeStream()
+
+        let scriptedRunner = ScriptedAppleSpeechRunner { attempt, _, bufferStream, recordBuffer, _ in
+            if attempt == 1 {
+                for await buf in bufferStream {
+                    recordBuffer(buf.hostTime)
+                    firstRunFailed.continuation.yield(())
+                    throw ScribeError.underlying("Transient failure")
+                }
+            } else {
+                secondRunStarted.continuation.yield(())
+                for await buf in bufferStream {
+                    recordBuffer(buf.hostTime)
+                }
+            }
+        }
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .appleSpeech, speaker: .me)
+        let recovery = AppleSpeechRecoveryOptions(
+            maxRebuildRetries: 2,
+            retryDelays: [0.12, 0.2],
+            reanchorThreshold: 0.2
+        )
+        let transcriber = AppleSpeechTranscriber(
+            config: config,
+            runner: scriptedRunner,
+            bufferLimit: 3,
+            recoveryOptions: recovery
+        )
+
+        try await transcriber.start(sessionOrigin: 100)
+        let collectTask = Task {
+            for try await _ in transcriber.segments {}
+        }
+
+        let buffer = makeDummyBuffer()
+        transcriber.feed(TimedBuffer(buffer: buffer, hostTime: 100))
+
+        var failedIter = firstRunFailed.stream.makeAsyncIterator()
+        _ = await failedIter.next()
+        try await Task.sleep(nanoseconds: 25_000_000)
+
+        // 重建退避期间喂入 5 个 buffer，bufferLimit = 3，应丢弃最旧的 201、202，保留 203、204、205
+        for t: UInt64 in [201, 202, 203, 204, 205] {
+            transcriber.feed(TimedBuffer(buffer: buffer, hostTime: t))
+        }
+
+        var secondIter = secondRunStarted.stream.makeAsyncIterator()
+        _ = await secondIter.next()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await transcriber.finish()
+        try await collectTask.value
+
+        XCTAssertEqual(scriptedRunner.runCount, 2)
+        XCTAssertEqual(scriptedRunner.buffersPerAttempt[1], [203, 204, 205])
+        XCTAssertGreaterThanOrEqual(transcriber.droppedBufferCount, 2)
+    }
+
+    /// KI-5 验收：连续失败耗尽重试（3 次重试均失败）→ segments 以 ScribeError 结束，保留错误原因，消费者不挂起。
+    func testConsecutiveFailuresExhaustRetriesAndTerminateSegmentsWithError() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        let scriptedRunner = ScriptedAppleSpeechRunner { attempt, _, _, _, _ in
+            throw ScribeError.underlying("Persistent analyzer failure #\(attempt)")
+        }
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .appleSpeech, speaker: .remote)
+        let recovery = AppleSpeechRecoveryOptions(
+            maxRebuildRetries: 3,
+            retryDelays: [0.01, 0.02, 0.03],
+            reanchorThreshold: 0.2
+        )
+        let transcriber = AppleSpeechTranscriber(
+            config: config,
+            runner: scriptedRunner,
+            recoveryOptions: recovery
+        )
+
+        try await transcriber.start(sessionOrigin: 100)
+
+        let collectTask = Task { () -> Error? in
+            do {
+                for try await _ in transcriber.segments {}
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        let caughtError = await collectTask.value
+        XCTAssertEqual(scriptedRunner.runCount, 4, "首次运行 + 3 次重试 = 共 4 次运行")
+        XCTAssertEqual(transcriber.rebuildCount, 3, "应精确记录 3 次重建尝试")
+
+        guard let scribeError = caughtError as? ScribeError else {
+            XCTFail("期望捕获 ScribeError，实际得到: \(String(describing: caughtError))")
+            return
+        }
+        if case .underlying(let message) = scribeError {
+            XCTAssertTrue(message.contains("Persistent analyzer failure #4"), "应保留最后一次失败原因: \(message)")
+        } else {
+            XCTFail("期望 underlying 错误，实际得到: \(scribeError)")
+        }
+
+        // 重试耗尽后，后续 feed 应被丢弃且 finish 立即返回不挂起
+        let droppedBefore = transcriber.droppedBufferCount
+        transcriber.feed(TimedBuffer(buffer: makeDummyBuffer(), hostTime: 200))
+        XCTAssertEqual(transcriber.droppedBufferCount, droppedBefore + 1)
+        await transcriber.finish()
+    }
+
+    /// 验证 DropSummaryTracker 按 2 秒窗口正确汇总丢弃条数与对应音频时长。
+    func testDropSummaryTrackerAggregatesCountAndAudioDuration() {
+        let converter = TimeConverter(numer: 1, denom: 1) // 1 tick = 1 ns
+        var tracker = DropSummaryTracker(logIntervalSeconds: 2.0)
+        let buf20ms = makeDummyBuffer(sampleRate: 16_000, frames: 320) // 0.02s
+
+        // 第 1 次丢弃立即触发首条汇总
+        let s1 = tracker.recordDrop(buffer: buf20ms, now: 1_000_000_000, timeConverter: converter)
+        XCTAssertNotNil(s1)
+        XCTAssertEqual(s1?.windowCount, 1)
+        XCTAssertEqual(s1?.windowDurationSeconds ?? 0, 0.02, accuracy: 1e-6)
+
+        // 2 秒内连续丢弃 9 次，不刷日志但持续累加
+        for i in 1...9 {
+            let s = tracker.recordDrop(
+                buffer: buf20ms,
+                now: 1_000_000_000 + UInt64(i) * 100_000_000,
+                timeConverter: converter
+            )
+            XCTAssertNil(s)
+        }
+
+        // 到达 2.0 秒后，汇总输出 10 条（0.20s 音频）
+        let s2 = tracker.recordDrop(buffer: buf20ms, now: 3_000_000_000, timeConverter: converter)
+        XCTAssertNotNil(s2)
+        XCTAssertEqual(s2?.windowCount, 10)
+        XCTAssertEqual(s2?.windowDurationSeconds ?? 0, 0.20, accuracy: 1e-6)
+        XCTAssertEqual(s2?.totalCount, 11)
+        XCTAssertEqual(s2?.totalDurationSeconds ?? 0, 0.22, accuracy: 1e-6)
+    }
+
+    /// 性能核查：测量单路 AudioConverter + AnalyzerTimeline 处理吞吐（buffers/sec 与 RTF）。
+    func testAudioConverterAndTimelinePerformanceThroughput() throws {
+        let int16Format = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        )!
+        let converter = AudioConverter(targetFormat: int16Format)
+        var timeline = AnalyzerTimeline(reanchorThreshold: 0.2)
+        let inputBuffer = makeDummyBuffer(sampleRate: 16_000, frames: 320) // 20 ms
+
+        let iterations = 5_000 // 模拟 100 秒音频（50 buffers/sec）
+        let start = CFAbsoluteTimeGetCurrent()
+        for i in 0..<iterations {
+            let converted = try converter.convert(buffer: inputBuffer)
+            _ = timeline.advance(
+                observedStartSeconds: Double(i) * 0.02,
+                frameCount: Int(converted.frameLength),
+                sampleRate: converted.format.sampleRate
+            )
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        let audioSeconds = Double(iterations) * 0.02
+        let rtf = elapsed / audioSeconds
+        let buffersPerSec = Double(iterations) / max(elapsed, 1e-9)
+
+        print(String(format: "[Perf] 16k Float32->Int16 + AnalyzerTimeline: %.0f buffers/sec, RTF=%.6f (%.3fs for %.0fs audio)", buffersPerSec, rtf, elapsed, audioSeconds))
+        XCTAssertLessThan(rtf, 0.1, "单路音频转换与时间轴计算 RTF 应远小于 0.1")
     }
 }
 #endif

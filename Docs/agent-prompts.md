@@ -877,3 +877,310 @@ E-3 已验收。LocalDisfluencyCleaner.completeSentencePunctuation 的疑问句�
 3. 新增不少于 8 组反例测试(上面 4 句 + 自行补充),以及原有疑问句样例仍补「？」。
 验收:swift test 通过;CleaningSampleDatasetTests 不回退。
 ```
+
+---
+
+## B-2 后续 · Agent-B · 跨窗口重复修复(2026-11-25)
+
+```
+你是 Scribe 项目的 Agent-B。范围:只修改 Packages/ScribeASR/。
+实测(9.4 s 合成中文,openai_whisper-tiny,swift run ASRDemo /tmp/long.wav --whisper-only):
+  [7.44s - 9.04s] (final: Y) 然后我们主相去
+  [9.04s - 9.40s] (final: Y) 我们主相确认
+「我们主相」在相邻窗口中重复输出;前一窗口末尾的「去」是被截断的词的错误识别。
+原因:重叠区在两个窗口中的识别结果不同,TextOverlapDeduplicator 的精确前后缀匹配失效;
+而重叠区的识别结果不同正是常态,不能依赖逐字一致。
+
+修改(按优先级):
+1. 窗口末尾不定稿:每个窗口只把 end ≤ 窗口结束 − overlapDuration 的片段输出为 final;
+   落在尾部重叠区内的内容不定稿,留给下一个窗口(下一窗口从该位置起识别,并沿用同一 id 继续输出 volatile)。
+   会话结束(finish)时最后一个窗口整窗定稿。
+2. 时间戳裁剪:若 WhisperKit 1.1.x 支持词级时间戳(DecodingOptions 中的 wordTimestamps,字段名以源码为准),
+   下一窗口中 start < 上一个已定稿 final 的 end 的词直接丢弃;不支持或耗时不可接受时说明并跳过此条。
+3. 文本兜底改为模糊对齐:在上一 final 的尾部(最多 N 个字符)与新片段的头部之间找最佳重叠,
+   允许少量替换(例如每 4 个字允许 1 处不同,或归一化后编辑距离比例 ≤ 0.25),只裁掉对齐成功的部分;
+   对齐长度 < 2 个字时不裁剪。阈值可配置,标注「待实测」。
+
+验收:
+- 新增测试复现上面的实测序列(替身后端按窗口返回「然后我们主相去」/「我们主相确认」),输出中「我们主相」只出现一次;
+- 重叠区识别不同(同音字替换、末字截断、多一个字 / 少一个字)各一组测试;
+- 不误删:相邻窗口内容确实不同(无重叠)时不裁剪;
+- 第 1 条:尾部重叠区内容不会出现在本窗口的 final 中,会出现在下一窗口;finish 时最后一窗整窗定稿;
+- B-3 的 id 稳定性测试仍通过;全部既有测试通过;
+- 实测:用同一段 /tmp/long.wav 重跑 ASRDemo,附输出,无重复片段。
+回复:变更文件、采用了哪几条及原因、验证结果、已知限制。
+```
+
+---
+
+# 第四批任务 · Agent-F · M2 界面(2026-11-25)
+
+> 顺序:F-0 → F-5 → F-4 → F-6(F-0 修复 KI-3,影响手测,优先)(F-4 的摘要与清理入口、F-6 的快捷键都需要 F-5 的设置项)。
+> 只修改 App/;工程改动只改 App/project.yml 后重新生成。每段末尾仍附「所有 Agent 通用补充」。
+> 与 Agent-B 的「B-2 后续」并行,互不影响;M1 手测(Docs/m1-manual-test.md)中发现的 App 问题会另行派发。
+
+## F-0 · Agent-F · 开发期固定签名 + 授权后重启提示(插在 F-5 之前,2026-11-25)
+
+```
+你是 Scribe 项目的 Agent-F。本任务优先于 F-5。
+先阅读 Docs/known-issues.md(KI-3)、Packages/ScribeCapture/README.md(权限部分)。
+任务:修复 KI-3,并补全 F-3 的「授权后需重启」提示
+范围:只修改 App/ 与仓库根 .gitignore(仅追加一行)。工程改动只改 App/project.yml 后重新生成。
+
+背景(已实测):`codesign -dv` 显示 Signature=adhoc、TeamIdentifier=not set。
+ad-hoc 签名的 App 由 cdhash 识别,每次重新构建 cdhash 变化,系统把它当成新 App,
+屏幕录制授权失效(系统设置里显示已开启,CGPreflightScreenCaptureAccess 仍返回未授权)。
+
+输出:
+1. 本地签名配置(不提交个人信息):
+   - 新增 App/Signing.xcconfig(提交):默认 CODE_SIGN_IDENTITY = - 、CODE_SIGN_STYLE = Manual、
+     DEVELOPMENT_TEAM 为空;末尾 #include? "Signing.local.xcconfig"(可选包含,文件不存在不报错;
+     语法以 Xcode 文档为准)。
+   - 新增 App/Signing.local.xcconfig.example(提交):示例两种写法——
+     A. Apple Development:CODE_SIGN_IDENTITY = Apple Development、CODE_SIGN_STYLE = Automatic、
+        DEVELOPMENT_TEAM = <你的 Team ID>;
+     B. 自签名证书:CODE_SIGN_IDENTITY = Scribe Dev、CODE_SIGN_STYLE = Manual。
+   - .gitignore 追加 App/Signing.local.xcconfig。
+   - project.yml:Scribe 与 ScribeTests 两个 target 的 Debug / Release 都使用 Signing.xcconfig
+     (configFiles),删除 settings 中写死的 CODE_SIGN_IDENTITY / CODE_SIGN_STYLE。
+   - CI 没有本地文件时仍以 ad-hoc 构建;CI 中的 CODE_SIGNING_ALLOWED=NO 保持不变。
+   - App/README.md(新增):开发期签名的设置步骤(两种方案各几步)、为什么需要固定签名、
+     改签名后需要 tccutil reset ScreenCapture com.scribe.app 并重新授权一次。
+2. F-3 引导窗口补全:
+   - 屏幕录制在系统设置中开启后,运行中的进程通常仍检测为未授权。引导窗口在用户点击过
+     「请求授权」或「打开系统设置」之后,如果 App 重新回到前台而状态仍为未授权,
+     显示说明「在系统设置中开启后,需要重新启动 Scribe 才能生效」和「重新启动 Scribe」按钮。
+   - 重新启动:启动自身的新实例后退出当前进程(例如用 NSWorkspace.openApplication 配合
+     createsNewApplicationInstance,或 /usr/bin/open -n 当前 bundle 路径;以 Apple 文档为准),
+     录制中时先确认并正常停止会话(走 AppModel 现有的 stop 路径,保证 D-2 落盘)。
+   - 若检测到签名为 ad-hoc(可用 SecCodeCopySigningInformation 读取,失败时忽略),
+     在 Debug 构建的引导窗口底部显示一行开发提示:「当前为 ad-hoc 签名,每次重新构建都需要重新授权,
+     见 App/README.md」。Release 构建不显示。
+   - 文案放 String Catalog。
+
+验收:
+- 单元测试:引导视图模型在「已请求过授权 + 回到前台 + 仍未授权」时给出重启提示;未请求过时不提示;
+  录制中点击重启会先调用 stop(注入替身,不真正重启进程);ad-hoc 提示只在 DEBUG 编译条件下出现。
+- 没有 Signing.local.xcconfig 时:xcodebuild Debug / Release build 成功,test 通过(与 CI 一致)。
+- 有 Signing.local.xcconfig 时(由项目负责人手测):codesign -dv 显示非 adhoc 的 Authority;
+  授权一次后重新构建并启动,屏幕录制仍为已授权。
+- python3 .github/scripts/check_testing_deps.py . 通过。
+回复:变更文件、验证结果、已知限制。不要把任何 Team ID、证书名以外的个人信息写进提交的文件。
+```
+
+## F-5 · Agent-F · 设置页
+
+```
+你是 Scribe 项目的 Agent-F。
+先阅读 Scribe-Agent分工文档.md 4.7 节、Docs/ARCHITECTURE.md(B-1、B-4、C-2、C-3、D-1、E-1、E-3 验收记录)。
+任务:F-5 设置页
+范围:只修改 App/。
+
+输出:
+1. SettingsStore(@Observable,@MainActor):所有设置的唯一入口,持久化到 ScribeStorage 的 settings 表
+   (D-1 已提供 settingValue / setSettingValue,写入不在主线程);值类型安全(Codable 编码为字符串),
+   提供默认值与迁移说明(新增 key 不影响旧库)。F-2 里存在 UserDefaults 的字幕窗设置迁移到这里,
+   或说明保留 UserDefaults 的理由(窗口位置这类纯界面状态可以保留)。
+2. 设置窗口(SwiftUI Settings 场景),分页:
+   - 转写:引擎(自动 / Whisper / AppleSpeech,AppleSpeech 只在 macOS 26 可选;显示 ASRFactory 的
+     最近一次 decision 与回退原因);Whisper 模型名;中间推理开关(B-3 enableInterimResults);
+     简繁统一开关(B-4);语言(先只提供 zh-CN,结构上允许扩展)。
+   - 音频:麦克风设备选择(AVCaptureDevice 列表,对应 ScreenCaptureKitCapture.Configuration.microphoneDeviceID;
+     设备拔出时回退系统默认并提示);串音去重开关与相似度阈值(C-3,标注「高级」);
+     「我在戴耳机」快捷开关(关闭串音去重)。
+   - 字幕:我 / 对方颜色、字号、透明度、保留条数(F-2 的配置项接入)。
+   - AI(默认关闭):启用开关、base URL、model、API key、文本清理模式(关闭 / 本地规则 / LLM);
+     API key 存 Keychain(Security 框架,kSecClassGenericPassword,service 用 bundle id),
+     不写入 settings 表、不进日志;开启前显示说明「开启后文字会发送到你配置的服务,音频不会上传」;
+     提供「测试连接」(E-1 complete 一条极短消息),结果显示在原位。
+   - 存储:数据库位置(只读显示 + 在 Finder 中显示);保存天数(先只存设置,清理逻辑留给后续任务,
+     界面标注「即将支持」不要做假按钮——如未实现则不显示该项)。
+   - 快捷键:先只占位结构,F-6 实现。
+3. 生效时机:引擎、模型、麦克风等在下一次开始录制时生效(录制中修改时提示);字幕样式立即生效。
+4. project.yml 增加 ScribeAI 依赖(AI 页需要)。
+
+验收:
+- 单元测试:SettingsStore 读写、默认值、类型错误的旧值回退默认;API key 只进 Keychain(用可注入的
+  KeychainStoring 替身验证 settings 表中不含 key);AppleSpeech 在 macOS 15 不可选(注入系统版本);
+  修改后下一次 SessionManager 工厂取到新配置。
+- xcodebuild Debug / Release build 成功,test 通过;依赖检查通过。
+- 手测:设置重启后保留;切换麦克风后新会话使用新设备;AI 测试连接成功与失败两种结果显示。
+回复:变更文件、验证结果、已知限制。缺少接口时提出变更请求。
+```
+
+## F-4 · Agent-F · 历史、搜索、详情(含摘要 / 清理 / 导出入口)
+
+```
+你是 Scribe 项目的 Agent-F。F-5 验收后开始。
+先阅读 Docs/ARCHITECTURE.md(D-2、D-3、D-4、E-2、E-3 验收记录),以及 ScribeStorage 中 SearchService、
+导出入口、ScribeRepository,ScribeAI 中 MeetingPostProcessor、TranscriptCleaner 的文档注释。
+任务:F-4 历史列表、搜索、会话详情
+范围:只修改 App/。
+
+输出:
+1. 主窗口(从菜单栏「历史」打开,普通窗口,NavigationSplitView):
+   - 左栏:会话列表(observeSessionsStream,按开始时间倒序;标题、日期、时长、引擎);
+     未正常结束的会话(endedAt == nil)标记「未完成」(D-5 恢复逻辑之后再做,这里只显示);
+     重命名、删除(删除可撤销:先从列表移除,5 秒内可撤销,超时再真正删除)。
+   - 搜索框:300 ms 防抖调用 SearchService;结果按会话分组,显示命中片段与高亮(D-3 返回的范围,
+     注意 UTF-16 偏移与 SwiftUI AttributedString 的转换);点击结果打开对应会话并滚动到该片段。
+   - 右栏:会话详情,片段列表(我 / 对方颜色与字幕设置一致,显示时间戳);点击时间戳高亮该片段
+     (D-6 保存音频之前不做播放,不要做假的播放按钮)。
+2. 性能:1 万条片段的会话滚动流畅(LazyVStack / List,按需加载;给出实测或 Instruments 说明)。
+3. 导出:详情页工具栏「导出」→ 选择格式与选项(D-4 的 ExportOptions)→ NSSavePanel 保存;
+   导出在后台执行,失败原位提示。
+4. 摘要与清理(只在 F-5 中启用 AI 后显示):
+   - 「生成摘要」:调用 MeetingPostProcessor.summarize,显示进度(第 n / m 块)、可取消;
+     完成后写回 SessionRecord.summary(Repository.saveSession),详情页顶部展示摘要与待办,
+     待办的来源时间戳可点击跳转到对应片段;
+   - 「翻译」:选择目标语言,结果按片段 id 并排显示,不写库(先只做展示);
+   - 「清理文本」:按 F-5 的清理模式调用 TranscriptCleaner,并排显示原文与清理结果,
+     回退的片段标注原因;不修改数据库中的原始片段。
+   - 发送前确认对话框:说明将发送的文字范围与目标服务(base URL 的 host),用户确认后才发送。
+5. 空状态与错误:无会话、无搜索结果、数据库打开失败都有明确文案;文案放 String Catalog。
+
+验收:
+- 单元测试(视图模型层,注入 Repository / SearchService / MeetingPostProcessor 替身或内存数据库):
+  列表随数据库变化更新;搜索防抖(测试时钟)与高亮范围转换;删除与撤销;
+  导出调用参数正确;摘要进度、取消、写回 summary;AI 未启用时不显示入口;发送前必须确认。
+- xcodebuild Debug / Release build 成功,test 通过;依赖检查通过。
+- 手测:插入 1 万条片段的测试会话(可提供 Debug 菜单项生成)滚动流畅;搜「会议纪要」能定位;
+  导出 SRT 在播放器中可加载;配置本地 Ollama 或其他兼容服务后摘要可生成(没有服务时写「未实测」)。
+回复:变更文件、验证结果(含性能结论)、已知限制。
+```
+
+## F-6 · Agent-F · 全局快捷键
+
+```
+你是 Scribe 项目的 Agent-F。F-4 验收后开始。
+任务:F-6 全局快捷键
+范围:只修改 App/。不得引入第三方快捷键库(AGENTS.md 第 1 节白名单)。
+
+输出:
+1. 动作:开始 / 停止录制、暂停 / 继续、显示 / 隐藏字幕窗、切换字幕窗点击穿透。
+2. 实现:优先使用不需要辅助功能权限的系统机制(例如 Carbon 的 RegisterEventHotKey;
+   先查 Apple 文档与头文件确认在 macOS 15 / 26 的可用性与签名,不要凭记忆);
+   若改用 NSEvent 全局监听,说明为何需要辅助功能权限并接入 F-3 的引导窗口。
+   在回复中写明所选方案与理由。
+3. 默认组合键:选择不与系统和常见应用冲突的组合(给出列表与理由);在 F-5 的快捷键页可自定义
+   (录制按键的输入控件)、清除、恢复默认;注册失败(被占用)时原位提示,不静默失败。
+4. 持久化到 SettingsStore;App 在后台(无前台窗口、仅菜单栏)时快捷键可用。
+5. 快捷键触发的动作与菜单栏按钮走同一条 AppModel 路径(状态检查、权限检查一致)。
+
+验收:
+- 单元测试:按键组合编码 / 解码与持久化;冲突检测;动作分发到 AppModel(注入替身,不注册真实热键)。
+- xcodebuild Debug / Release build 成功,test 通过;依赖检查通过。
+- 手测:其他 App 在前台时快捷键能开始 / 停止录制、显示 / 隐藏字幕窗;自定义后重启仍生效;
+  设置与已有系统快捷键相同的组合时有提示。
+回复:变更文件、方案与理由、验证结果、已知限制。
+```
+
+---
+
+## KI-5 修复 · Agent-B · AppleSpeechTranscriber 输入停滞(优先,2026-11-25)
+
+```
+你是 Scribe 项目的 Agent-B。本任务优先于其他未开始的任务。
+先阅读 Docs/known-issues.md(KI-5)。范围:只修改 Packages/ScribeASR/。
+
+实测(macOS 26,AppleSpeech,App 内录制):
+- 18:28:08 起,DefaultAppleSpeechRunner 每 2 秒记录一次
+  "AnalyzerInput buffer dropped due to backpressure"(日志限频,实际是持续丢弃),持续约 77 秒;
+- 随后 AppModel 记录 "Remote track stopped: <private>",该路本次会话不再出字。
+用户看到的现象:语速稍快时识别变差,有时没有文字。
+
+分析:
+1. AnalyzerInput 流(上限 1000)被持续写满,说明 SpeechAnalyzer 已停止或几乎停止消费输入。
+2. 输入循环(for await timedBuffer in bufferStream)不检查 analyzerTask / resultTask 的状态,
+   分析器失败后仍持续 yield,错误要等输入流结束才通过 `try await analyzerTask.value` 上报。
+3. 每个 buffer 都按采集 hostTime 设置 bufferStartTime。音频经过采集端重采样和引擎内转换,
+   帧数有舍入误差,mic 回调抖动最大约 48 ms(Docs/capture-notes.md),相邻 buffer 可能重叠或倒退。
+   SpeechAnalyzer 要求输入不得与之前的输入重叠或早于它,这是分析器失败的最可能原因。
+
+修改:
+1. 时间轴:新增纯值类型 AnalyzerTimeline(可单元测试),负责计算每个 buffer 的起始时间:
+   - 第一个 buffer 使用相对 sessionOrigin 的时间;之后默认连续(按已送入的样本数累加,
+     不传 bufferStartTime 或传累加值,以 SDK 行为为准并在注释写明);
+   - 只有当采集 hostTime 比累加时间晚出超过阈值(默认 0.2 s,例如暂停恢复或上游丢弃)时才重新定位,
+     且重新定位的时间必须 ≥ 当前累加的结束时间(只允许出现间隙,绝不重叠或倒退);
+   - 记录重新定位次数(可观测)。
+2. 失败立即可见:analyzerTask 或 resultTask 结束(正常或出错)时,立即停止输入循环、
+   关闭输入流,并以 ScribeError 结束 segments(保留错误原因)。不得出现「分析器已停、输入仍在写」。
+3. 自动恢复(该路不再永久停止):分析器运行期失败时,在同一个 AppleSpeechTranscriber 实例内
+   重建 SpeechAnalyzer 与 SpeechTranscriber 模块后继续(最多重试 3 次,间隔递增,可配置);
+   重建期间到达的音频按上限缓冲,超出时丢弃最旧的;重试耗尽后才以错误结束 segments。
+   每次重建用 os.Logger 记录原因;segment id 不复用旧 id。
+4. 日志:错误描述以 privacy: .public 记录(只含错误类型 / 描述,不含转写文本,符合 AGENTS.md §1-10),
+   便于定位;丢弃日志改为汇总(每 2 秒:丢弃条数、对应音频时长)。
+5. 性能核查:确认 analyzer 的结果消费不被下游阻塞(segmentSink 只做 yield);
+   确认 AudioConverter 每个 buffer 的转换不在热路径上做重分配(必要时复用输出缓冲)。
+   在回复中说明实测单路 RTF 或每秒处理的 buffer 数(未实测写「未实测」)。
+
+验收:
+- AnalyzerTimeline 单元测试:连续输入时间严格单调且无重叠;带抖动(±50 ms)的 hostTime 不导致重叠;
+  长间隙(暂停 3 秒)正确重新定位;上游丢弃造成的间隙只产生间隙不产生重叠;累计 1 小时误差有界。
+- 用注入的 AppleSpeechRunnerProtocol 替身:分析器中途失败 → 输入立即停止写入、自动重建并继续输出;
+  连续失败 3 次 → segments 以 ScribeError 结束,消费者不挂起。
+- 全部既有测试通过;依赖检查通过。
+- 手测(项目负责人):App 内用 AppleSpeech 连续录制 5 分钟(含语速较快的段落),
+  日志中不再持续出现 backpressure;两路都不中途停止。手测命令:
+  log show --last 10m --info --predicate 'subsystem BEGINSWITH "com.scribe"' | grep -Ei "dropped|error|rebuild|reanchor|stopped"
+回复:变更文件、验证结果、SDK 中 bufferStartTime 的实际行为结论、已知限制。
+```
+
+---
+
+## KI-6 修复 · Agent-D + Agent-F · 第二次录制起片段不落盘(优先,2026-11-25)
+
+> 两个 Agent 各做一段,Agent-D 先做,Agent-F 在其验收后接入。
+
+### Agent-D(只修改 Packages/ScribeStorage/)
+
+```
+你是 Scribe 项目的 Agent-D。先阅读 Docs/known-issues.md(KI-6)。
+实测日志(App 内同一次启动、多次录制):
+  [com.scribe.storage:SessionRecorder] Attempted to record segment after session has ended. Ignored.
+反复出现,第二次起的会话 final 片段全部没有写入数据库。
+原因:SessionRecorder 的 isEnded 在 end() 后永远为 true;activeSession 在 end() 后也不清空,
+因此同一个实例无法开始第二个会话,begin() 会抛「already has an active session」。
+
+修改:
+1. 明确生命周期,二选一并写进文档注释:
+   A. 可复用:end() 冲刷完成后清空 activeSession、pendingSegments、失败积压,重置 isEnded;
+      再次 begin() 开始新会话;指标(metrics)按会话重置或提供累计 + 本次两套;
+   B. 一次性:保持一个实例只服务一个会话,end() 后任何 begin() 都抛出明确错误,
+      并提供 SessionRecorderFactory / 便捷静态方法供 App 每次录制新建实例。
+   推荐 A(与 SessionManager 的一次性约定不同是因为 Recorder 持有数据库连接,复用更自然),
+   若选 B 说明理由。
+2. record() 在没有活跃会话时(未 begin 或已 end)的行为:忽略并计数,日志限频(例如每个会话只记一次 + 汇总条数),
+   不再每条片段打一行。
+3. begin() 在已有活跃会话时:若该会话已 end 但尚未清理,自动完成清理后开始新会话(方案 A);
+   否则抛出错误,错误描述 privacy: .public。
+
+验收(临时目录数据库):
+- 同一个 recorder 连续 begin → record × N → end 三次,三个会话的片段都完整落盘、endedAt 都正确;
+- end 正在冲刷时立即 begin 新会话:新旧会话的片段不串;
+- 未 begin 时 record 被忽略且只产生一条日志;
+- 既有测试全部通过;依赖检查通过。
+回复:变更文件、选择的方案与理由、验证结果。
+```
+
+### Agent-F(只修改 App/,Agent-D 验收后)
+
+```
+你是 Scribe 项目的 Agent-F。先阅读 Docs/known-issues.md(KI-6)与 Agent-D 本次修改的 SessionRecorder 文档注释。
+修改:
+1. 按 Agent-D 选定的生命周期接入:方案 A 则继续复用同一个实例;方案 B 则每次开始录制时新建 recorder。
+2. AppModel 中 recorder.begin 的错误不得静默吞掉:用 os.Logger(privacy: .public)记录,
+   并在菜单中提示「本次录制未能保存到历史」(不中断转写)。
+3. 开始录制前等待上一次会话的 end 落盘完成(已有 enqueuePersistence 串行队列,确认 begin 排在上一次 end 之后),
+   并有测试覆盖「停止后立即开始」。
+验收:
+- 单元测试:同一个 AppModel 连续三次 开始 → 推送 final → 停止,替身 recorder 收到三组完整的 begin / record / end;
+  begin 失败时出现提示且转写继续;
+- xcodebuild Debug / Release build 成功,test 通过;依赖检查通过;
+- 手测(项目负责人):同一次启动录制三次,数据库中三个会话都有片段:
+  sqlite3 ~/Library/Application\ Support/Scribe/scribe.sqlite \
+    "select s.title, count(g.id) from sessions s left join segments g on g.session_id = s.id group by s.id order by s.started_at desc limit 5;"
+回复:变更文件、验证结果、已知限制。
+```

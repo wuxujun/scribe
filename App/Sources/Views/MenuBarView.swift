@@ -4,6 +4,8 @@ import SwiftUI
 /// 菜单栏弹窗主视图（MenuBarExtra 窗口内容）。
 public struct MenuBarView: View {
     @Bindable public var model: AppModel
+    @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     public init(model: AppModel) {
         self.model = model
@@ -36,6 +38,13 @@ public struct MenuBarView: View {
 
             if let generalErr = model.errorMessage {
                 warningBanner(title: "提示", detail: generalErr)
+            }
+
+            if let persistErr = model.persistenceWarning {
+                warningBanner(
+                    title: persistErr,
+                    detail: NSLocalizedString("转写不受影响；请查看日志或重新开始录制。", comment: "")
+                )
             }
 
             // 两路电平展示
@@ -142,7 +151,7 @@ public struct MenuBarView: View {
                 Spacer()
 
                 Button(action: {
-                    model.subtitleViewModel.toggleVisibility()
+                    model.toggleSubtitleVisibility()
                 }) {
                     Text(model.subtitleViewModel.isVisible ? NSLocalizedString("隐藏", comment: "") : NSLocalizedString("显示", comment: ""))
                         .font(.caption)
@@ -245,6 +254,34 @@ public struct MenuBarView: View {
             }
 
             Spacer()
+
+            Button(action: {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: HistoryWindowID.main)
+            }) {
+                Text(NSLocalizedString("历史", comment: ""))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+
+            Text("·")
+                .font(.caption)
+                .foregroundColor(.secondary.opacity(0.5))
+
+            Button(action: {
+                NSApp.activate(ignoringOtherApps: true)
+                openSettings()
+            }) {
+                Text(NSLocalizedString("设置…", comment: ""))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+
+            Text("·")
+                .font(.caption)
+                .foregroundColor(.secondary.opacity(0.5))
 
             Button(action: {
                 NSApplication.shared.terminate(nil)

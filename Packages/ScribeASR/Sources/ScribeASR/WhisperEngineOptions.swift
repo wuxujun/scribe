@@ -68,6 +68,30 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     /// - false: 强制关闭。
     public var enableScriptNormalization: Bool?
 
+    /// 是否启用 WhisperKit 词级时间戳（`DecodingOptions.wordTimestamps`）。
+    ///
+    /// 默认 `true`（待实测）。
+    /// 理由：启用后可按词级时间戳精确丢弃落在上一已定稿 `lastFinalEnd` 之前的重叠词，并在窗口尾部 `windowEnd - overlapDuration` 处精确切分定稿与待定稿部分。
+    public var enableWordTimestamps: Bool
+
+    /// 模糊重叠对齐时，上一已定稿文本尾部参与比对的最大字符数（N）。
+    ///
+    /// 默认 30 字（待实测）。
+    /// 理由：中文正常语速下 1~2 秒重叠区通常在 5~15 字以内，取尾部 30 字足以覆盖跨窗重叠且保持比对开销极低。
+    public var fuzzyOverlapMaxTailLength: Int
+
+    /// 模糊重叠对齐触发裁剪的最小对齐字符数。
+    ///
+    /// 默认 2 字（待实测）。
+    /// 理由：单字重合偶发率高（如「的」「是」），对齐长度小于 2 字时不裁剪以避免误删。
+    public var fuzzyOverlapMinMatchLength: Int
+
+    /// 模糊重叠对齐允许的最大归一化编辑距离比例（`editDistance / max(tailLen, prefixLen)`）。
+    ///
+    /// 默认 0.25（待实测，即每 4 个字允许 1 处替换/插入/删除）。
+    /// 理由：重叠区在相邻窗口中常因边界截断或上下文差异出现少量同音字替换或单字增删，0.25 可容忍此类偏差同时防止无关文本误匹配。
+    public var fuzzyOverlapMaxEditDistanceRatio: Double
+
     /// 初始化 Whisper 引擎配置。
     /// - Parameters:
     ///   - windowDuration: 滑动窗口总时长（秒），默认 5.0 秒。
@@ -80,6 +104,10 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     ///   - interimInterval: 中间推理触发间隔（秒），默认 1.0 秒。
     ///   - minInterimAudioDuration: 中间推理最小累积音频时长（秒），默认 0.5 秒。
     ///   - enableScriptNormalization: 是否启用简繁归一化至简体（nil 自动，true 开启，false 关闭）。
+    ///   - enableWordTimestamps: 是否启用词级时间戳（默认 true，待实测）。
+    ///   - fuzzyOverlapMaxTailLength: 模糊重叠比对的尾部最大字符数（默认 30，待实测）。
+    ///   - fuzzyOverlapMinMatchLength: 模糊重叠触发裁剪的最小对齐长度（默认 2，待实测）。
+    ///   - fuzzyOverlapMaxEditDistanceRatio: 模糊重叠允许的最大归一化编辑距离比例（默认 0.25，待实测）。
     public init(
         windowDuration: TimeInterval = 5.0,
         overlapDuration: TimeInterval = 1.0,
@@ -90,7 +118,11 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         enableInterimResults: Bool = false,
         interimInterval: TimeInterval = 1.0,
         minInterimAudioDuration: TimeInterval = 0.5,
-        enableScriptNormalization: Bool? = nil
+        enableScriptNormalization: Bool? = nil,
+        enableWordTimestamps: Bool = true,
+        fuzzyOverlapMaxTailLength: Int = 30,
+        fuzzyOverlapMinMatchLength: Int = 2,
+        fuzzyOverlapMaxEditDistanceRatio: Double = 0.25
     ) {
         let validWindow = max(0.5, windowDuration)
         let validOverlap = max(0.0, min(overlapDuration, validWindow * 0.8))
@@ -104,6 +136,10 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         self.interimInterval = max(0.2, interimInterval)
         self.minInterimAudioDuration = max(0.1, minInterimAudioDuration)
         self.enableScriptNormalization = enableScriptNormalization
+        self.enableWordTimestamps = enableWordTimestamps
+        self.fuzzyOverlapMaxTailLength = max(2, fuzzyOverlapMaxTailLength)
+        self.fuzzyOverlapMinMatchLength = max(1, fuzzyOverlapMinMatchLength)
+        self.fuzzyOverlapMaxEditDistanceRatio = max(0.0, min(1.0, fuzzyOverlapMaxEditDistanceRatio))
     }
 
     /// 滑动窗口步长（秒）= 窗口总时长 - 重叠时长。

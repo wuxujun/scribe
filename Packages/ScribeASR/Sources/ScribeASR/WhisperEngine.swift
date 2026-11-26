@@ -101,7 +101,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
     private var processingTask: Task<Void, Never>?
     private var backend: (any WhisperTranscribing)?
     private let audioConverter = AudioConverter(targetFormat: AudioConverter.standard16kMonoFloat32)
-    private let deduplicator = TextOverlapDeduplicator()
+    private let deduplicator: TextOverlapDeduplicator
     private let idTracker = SegmentIdTracker()
 
     private let logger = Logger(subsystem: "com.scribe.asr", category: "WhisperEngine")
@@ -140,6 +140,11 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         self.timeConverter = timeConverter
         self.bufferLimit = max(1, bufferLimit)
         self.options = options
+        self.deduplicator = TextOverlapDeduplicator(
+            maxTailCompareLength: options.fuzzyOverlapMaxTailLength,
+            minFuzzyOverlapLength: options.fuzzyOverlapMinMatchLength,
+            maxEditDistanceRatio: options.fuzzyOverlapMaxEditDistanceRatio
+        )
 
         let shouldNormalize = options.enableScriptNormalization ?? ChineseScriptNormalizer.shouldNormalize(for: config.locale)
         self.scriptNormalizer = scriptNormalizer ?? ChineseScriptNormalizer(isEnabled: shouldNormalize)
@@ -328,6 +333,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         decodeOptions.temperature = 0.0
         decodeOptions.suppressBlank = true
         decodeOptions.skipSpecialTokens = true
+        decodeOptions.wordTimestamps = options.enableWordTimestamps
         decodeOptions.verbose = false
 
         do {
@@ -424,13 +430,18 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                         lastInterimSampleCount = max(0, lastInterimSampleCount - stepSamples)
 
                         if !isSilent {
-                            // 有语音：执行推理与去重
+                            // 窗口末尾不定稿：仅把 end <= 窗口结束 - overlapDuration 的部分输出为 final，
+                            // 尾部重叠区留给下一个窗口继续识别并沿用同一 id 输出 volatile。
+                            let finalCutoff: TimeInterval? = overlapSamples > 0
+                                ? chunkStart + Double(stepSamples) / 16000.0
+                                : nil
                             try await transcribeAndDeduplicate(
                                 samples: windowSlice,
                                 chunkStartRelSec: chunkStart,
                                 backend: backend,
                                 decodeOptions: decodeOptions,
-                                isFinal: true
+                                isFinal: true,
+                                finalCutoffSec: finalCutoff
                             )
                         }
                         continue
@@ -502,7 +513,8 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         chunkStartRelSec: TimeInterval,
         backend: any WhisperTranscribing,
         decodeOptions: DecodingOptions,
-        isFinal: Bool
+        isFinal: Bool,
+        finalCutoffSec: TimeInterval? = nil
     ) async throws {
         let startTicks = mach_absolute_time()
         let results = try await backend.transcribe(
@@ -525,43 +537,173 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
             }
         }
 
-        var rawSegments: [Segment] = []
+        let lastFinalEnd = deduplicator.lastFinalEnd
+        let chunkDurationSec = Double(samples.count) / 16000.0
+        var primaryCandidates: [Segment] = []
+        var deferredCandidates: [Segment] = []
+
         for result in results {
             for segment in result.segments {
-                let cleanedText = Self.sanitizeSpecialTokens(segment.text)
-                guard !cleanedText.isEmpty else { continue }
+                if options.enableWordTimestamps, let words = segment.words, !words.isEmpty {
+                    // 2. 词级时间戳裁剪：丢弃 start < 上一个已定稿 final 的 end 的词
+                    let keptWords = words.filter { word in
+                        let wStart = max(0, chunkStartRelSec + TimeInterval(word.start))
+                        return wStart >= lastFinalEnd - 1e-4
+                    }
+                    guard !keptWords.isEmpty else { continue }
 
-                let normalizedText = scriptNormalizer.normalize(cleanedText)
-                guard !normalizedText.isEmpty else { continue }
+                    if isFinal, let cutoff = finalCutoffSec {
+                        // 1. 窗口末尾不定稿：按词级时间戳在 cutoff 处切分定稿与待定稿部分
+                        let finalWords = keptWords.filter { word in
+                            let clampedWordEnd = Self.clampedWordEnd(TimeInterval(word.end), chunkDuration: chunkDurationSec)
+                            let wEnd = max(0, chunkStartRelSec + clampedWordEnd)
+                            return wEnd <= cutoff + 1e-4
+                        }
+                        let deferredWords = keptWords.filter { word in
+                            let clampedWordEnd = Self.clampedWordEnd(TimeInterval(word.end), chunkDuration: chunkDurationSec)
+                            let wEnd = max(0, chunkStartRelSec + clampedWordEnd)
+                            return wEnd > cutoff + 1e-4
+                        }
 
-                let segStart = max(0, chunkStartRelSec + TimeInterval(segment.start))
-                let segEnd = max(segStart, chunkStartRelSec + TimeInterval(segment.end))
+                        if let finalSeg = makeSegment(
+                            from: finalWords,
+                            chunkStartRelSec: chunkStartRelSec,
+                            chunkDurationSec: chunkDurationSec,
+                            isFinal: true
+                        ) {
+                            primaryCandidates.append(finalSeg)
+                        }
+                        if let deferredSeg = makeSegment(
+                            from: deferredWords,
+                            chunkStartRelSec: chunkStartRelSec,
+                            chunkDurationSec: chunkDurationSec,
+                            isFinal: false
+                        ) {
+                            deferredCandidates.append(deferredSeg)
+                        }
+                    } else {
+                        if let seg = makeSegment(
+                            from: keptWords,
+                            chunkStartRelSec: chunkStartRelSec,
+                            chunkDurationSec: chunkDurationSec,
+                            isFinal: isFinal
+                        ) {
+                            primaryCandidates.append(seg)
+                        }
+                    }
+                } else {
+                    let cleanedText = Self.sanitizeSpecialTokens(segment.text)
+                    guard !cleanedText.isEmpty else { continue }
 
-                let s = Segment(
-                    id: UUID(),
-                    speaker: config.speaker,
-                    start: segStart,
-                    end: segEnd,
-                    text: normalizedText,
-                    isFinal: isFinal
-                )
-                rawSegments.append(s)
+                    let normalizedText = scriptNormalizer.normalize(cleanedText)
+                    guard !normalizedText.isEmpty else { continue }
+
+                    let segStart = max(0, chunkStartRelSec + TimeInterval(segment.start))
+                    let segEnd = max(segStart, chunkStartRelSec + TimeInterval(segment.end))
+
+                    if isFinal, let cutoff = finalCutoffSec, segEnd > cutoff + 1e-4 {
+                        // 1. 窗口末尾不定稿：end 超出窗口安全边界的片段留给下一个窗口
+                        let deferredSeg = Segment(
+                            id: UUID(),
+                            speaker: config.speaker,
+                            start: segStart,
+                            end: segEnd,
+                            text: normalizedText,
+                            isFinal: false
+                        )
+                        deferredCandidates.append(deferredSeg)
+                    } else {
+                        let s = Segment(
+                            id: UUID(),
+                            speaker: config.speaker,
+                            start: segStart,
+                            end: segEnd,
+                            text: normalizedText,
+                            isFinal: isFinal
+                        )
+                        primaryCandidates.append(s)
+                    }
+                }
             }
         }
 
-        // 3. 重叠去重与时间戳单调性维护（volatile 不更新跨窗去重记录）
-        let deduplicated = deduplicator.deduplicate(segments: rawSegments, isFinal: isFinal)
+        if isFinal {
+            // 3. 重叠去重与时间戳单调性维护（仅 final 更新跨窗去重记录）
+            let deduplicatedFinals = deduplicator.deduplicate(segments: primaryCandidates, isFinal: true)
 
-        // 4. 稳定 ID 分配与延续（确保同一句话从 volatile 到 final 共享相同 ID）
-        let stableSegments = idTracker.assignStableIds(
-            to: deduplicated,
-            isFinal: isFinal,
-            lastFinalEnd: deduplicator.lastFinalEnd
-        )
+            // 4. 稳定 ID 分配与延续（确保同一句话从 volatile 到 final 共享相同 ID）
+            let stableFinals = idTracker.assignStableIds(
+                to: deduplicatedFinals,
+                isFinal: true,
+                lastFinalEnd: deduplicator.lastFinalEnd
+            )
 
-        for seg in stableSegments {
-            _segmentsContinuation.yield(seg)
+            for seg in stableFinals {
+                _segmentsContinuation.yield(seg)
+            }
+
+            // 落在尾部重叠区的未定稿内容：在开启中间推理时沿用同一 id 输出 volatile，留给下一窗口定稿
+            if !deferredCandidates.isEmpty && options.enableInterimResults {
+                let deduplicatedDeferred = deduplicator.deduplicate(segments: deferredCandidates, isFinal: false)
+                if !deduplicatedDeferred.isEmpty {
+                    let stableDeferred = idTracker.assignStableIds(
+                        to: deduplicatedDeferred,
+                        isFinal: false,
+                        lastFinalEnd: deduplicator.lastFinalEnd
+                    )
+                    for seg in stableDeferred {
+                        _segmentsContinuation.yield(seg)
+                    }
+                }
+            }
+        } else {
+            let deduplicatedVolatiles = deduplicator.deduplicate(segments: primaryCandidates, isFinal: false)
+            if !deduplicatedVolatiles.isEmpty {
+                let stableVolatiles = idTracker.assignStableIds(
+                    to: deduplicatedVolatiles,
+                    isFinal: false,
+                    lastFinalEnd: deduplicator.lastFinalEnd
+                )
+                for seg in stableVolatiles {
+                    _segmentsContinuation.yield(seg)
+                }
+            }
         }
+    }
+
+    /// 当 WhisperKit 词级 DTW 对齐偶尔将末词时间戳拉伸至 30s 帧边界时，将其收敛回当前窗口实际音频时长内。
+    private static func clampedWordEnd(_ wordEnd: TimeInterval, chunkDuration: TimeInterval) -> TimeInterval {
+        if chunkDuration > 0 && wordEnd > chunkDuration + 0.5 {
+            return chunkDuration
+        }
+        return wordEnd
+    }
+
+    private func makeSegment(
+        from words: [WordTiming],
+        chunkStartRelSec: TimeInterval,
+        chunkDurationSec: TimeInterval,
+        isFinal: Bool
+    ) -> Segment? {
+        guard let first = words.first, let last = words.last else { return nil }
+        let rawText = words.map(\.word).joined()
+        let cleanedText = Self.sanitizeSpecialTokens(rawText)
+        guard !cleanedText.isEmpty else { return nil }
+
+        let normalizedText = scriptNormalizer.normalize(cleanedText)
+        guard !normalizedText.isEmpty else { return nil }
+
+        let segStart = max(0, chunkStartRelSec + TimeInterval(first.start))
+        let clampedEnd = Self.clampedWordEnd(TimeInterval(last.end), chunkDuration: chunkDurationSec)
+        let segEnd = max(segStart, chunkStartRelSec + clampedEnd)
+        return Segment(
+            id: UUID(),
+            speaker: config.speaker,
+            start: segStart,
+            end: segEnd,
+            text: normalizedText,
+            isFinal: isFinal
+        )
     }
 
     /// 兜底去除形如 `<|...|>` 的 Whisper 特殊 token 并修剪空白。
