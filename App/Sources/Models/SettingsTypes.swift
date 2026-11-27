@@ -254,4 +254,7 @@ public enum SettingKey: String, CaseIterable, Sendable {
 
     // 快捷键
     case globalShortcuts = "shortcuts.bindings"
+
+    // 通用 / 更新
+    case automaticallyChecksForUpdates = "general.automaticallyChecksForUpdates"
 }

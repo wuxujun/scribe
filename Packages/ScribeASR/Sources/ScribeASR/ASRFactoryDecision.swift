@@ -17,6 +17,20 @@ public struct ASRFactoryDecision: Sendable, Equatable, CustomStringConvertible {
     /// 决策详细原因。
     public let reason: Reason
 
+    /// 配置的热词数量（去空白后非空词条数）。
+    public let configuredHotwordsCount: Int
+
+    /// 最终选用的引擎是否支持热词注入（`.whisper` 为 `true`，`.appleSpeech` 与 `.cloud` 为 `false`）。
+    public var isHotwordsEffective: Bool {
+        selectedEngine == .whisper
+    }
+
+    /// 当配置了非空热词但选中的引擎不支持热词（如 `.appleSpeech`）时的提示说明；否则为 `nil`。
+    public var hotwordsEffectNote: String? {
+        guard configuredHotwordsCount > 0, !isHotwordsEffective else { return nil }
+        return "已配置 \(configuredHotwordsCount) 个热词，但 \(selectedEngine.rawValue) 引擎不支持自定义词汇接口，热词对该引擎无效"
+    }
+
     /// 决策原因枚举。
     public enum Reason: Sendable, Equatable, CustomStringConvertible {
         /// 显式指定且满足前置条件，直接采用。
@@ -55,20 +69,27 @@ public struct ASRFactoryDecision: Sendable, Equatable, CustomStringConvertible {
         requestedEngine: ASREngineKind?,
         selectedEngine: ASREngineKind,
         isFallback: Bool,
-        reason: Reason
+        reason: Reason,
+        configuredHotwordsCount: Int = 0
     ) {
         self.requestedEngine = requestedEngine
         self.selectedEngine = selectedEngine
         self.isFallback = isFallback
         self.reason = reason
+        self.configuredHotwordsCount = max(0, configuredHotwordsCount)
     }
 
     public var description: String {
+        let base: String
         if isFallback {
             let requestedDesc = requestedEngine?.rawValue ?? "none"
-            return "ASRFactory 决策: 选用 [\(selectedEngine.rawValue)] (回退自 [\(requestedDesc)]: \(reason))"
+            base = "ASRFactory 决策: 选用 [\(selectedEngine.rawValue)] (回退自 [\(requestedDesc)]: \(reason))"
         } else {
-            return "ASRFactory 决策: 选用 [\(selectedEngine.rawValue)] (\(reason))"
+            base = "ASRFactory 决策: 选用 [\(selectedEngine.rawValue)] (\(reason))"
         }
+        if let note = hotwordsEffectNote {
+            return "\(base) [注意: \(note)]"
+        }
+        return base
     }
 }

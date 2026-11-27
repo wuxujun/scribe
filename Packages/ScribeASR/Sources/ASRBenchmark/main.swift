@@ -16,6 +16,10 @@ struct ASRBenchmarkMain {
         var selectedEngine = "all" // "whisper", "apple", "all"
         var whisperModels = ["openai_whisper-tiny", "openai_whisper-base"]
         var feedMode: BenchmarkFeedMode = .accelerated
+        var enableHotwords = false
+        var cliHotwords: [String] = []
+        var hotwordsFilePath: String? = nil
+        var maxPromptTokens = 64
         var verbose = false
 
         var i = 1
@@ -40,6 +44,27 @@ struct ASRBenchmarkMain {
                 } else {
                     feedMode = .accelerated
                 }
+            } else if arg == "--enable-hotwords" {
+                enableHotwords = true
+            } else if arg == "--no-hotwords" {
+                enableHotwords = false
+            } else if arg == "--hotwords", i + 1 < args.count {
+                i += 1
+                enableHotwords = true
+                let parsed = args[i]
+                    .split(separator: ",")
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                cliHotwords.append(contentsOf: parsed)
+            } else if arg == "--hotwords-file", i + 1 < args.count {
+                i += 1
+                enableHotwords = true
+                hotwordsFilePath = args[i]
+            } else if arg == "--max-prompt-tokens", i + 1 < args.count {
+                i += 1
+                if let val = Int(args[i]), val >= 0 {
+                    maxPromptTokens = val
+                }
             } else if arg == "--verbose" {
                 verbose = true
             } else if arg == "--help" || arg == "-h" {
@@ -47,6 +72,19 @@ struct ASRBenchmarkMain {
                 return
             }
             i += 1
+        }
+
+        if let filePath = hotwordsFilePath {
+            if let content = try? String(contentsOfFile: filePath, encoding: .utf8) {
+                let lines = content
+                    .components(separatedBy: .newlines)
+                    .flatMap { $0.split(separator: ",") }
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                cliHotwords.append(contentsOf: lines)
+            } else {
+                print("[警告] 无法读取热词文件: \(filePath)")
+            }
         }
 
         // 自动探测 manifestPath
@@ -90,12 +128,16 @@ struct ASRBenchmarkMain {
             print(" - \(t.displayName)")
         }
         print("喂入模式: \(feedMode == .realtime ? "实时速率 (1.0x)" : "加速模式 (accelerated)")")
+        print("热词开关: \(enableHotwords ? "开启 (maxPromptTokens=\(maxPromptTokens), CLI热词数=\(cliHotwords.count))" : "关闭")")
 
         let manifestDir = resolvedManifestURL.deletingLastPathComponent()
         let runner = BenchmarkRunner(
             manifest: manifest,
             manifestDir: manifestDir,
-            feedMode: feedMode
+            feedMode: feedMode,
+            enableHotwords: enableHotwords,
+            hotwords: cliHotwords,
+            maxPromptTokens: maxPromptTokens
         )
 
         let report = await runner.run(targets: targets) { msg in
@@ -142,13 +184,18 @@ struct ASRBenchmarkMain {
         用法: swift run ASRBenchmark [选项]
 
         选项:
-          --manifest <path>    指定 manifest.json 路径 (默认 Benchmarks/manifest.json)
-          --output <dir>       结果 JSON 输出目录 (默认 Benchmarks/results/)
-          --engine <kind>      指定评测引擎 (whisper, apple, all，默认 all)
-          --models <list>      指定 Whisper 模型 (逗号分隔，如 openai_whisper-tiny,openai_whisper-base)
-          --mode <mode>        音频喂入速率 (accelerated 或 realtime，默认 accelerated)
-          --verbose            输出详细执行日志
-          --help, -h           显示此帮助信息
+          --manifest <path>          指定 manifest.json 路径 (默认 Benchmarks/manifest.json)
+          --output <dir>             结果 JSON 输出目录 (默认 Benchmarks/results/)
+          --engine <kind>            指定评测引擎 (whisper, apple, all，默认 all)
+          --models <list>            指定 Whisper 模型 (逗号分隔，如 openai_whisper-tiny,openai_whisper-base)
+          --mode <mode>              音频喂入速率 (accelerated 或 realtime，默认 accelerated)
+          --enable-hotwords          开启热词注入 (使用 manifest 中的热词或 --hotwords 指定的热词)
+          --no-hotwords              关闭热词注入 (默认)
+          --hotwords <w1,w2,...>     指定评测热词列表 (逗号分隔，自动开启热词开关)
+          --hotwords-file <path>     从文件加载评测热词列表 (按行或逗号分隔，自动开启热词开关)
+          --max-prompt-tokens <n>    Whisper 热词提示的最大 token 数上限 (默认 64)
+          --verbose                  输出详细执行日志
+          --help, -h                 显示此帮助信息
         """)
     }
 }

@@ -87,6 +87,9 @@ public final class AppModel {
     /// 全局快捷键管理器（支持注入 Mock 后端进行单元测试）。
     public let shortcutManager: GlobalShortcutManager
 
+    /// Sparkle 应用更新控制器（支持注入配置或 Mock 后端进行单元测试）。
+    public let updaterController: UpdaterController
+
     private let configuredSessionManagerFactory: ConfiguredSessionManagerFactory
     private let isGlobalShortcutsEnabled: Bool
     private var isUpdatingShortcutLocally: Bool = false
@@ -126,6 +129,7 @@ public final class AppModel {
         subtitleWindowManager: (any SubtitleWindowManaging)? = nil,
         sessionRecorder: (any SessionRecording)? = AppModel.defaultSessionRecorder(),
         hotKeyBackend: (any HotKeyRegistering)? = nil,
+        updaterController: UpdaterController? = nil,
         autoCheckPermissionsOnInit: Bool = false,
         autoRegisterGlobalShortcuts: Bool = false
     ) {
@@ -154,6 +158,9 @@ public final class AppModel {
             : CarbonHotKeyBackend()
         self.shortcutManager = GlobalShortcutManager(backend: hotKeyBackend ?? defaultBackend)
         self.isGlobalShortcutsEnabled = autoRegisterGlobalShortcuts
+        self.updaterController = updaterController ?? UpdaterController(
+            initialAutomaticallyChecksForUpdates: self.settingsStore.automaticallyChecksForUpdates
+        )
 
         // 字幕样式设置与悬浮字幕窗双向同步（立即生效）
         let subVM = self.subtitleViewModel
@@ -179,6 +186,13 @@ public final class AppModel {
         }
         if autoRegisterGlobalShortcuts {
             self.shortcutManager.applyBindings(store.shortcutBindings)
+        }
+
+        // 自动检查更新开关与 UpdaterController 同步
+        let updater = self.updaterController
+        updater.setAutomaticallyChecksForUpdates(store.automaticallyChecksForUpdates)
+        store.onAutomaticallyChecksForUpdatesChanged = { [weak updater] enabled in
+            updater?.setAutomaticallyChecksForUpdates(enabled)
         }
 
         // 使用默认引导窗口时，把自身注入为其会话控制（重新启动前正常停止会话，F-3）
@@ -487,6 +501,11 @@ public final class AppModel {
     public func openSystemSettings() {
         let kind = permissionAlertKind ?? .screenRecording
         permissionChecker.openSystemSettings(for: kind)
+    }
+
+    /// 手动触发检查更新（转发至 `UpdaterController`）。
+    public func checkForUpdates() {
+        updaterController.checkForUpdates()
     }
 
     /// 显示权限引导窗口（将其激活并置于前台）。

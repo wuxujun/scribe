@@ -32,6 +32,10 @@ public struct BenchmarkItemResult: Codable, Sendable {
     public let p95FinalIntervalSec: Double?
     /// 内存峰值（MB，可选）
     public let peakMemoryMB: Double?
+    /// 本次评测是否启用了热词注入（任务 B-5）
+    public let hotwordsEnabled: Bool
+    /// 本次评测注入的热词列表（任务 B-5）
+    public let appliedHotwords: [String]
     /// 评测状态："tested", "untested", "missing_audio"
     public let status: String
     /// 备注或错误说明
@@ -53,6 +57,8 @@ public struct BenchmarkItemResult: Codable, Sendable {
         p50FinalIntervalSec: Double? = nil,
         p95FinalIntervalSec: Double? = nil,
         peakMemoryMB: Double? = nil,
+        hotwordsEnabled: Bool = false,
+        appliedHotwords: [String] = [],
         status: String = "untested",
         notes: String? = nil
     ) {
@@ -71,6 +77,8 @@ public struct BenchmarkItemResult: Codable, Sendable {
         self.p50FinalIntervalSec = p50FinalIntervalSec
         self.p95FinalIntervalSec = p95FinalIntervalSec
         self.peakMemoryMB = peakMemoryMB
+        self.hotwordsEnabled = hotwordsEnabled
+        self.appliedHotwords = appliedHotwords
         self.status = status
         self.notes = notes
     }
@@ -121,6 +129,10 @@ public struct BenchmarkReport: Codable, Sendable {
     public let osVersion: String
     public let xcodeVersion: String
     public let whisperKitVersion: String
+    /// 本次评测是否开启了热词注入开关（任务 B-5）
+    public let hotwordsEnabled: Bool
+    /// 本次评测全局配置的热词列表（任务 B-5）
+    public let configuredHotwords: [String]
     public let items: [BenchmarkItemResult]
     public let sceneSummaries: [SceneAggregateResult]
     public let isDryRunOrUntested: Bool
@@ -132,6 +144,8 @@ public struct BenchmarkReport: Codable, Sendable {
         osVersion: String,
         xcodeVersion: String,
         whisperKitVersion: String,
+        hotwordsEnabled: Bool = false,
+        configuredHotwords: [String] = [],
         items: [BenchmarkItemResult],
         sceneSummaries: [SceneAggregateResult],
         isDryRunOrUntested: Bool,
@@ -142,6 +156,8 @@ public struct BenchmarkReport: Codable, Sendable {
         self.osVersion = osVersion
         self.xcodeVersion = xcodeVersion
         self.whisperKitVersion = whisperKitVersion
+        self.hotwordsEnabled = hotwordsEnabled
+        self.configuredHotwords = configuredHotwords
         self.items = items
         self.sceneSummaries = sceneSummaries
         self.isDryRunOrUntested = isDryRunOrUntested

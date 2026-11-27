@@ -7,10 +7,13 @@ import WhisperKit
 
 /// Whisper 转写后端协议，解耦具体 WhisperKit 实例以支持测试注入与 Mock。
 public protocol WhisperTranscribing: AnyObject, Sendable {
+    /// 当前后端关联的 `WhisperTokenizer`（用于将 `ASRConfig.hotwords` 编码为 `DecodingOptions.promptTokens`）。
+    var tokenizer: (any WhisperTokenizer)? { get }
+
     /// 对给定的浮点采样数组进行转写。
     /// - Parameters:
     ///   - audioArray: 16 kHz 单声道 Float32 采样数组。
-    ///   - decodeOptions: 解码参数配置（语言、温度、特殊 token 过滤等）。
+    ///   - decodeOptions: 解码参数配置（语言、温度、特殊 token 过滤、`promptTokens` 等）。
     /// - Returns: 转写结果列表。
     func transcribe(
         audioArray: [Float],
@@ -18,10 +21,19 @@ public protocol WhisperTranscribing: AnyObject, Sendable {
     ) async throws -> [TranscriptionResult]
 }
 
+public extension WhisperTranscribing {
+    var tokenizer: (any WhisperTokenizer)? { nil }
+}
+
 /// 默认的 WhisperKit 后端封装。
 public final class WhisperKitBackend: WhisperTranscribing, @unchecked Sendable {
     /// 底层持有的 WhisperKit 实例。
     public let whisperKit: WhisperKit
+
+    /// 当前已加载模型的 `WhisperTokenizer`。
+    public var tokenizer: (any WhisperTokenizer)? {
+        whisperKit.tokenizer
+    }
 
     /// 使用现有的 WhisperKit 实例初始化后端。
     /// - Parameter whisperKit: 已初始化的 WhisperKit 实例。
@@ -115,6 +127,10 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
     public private(set) var lastInferenceDurationSec: TimeInterval = 0.0
     /// 是否因推理过慢（> interimInterval）而临时跳过中间推理。
     public private(set) var isInterimDegradedDueToSlowInference: Bool = false
+    /// 因输出与热词解码提示高度重合（复读提示幻觉）而被丢弃的片段计数（任务 B-5）。
+    public private(set) var droppedPromptRepetitionCount: Int = 0
+    /// 当前会话实际生效的热词解码提示构建结果（用于诊断与测试验证）。
+    public private(set) var activePromptBuildResult: WhisperHotwordPromptBuilder.BuildResult?
 
     /// 创建 Whisper 引擎实例。
     /// - Parameters:
@@ -338,6 +354,21 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         decodeOptions.skipSpecialTokens = true
         decodeOptions.wordTimestamps = options.enableWordTimestamps
         decodeOptions.verbose = false
+
+        let promptBuildResult = WhisperHotwordPromptBuilder.build(
+            configHotwords: config.hotwords,
+            weightedHotwords: options.weightedHotwords,
+            tokenizer: backend.tokenizer,
+            maxPromptTokens: options.maxPromptTokens
+        )
+        self.activePromptBuildResult = promptBuildResult
+        decodeOptions.promptTokens = promptBuildResult.promptTokens
+
+        if let tokens = promptBuildResult.promptTokens {
+            logger.info(
+                "WhisperEngine hotword prompt configured (speaker=\(self.config.speaker.rawValue, privacy: .public), activeWords=\(promptBuildResult.activeWords.count, privacy: .public), truncatedWords=\(promptBuildResult.truncatedWordCount, privacy: .public), tokenCount=\(tokens.count, privacy: .public))"
+            )
+        }
 
         do {
             for await timedBuffer in stream {
@@ -573,7 +604,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                             chunkStartRelSec: chunkStartRelSec,
                             chunkDurationSec: chunkDurationSec,
                             isFinal: true
-                        ) {
+                        ), !shouldDropAsPromptRepetition(finalSeg.text) {
                             primaryCandidates.append(finalSeg)
                         }
                         if let deferredSeg = makeSegment(
@@ -581,7 +612,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                             chunkStartRelSec: chunkStartRelSec,
                             chunkDurationSec: chunkDurationSec,
                             isFinal: false
-                        ) {
+                        ), !shouldDropAsPromptRepetition(deferredSeg.text) {
                             deferredCandidates.append(deferredSeg)
                         }
                     } else {
@@ -590,7 +621,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                             chunkStartRelSec: chunkStartRelSec,
                             chunkDurationSec: chunkDurationSec,
                             isFinal: isFinal
-                        ) {
+                        ), !shouldDropAsPromptRepetition(seg.text) {
                             primaryCandidates.append(seg)
                         }
                     }
@@ -600,6 +631,8 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
 
                     let normalizedText = scriptNormalizer.normalize(cleanedText)
                     guard !normalizedText.isEmpty else { continue }
+
+                    guard !shouldDropAsPromptRepetition(normalizedText) else { continue }
 
                     let segStart = max(0, chunkStartRelSec + TimeInterval(segment.start))
                     let segEnd = max(segStart, chunkStartRelSec + TimeInterval(segment.end))
@@ -709,6 +742,27 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
             text: normalizedText,
             isFinal: isFinal
         )
+    }
+
+    /// 检查片段文本是否为「复读解码提示内容」幻觉，若是则累加丢弃计数并记录日志（不含转写文本）。
+    private func shouldDropAsPromptRepetition(_ text: String) -> Bool {
+        guard let buildResult = activePromptBuildResult,
+              !buildResult.activeWords.isEmpty else {
+            return false
+        }
+        let isRepetition = WhisperHotwordPromptBuilder.isPromptRepetition(
+            segmentText: text,
+            promptText: buildResult.promptText,
+            activeWords: buildResult.activeWords,
+            similarityThreshold: options.promptRepetitionSimilarityThreshold
+        )
+        if isRepetition {
+            droppedPromptRepetitionCount += 1
+            logger.info(
+                "WhisperEngine dropped segment highly overlapping with hotword prompt (speaker=\(self.config.speaker.rawValue, privacy: .public), totalDropped=\(self.droppedPromptRepetitionCount, privacy: .public))"
+            )
+        }
+        return isRepetition
     }
 
     /// 兜底去除形如 `<|...|>` 的 Whisper 特殊 token 并修剪空白。

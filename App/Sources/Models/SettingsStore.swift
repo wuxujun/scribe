@@ -69,6 +69,9 @@ public final class SettingsStore {
     /// 保留天数：0 表示永久保留（清理逻辑留给后续任务）。
     public static let defaultRetentionDays: Int = 0
 
+    /// 是否自动检查更新（默认开启，对应 Info.plist `SUEnableAutomaticChecks = true`）。
+    public static let defaultAutomaticallyChecksForUpdates: Bool = true
+
     /// 全局快捷键默认绑定表。
     public static let defaultShortcuts: [ShortcutAction: KeyCombination] = ShortcutAction.defaultBindings
 
@@ -113,6 +116,9 @@ public final class SettingsStore {
 
     /// 全局快捷键配置变更回调（供 `AppModel` / `GlobalShortcutManager` 同步注册）。
     public var onShortcutsChanged: (([ShortcutAction: KeyCombination]) -> Void)?
+
+    /// 自动检查更新开关变更回调（供 `AppModel` / `UpdaterController` 同步到 Sparkle）。
+    public var onAutomaticallyChecksForUpdatesChanged: ((Bool) -> Void)?
 
     // MARK: - 转写设置（下一次录制生效）
 
@@ -378,6 +384,17 @@ public final class SettingsStore {
             }
             guard !isApplyingLoadedValues else { return }
             persist(retentionDays, forKey: .retentionDays)
+        }
+    }
+
+    // MARK: - 通用 / 更新设置（立即生效）
+
+    /// 是否自动检查更新（持久化到 `settings` 表，并与 `UpdaterController` 同步）。
+    public var automaticallyChecksForUpdates: Bool = defaultAutomaticallyChecksForUpdates {
+        didSet {
+            guard !isApplyingLoadedValues else { return }
+            persist(automaticallyChecksForUpdates, forKey: .automaticallyChecksForUpdates)
+            notifyAutomaticallyChecksForUpdatesChanged()
         }
     }
 
@@ -668,6 +685,14 @@ public final class SettingsStore {
             let value = decode(Int.self, from: rawSettings[.retentionDays], defaultValue: Self.defaultRetentionDays, key: .retentionDays)
             self.retentionDays = max(0, value)
         }
+        if shouldApply(.automaticallyChecksForUpdates) {
+            self.automaticallyChecksForUpdates = decode(
+                Bool.self,
+                from: rawSettings[.automaticallyChecksForUpdates],
+                defaultValue: Self.defaultAutomaticallyChecksForUpdates,
+                key: .automaticallyChecksForUpdates
+            )
+        }
         if shouldApply(.globalShortcuts) {
             if let rawShortcuts = rawSettings[.globalShortcuts] {
                 let decoded = decode(
@@ -698,6 +723,7 @@ public final class SettingsStore {
         validateSelectedMicrophone()
         notifySubtitleStyleChanged()
         notifyShortcutsChanged()
+        notifyAutomaticallyChecksForUpdatesChanged()
     }
 
     // MARK: - 麦克风设备刷新与拔出回退
@@ -959,5 +985,9 @@ public final class SettingsStore {
 
     private func notifyShortcutsChanged() {
         onShortcutsChanged?(shortcutBindings)
+    }
+
+    private func notifyAutomaticallyChecksForUpdatesChanged() {
+        onAutomaticallyChecksForUpdatesChanged?(automaticallyChecksForUpdates)
     }
 }

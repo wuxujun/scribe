@@ -183,4 +183,80 @@ final class BenchmarkTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 4. B-5 评测热词开关单元测试
+
+    func testBenchmarkHotwordsSwitchOffByDefaultAndOnWhenEnabled() async throws {
+        let json = """
+        {
+          "version": 1,
+          "description": "热词开关测试清单",
+          "default_hotwords": ["Scribe", "WhisperKit"],
+          "items": [
+            {
+              "id": "names-01",
+              "audio": "audio/missing-names-01.wav",
+              "reference": "audio/missing-names-01.txt",
+              "scene": "names",
+              "hotwords": ["张伟", "CoreML"]
+            }
+          ]
+        }
+        """
+        let manifest = try BenchmarkManifest.load(from: Data(json.utf8))
+        XCTAssertEqual(manifest.defaultHotwords, ["Scribe", "WhisperKit"])
+        XCTAssertEqual(manifest.items.first?.hotwords, ["张伟", "CoreML"])
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let targets = [
+            BenchmarkEngineTarget(engine: .whisper, whisperModel: "openai_whisper-tiny"),
+            BenchmarkEngineTarget(engine: .appleSpeech)
+        ]
+
+        // 1. 默认关闭热词开关：resolveHotwords 为空，report.hotwordsEnabled == false
+        let runnerOff = BenchmarkRunner(
+            manifest: manifest,
+            manifestDir: tempDir,
+            feedMode: .accelerated
+        )
+        XCTAssertFalse(runnerOff.enableHotwords)
+        XCTAssertEqual(runnerOff.resolveHotwords(for: manifest.items[0]), [])
+
+        let reportOff = await runnerOff.run(targets: targets)
+        XCTAssertTrue(reportOff.isDryRunOrUntested)
+        XCTAssertFalse(reportOff.hotwordsEnabled)
+        XCTAssertEqual(reportOff.configuredHotwords, [])
+        for itemResult in reportOff.items {
+            XCTAssertFalse(itemResult.hotwordsEnabled)
+            XCTAssertEqual(itemResult.appliedHotwords, [])
+            XCTAssertEqual(itemResult.status, "untested")
+        }
+
+        // 2. 开启热词开关并附加 CLI 热词 + 权重：Whisper 目标应用合并排序后的热词，AppleSpeech 目标 appliedHotwords 为空
+        let runnerOn = BenchmarkRunner(
+            manifest: manifest,
+            manifestDir: tempDir,
+            feedMode: .accelerated,
+            enableHotwords: true,
+            hotwords: ["ScreenCaptureKit"],
+            weightedHotwords: [WeightedHotword(word: "CoreML", weight: 5.0)],
+            maxPromptTokens: 48
+        )
+        XCTAssertTrue(runnerOn.enableHotwords)
+        let resolvedForItem = runnerOn.resolveHotwords(for: manifest.items[0])
+        // CoreML (weight 5.0) 排在首位，其余按出现顺序去重保留
+        XCTAssertEqual(resolvedForItem, ["CoreML", "ScreenCaptureKit", "Scribe", "WhisperKit", "张伟"])
+
+        let reportOn = await runnerOn.run(targets: targets)
+        XCTAssertTrue(reportOn.isDryRunOrUntested)
+        XCTAssertTrue(reportOn.hotwordsEnabled)
+        XCTAssertEqual(reportOn.configuredHotwords, ["CoreML", "ScreenCaptureKit", "Scribe", "WhisperKit"])
+
+        let whisperItem = reportOn.items.first { $0.engine == "whisper" }
+        let appleItem = reportOn.items.first { $0.engine == "appleSpeech" }
+        XCTAssertEqual(whisperItem?.hotwordsEnabled, true)
+        XCTAssertEqual(whisperItem?.appliedHotwords, ["CoreML", "ScreenCaptureKit", "Scribe", "WhisperKit", "张伟"])
+        XCTAssertEqual(appleItem?.hotwordsEnabled, true)
+        XCTAssertEqual(appleItem?.appliedHotwords, [], "AppleSpeech 不支持热词，appliedHotwords 应为空")
+    }
 }

@@ -1333,3 +1333,131 @@ xcodebuild Debug / Release build 与 test 通过;依赖检查通过。
 手测:只选 Chrome → 开始录制(Chrome 未运行)出现等待提示 → 打开 Chrome 播放视频 → 提示消失并出现对方字幕。
 回复:变更文件、验证结果、已知限制。
 ```
+
+---
+
+# 第六批任务(2026-11-26)
+
+> 并行:Agent-F(Sparkle 接入)、Agent-G(G-5 + appcast 修复)、Agent-B(B-5)、
+> D-6 按顺序:Agent-C(音频旁路)→ Agent-D(写文件)→ Agent-F(接入与播放)。
+> Agent-F 的两项按顺序做:Sparkle 接入 → D-6 接入。AGENTS.md 第 1 节 13–17 条必读。
+
+## Sparkle 接入 · Agent-F
+
+```
+你是 Scribe 项目的 Agent-F。先阅读 Release/SPARKLE.md、Release/CHECKLIST.md、AGENTS.md 第 1 节第 14、15 条。
+范围:只修改 App/(工程改动只改 App/project.yml 后重新生成)。
+输出:
+1. project.yml 增加 Sparkle SwiftPM 依赖(from: "2.10.1",以 SPARKLE.md 为准),只链接到 Scribe target。
+2. Info.plist 增加 SUFeedURL、SUPublicEDKey,值为空占位;SUEnableAutomaticChecks 等按 SPARKLE.md 设定。
+   公钥与 feed 地址由项目负责人在 G-2 之后填写,不得写入任何临时值。
+3. UpdaterController(包装 SPUStandardUpdaterController):
+   - SUFeedURL 或 SUPublicEDKey 为空时不启动 updater,菜单中「检查更新」隐藏或禁用并注明「未配置更新源」;
+   - 测试宿主中(RuntimeEnvironment.isRunningUnitTests)不创建 updater;
+   - 菜单栏增加「检查更新…」;设置 → 通用增加「自动检查更新」开关(存 SettingsStore)。
+4. Hardened Runtime / entitlements:先查 Sparkle 2.10.x 文档,确认非沙盒应用是否需要额外 entitlement
+   (预期不需要);如需新增,写明理由(AGENTS.md 第 1 节第 15 条)。
+5. Sparkle 框架内的 XPC / Autoupdate 等组件的签名由 Scripts/build.sh 校验:确认 build.sh 的
+   codesign --verify --deep --strict 能覆盖嵌入的 Sparkle.framework;若 build.sh 需要调整,写成变更请求给 Agent-G。
+验收:单元测试——配置为空时 updater 不启动、菜单状态正确;测试宿主不创建 updater;
+xcodebuild Debug / Release build 与 test 通过;依赖检查通过;
+codesign -dv --verbose=2 build/Build/Products/Release/Scribe.app/Contents/Frameworks/Sparkle.framework 输出正常。
+回复:变更文件、验证结果、已知限制(真实更新流程需 G-2 完成后才能端到端验证,写「未实测」)。
+```
+
+## G-5 + appcast 修复 · Agent-G
+
+```
+你是 Scribe 项目的 Agent-G。范围:Scripts/、Release/、仓库根 README.md(本任务授权)。
+1. appcast.sh 修复:SPARKLE_BIN_DIR 为空时不得在整个 DerivedData 中任意搜索(实测选中了其他项目 Maccy 的 Sparkle)。
+   - 正式运行:SPARKLE_BIN_DIR 必须显式配置,否则报错退出;
+   - 仅 --dry-run 时允许自动查找,且只在 Scribe 自己的构建目录(-derivedDataPath build 或 Scribe-* 的 DerivedData)中查找;
+   - 运行前核对 generate_appcast 所属 Sparkle 版本与 App 依赖版本(Package.resolved 中的 Sparkle 版本)一致,不一致报错。
+2. G-5 文档:
+   - README.md:产品简介、系统要求(macOS 15+;AppleSpeech 需 macOS 26)、安装、首次使用(两项权限)、
+     引擎说明、快捷键、导出、开发者构建(指向 App/README.md 与 AGENTS.md);
+   - Release/PRIVACY.md:默认完全离线,音频不上传;本地存储位置(数据库、可选音频);
+     开启 AI 后哪些文字会发送到用户配置的服务;API key 存 Keychain;日志不含转写文本以外的敏感信息;
+   - Release/PERMISSIONS.md:屏幕与系统音频录制、麦克风各自用途;授权后需要重启的说明;
+     如何在系统设置中撤销;开发期签名与授权的关系(KI-3);
+   - Release/FAQ.md:没有字幕(权限、引擎、采集范围)、对方声音进入「我」(外放与串音去重)、
+     繁体输出、Whisper 慢(模型选择)、如何恢复未正常结束的会话。
+   所有描述以仓库现有实现为准,未实现的功能不写;引用的设置项名称与 App 界面一致。
+验收:appcast.sh 在 SPARKLE_BIN_DIR 为空时正式运行报错、dry-run 只在 Scribe 构建目录中查找;
+shellcheck 通过(或注明未安装);文档无未实现功能。
+回复:变更文件、验证结果。
+```
+
+## B-5 · Agent-B · 热词
+
+```
+你是 Scribe 项目的 Agent-B。先阅读 AGENTS.md 第 9 节(SpeechAnalyzer 暂无自定义词汇接口)、
+ScribeStorage 的 hotwords 表(word、weight)、ASRConfig.hotwords。范围:只修改 Packages/ScribeASR/。
+输出:
+1. WhisperEngine:把 ASRConfig.hotwords 作为解码提示(prompt)注入。具体字段以 WhisperKit 1.1.x 源码为准
+   (例如 DecodingOptions 的 promptTokens,需用 tokenizer 编码);控制提示长度上限(token 数可配置),
+   按 weight 排序截断;热词为空时行为与现在完全一致。注意:提示可能导致模型复读提示内容,
+   需要检测并丢弃「输出与提示高度重合」的片段(有测试)。
+2. AppleSpeechTranscriber:先查 macOS 26 SDK 头文件,确认 SpeechAnalyzer / SpeechTranscriber 是否有
+   上下文词汇能力(例如 AnalysisContext 一类的 API);
+   - 有:接入并说明 API 与限制;
+   - 没有:不要编造;在文档注释与回复中写明「不支持」,ASRFactoryDecision 或日志中说明热词对该引擎无效。
+3. 可选的后处理兜底(默认关闭):对 final 文本做热词近音替换(例如拼音相同或编辑距离 1 的词组替换为热词),
+   必须保守:只替换整词、有回退保护(与 E-3 的安全规则一致),并计数可观测。若认为风险过高,说明后不做。
+4. 评测:在 0-4 的 ASRBenchmark 中增加热词开关;素材未提供时只交付开关与最小单元测试,不得编造效果数据。
+验收:Whisper 提示注入的单元测试(替身后端收到正确的提示参数;空热词无提示;超长截断;复读检测);
+Apple 引擎的结论有 SDK 依据;全部既有测试通过;依赖检查通过。
+回复:变更文件、Apple 引擎结论与依据、验证结果、已知限制。App 设置页的热词管理由 Agent-F 另行接入。
+```
+
+## D-6 · 可选保存音频(三段,按顺序)
+
+### D-6a · Agent-C · 音频旁路(只修改 Packages/ScribeSession/)
+
+```
+你是 Scribe 项目的 Agent-C。
+背景:AudioCaptureService 的 remoteAudio / micAudio 只允许一个消费者,目前由 SessionManager 的转发 Task 消费,
+保存音频需要在不增加消费者的前提下取得两路 buffer。
+修改:SessionManager 增加可选的音频旁路(构造器注入),例如
+  audioTap: (@Sendable (TimedBuffer, Speaker) -> Void)?
+在两路转发 Task 中 feed 之后调用;旁路实现必须非阻塞(只入队),SessionManager 不等待它。
+暂停期间采集不输出 buffer,旁路自然收不到;停止流程中旁路的最后调用发生在采集流结束之前。
+在文档注释写明:调用线程、所有权(buffer 只读,不得修改)、不得阻塞。
+验收:单元测试——旁路收到与转写器相同的 buffer(顺序与 speaker 正确);未注入时行为不变;
+旁路实现慢(替身中 sleep)不影响转写与停止;全部既有测试通过。
+```
+
+### D-6b · Agent-D · 音频写入(只修改 Packages/ScribeStorage/)
+
+```
+你是 Scribe 项目的 Agent-D。D-6a 验收后开始。
+输出:AudioArchiveWriter(actor):
+1. 每个会话一个目录(Application Support/Scribe/Audio/<sessionId>/),me.m4a 与 remote.m4a 两个单声道 AAC 文件
+   (AVAudioFile + AAC 设置,比特率可配置,默认 32–48 kbps 适合语音,给出依据)。
+2. 时间轴对齐:两个文件都以 sessionOrigin 为 0 秒;根据 TimedBuffer.hostTime 计算写入位置,
+   出现间隙(暂停、上游丢弃、单路晚启动)时补静音,出现重叠时丢弃重叠部分;累计误差有界(参考 ScribeASR 的
+   AnalyzerTimeline 思路,但不得依赖 ScribeASR,在本包内实现)。
+3. 写入在独立队列 / Task,有界缓冲(积压超过上限丢弃最旧并计数);任何写入失败不影响转写与片段落盘。
+4. finish():冲刷并关闭文件,返回目录路径,写入 SessionRecord.audioPath(相对 Application Support 的路径)。
+5. 删除会话(discard / F-4 删除)时一并删除音频目录;提供 deleteAudio(sessionId:)。
+6. 测试隔离:测试使用临时目录(AGENTS.md 第 1 节第 14 条)。
+验收:单元测试——合成 buffer 写入后读回时长正确;两路起始时间不同(remote 晚 0.15 s)时读回对齐误差 ≤ 10 ms;
+暂停 3 秒补静音;写入失败不抛给调用方;删除会话删除目录;全部既有测试通过。
+```
+
+### D-6c · Agent-F · 接入与播放(只修改 App/,D-6b 验收后)
+
+```
+你是 Scribe 项目的 Agent-F。
+1. 设置 → 存储:「保存录音」开关(默认关闭),说明「音频只保存在本机」与占用估算(按比特率每小时约多少 MB);
+   显示音频目录并可在 Finder 中显示。
+2. 开启时:每次录制创建 AudioArchiveWriter,经 SessionManager 的 audioTap 写入;会话结束时 finish 并更新 audioPath;
+   关闭时不创建 writer、不产生文件。
+3. 历史详情:有音频的会话显示播放控件(AVAudioPlayer 或 AVPlayer,两路可切换或混合播放,说明选择);
+   点击片段时间戳跳转到对应位置播放;正在播放的片段高亮。无音频的会话不显示播放控件(不做假按钮)。
+4. 删除会话时一并删除音频;D-5 恢复的会话若音频文件不完整,能播放已有部分或提示不可用。
+5. 测试宿主隔离。
+验收:视图模型单元测试——开关关闭不创建 writer;开启时 audioPath 写回;时间戳跳转计算正确;删除联动;
+xcodebuild Debug / Release build 与 test 通过;依赖检查通过。
+手测:开启保存录音录制 1 分钟 → 详情页播放,点击片段时间戳跳到对应语句;删除会话后音频目录消失。
+```

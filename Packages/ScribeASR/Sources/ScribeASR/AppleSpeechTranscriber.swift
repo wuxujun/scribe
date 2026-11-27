@@ -422,7 +422,7 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
     }
 }
 
-/// 基于 Apple SpeechAnalyzer 的语音转写引擎（仅限 macOS 26.0+）。
+/// 基于 Apple SpeechAnalyzer / SpeechTranscriber 的语音转写引擎（仅限 macOS 26.0+）。
 ///
 /// 实现 `Transcriber` 协议：
 /// - `feed(_:)` 只入队，非阻塞，可在任意线程调用；
@@ -433,8 +433,21 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
 /// - 分析器运行期失败时在当前实例内自动重建（默认最多重试 3 次，间隔递增，重建期间按上限缓冲并丢弃最旧）；
 /// - 重试耗尽或启动失败时以 `ScribeError` 结束 `segments` 流；
 /// - `finish()` flush 剩余音频、输出最后的 final 片段并结束流。
+///
+/// ### 热词支持说明（任务 B-5：**不支持**）
+/// 经核查 macOS 26 SDK（`Speech.framework` / `Speech.swiftinterface` 与 `.swiftdoc`）：
+/// 1. `SpeechTranscriber` 的初始化器仅接受 `locale`、`preset` 或 `transcriptionOptions`（仅含 `.etiquetteReplacements`）、
+///    `reportingOptions`、`attributeOptions`，**无** `ContentHint`、**无**自定义词表或 `SFSpeechLanguageModel.Configuration` 参数；
+/// 2. `SpeechAnalyzer` 虽提供 `AnalysisContext.contextualStrings`，但 SDK 官方文档仅在 `DictationTranscriber`（面向旧系统听写模型的模块）
+///    的 *"Improve accuracy"* 章节声明支持通过 `AnalysisContext.contextualStrings` 与
+///    `DictationTranscriber.ContentHint.customizedLanguage(modelConfiguration:)` 注入上下文词汇；
+///    `SpeechTranscriber` 文档未声明消费 `AnalysisContext.contextualStrings`，也未暴露任何热词/自定义词汇接口（与 AGENTS.md 第 9 节一致）。
+/// 3. 因此 **`AppleSpeechTranscriber` 不支持热词**。当 `ASRConfig.hotwords` 非空时，热词对该引擎无效，
+///    引擎与 `ASRFactoryDecision` 会在日志和决策说明中明确记录。
 @available(macOS 26.0, *)
 public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
+    /// 当前引擎是否支持 `ASRConfig.hotwords` 热词注入（固定为 `false`，见类型文档注释）。
+    public static let supportsHotwords: Bool = false
     /// ASR 配置。
     public let config: ASRConfig
     /// 时间戳转换器。
@@ -791,6 +804,16 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
     /// - Parameter sessionOrigin: 会话起点的主机时间（mach ticks）。
     public func start(sessionOrigin: UInt64) async throws {
         try syncMarkStarted(sessionOrigin: sessionOrigin)
+
+        let nonEmptyHotwordsCount = config.hotwords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .count
+        if nonEmptyHotwordsCount > 0 {
+            logger.info(
+                "AppleSpeechTranscriber does not support hotwords; \(nonEmptyHotwordsCount, privacy: .public) configured hotword(s) will be ignored (speaker=\(self.config.speaker.rawValue, privacy: .public))"
+            )
+        }
 
         do {
             guard runner.isAvailable else {

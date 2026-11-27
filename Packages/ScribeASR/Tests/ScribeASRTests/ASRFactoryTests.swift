@@ -352,4 +352,63 @@ final class ASRFactoryTests: XCTestCase {
         XCTAssertTrue(customAppleSpeechCalled.isCalled)
         XCTAssertTrue(transcriber2 is MockTranscriber)
     }
+
+    // MARK: - 9. B-5 热词在不同引擎下的决策状态与透传测试
+
+    func testHotwordsEffectivenessOnAppleSpeechVsWhisper() async throws {
+        let env26 = MockASREnvironment(
+            macOSMajorVersion: 26,
+            isAppleSpeechAvailable: true,
+            supportedLocales: ["zh-CN"]
+        )
+
+        // 1. AppleSpeech 选中且含热词：isHotwordsEffective == false，且 decision.description 注明热词无效
+        let appleConfig = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            hotwords: ["Scribe", "WhisperKit"],
+            engine: .appleSpeech,
+            speaker: .remote
+        )
+        let (_, appleDecision) = try await ASRFactory.makeWithDecision(
+            config: appleConfig,
+            environment: env26
+        )
+        XCTAssertEqual(appleDecision.selectedEngine, .appleSpeech)
+        XCTAssertEqual(appleDecision.configuredHotwordsCount, 2)
+        XCTAssertFalse(appleDecision.isHotwordsEffective)
+        XCTAssertNotNil(appleDecision.hotwordsEffectNote)
+        XCTAssertTrue(appleDecision.description.contains("不支持自定义词汇接口"))
+
+        if #available(macOS 26.0, *) {
+            XCTAssertFalse(AppleSpeechTranscriber.supportsHotwords)
+        }
+
+        // 2. Whisper 选中且含热词：isHotwordsEffective == true，hotwordsEffectNote 为 nil，选项透传至 WhisperEngine
+        let whisperConfig = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            hotwords: ["Scribe"],
+            engine: .whisper,
+            speaker: .me
+        )
+        let factoryOptions = ASRFactoryOptions(
+            maxPromptTokens: 48,
+            weightedHotwords: [WeightedHotword(word: "SpeechAnalyzer", weight: 2.0)]
+        )
+        let (whisperTranscriber, whisperDecision) = try await ASRFactory.makeWithDecision(
+            config: whisperConfig,
+            options: factoryOptions,
+            environment: env26
+        )
+        XCTAssertEqual(whisperDecision.selectedEngine, .whisper)
+        XCTAssertEqual(whisperDecision.configuredHotwordsCount, 2)
+        XCTAssertTrue(whisperDecision.isHotwordsEffective)
+        XCTAssertNil(whisperDecision.hotwordsEffectNote)
+
+        guard let whisperEngine = whisperTranscriber as? WhisperEngine else {
+            XCTFail("Expected WhisperEngine")
+            return
+        }
+        XCTAssertEqual(whisperEngine.options.maxPromptTokens, 48)
+        XCTAssertEqual(whisperEngine.options.weightedHotwords, [WeightedHotword(word: "SpeechAnalyzer", weight: 2.0)])
+    }
 }

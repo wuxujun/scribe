@@ -40,6 +40,15 @@ public struct ASRFactoryOptions: Sendable {
     /// 测试或定制注入：简繁文字规范化器。
     public var scriptNormalizer: (any ChineseScriptNormalizing)?
 
+    /// Whisper 热词解码提示的最大 token 数上限（默认 64，任务 B-5）。
+    public var maxPromptTokens: Int
+
+    /// 带权重的热词列表（可选，与 `ScribeStorage` 的 `hotwords` 表 `word` / `weight` 对应，任务 B-5）。
+    public var weightedHotwords: [WeightedHotword]
+
+    /// 判定 Whisper 输出为「复读解码提示内容」的相似度阈值（默认 0.75，任务 B-5）。
+    public var promptRepetitionSimilarityThreshold: Double
+
     /// 初始化 ASRFactoryOptions。
     /// - Parameters:
     ///   - modelName: Whisper 模型名（如 "openai_whisper-tiny"）。
@@ -53,6 +62,9 @@ public struct ASRFactoryOptions: Sendable {
     ///   - customAppleSpeechBuilder: 可选注入的 AppleSpeech 构建闭包（测试用）。
     ///   - enableScriptNormalization: 是否启用简繁归一化至简体（nil 自动，true 开启，false 关闭）。
     ///   - scriptNormalizer: 可选注入的简繁规范化器（测试用）。
+    ///   - maxPromptTokens: Whisper 热词解码提示的最大 token 数上限，默认 64。
+    ///   - weightedHotwords: 可选的带权重热词列表，默认为空。
+    ///   - promptRepetitionSimilarityThreshold: Whisper 提示复读检测的相似度阈值，默认 0.75。
     public init(
         modelName: String? = nil,
         modelFolder: String? = nil,
@@ -64,7 +76,10 @@ public struct ASRFactoryOptions: Sendable {
         customWhisperBuilder: (@Sendable (ASRConfig, ASRFactoryOptions) -> any Transcriber)? = nil,
         customAppleSpeechBuilder: (@Sendable (ASRConfig, ASRFactoryOptions) -> any Transcriber)? = nil,
         enableScriptNormalization: Bool? = nil,
-        scriptNormalizer: (any ChineseScriptNormalizing)? = nil
+        scriptNormalizer: (any ChineseScriptNormalizing)? = nil,
+        maxPromptTokens: Int = 64,
+        weightedHotwords: [WeightedHotword] = [],
+        promptRepetitionSimilarityThreshold: Double = 0.75
     ) {
         self.modelName = modelName
         self.modelFolder = modelFolder
@@ -77,5 +92,8 @@ public struct ASRFactoryOptions: Sendable {
         self.customAppleSpeechBuilder = customAppleSpeechBuilder
         self.enableScriptNormalization = enableScriptNormalization
         self.scriptNormalizer = scriptNormalizer
+        self.maxPromptTokens = max(0, maxPromptTokens)
+        self.weightedHotwords = weightedHotwords
+        self.promptRepetitionSimilarityThreshold = max(0.5, min(1.0, promptRepetitionSimilarityThreshold))
     }
 }

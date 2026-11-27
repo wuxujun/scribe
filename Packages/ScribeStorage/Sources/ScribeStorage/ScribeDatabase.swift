@@ -12,10 +12,13 @@ public final class ScribeDatabase: Sendable {
     public let searchService: SearchService
 
     /// 使用现有的 DatabaseWriter 初始化 ScribeDatabase 并执行迁移。
-    public init(writer: any DatabaseWriter) throws {
+    /// - Parameters:
+    ///   - writer: GRDB 数据库写入器。
+    ///   - audioBaseDirectoryURL: 可选的音频归档基目录（对应 `Application Support`）；传 `nil` 时使用 `AudioArchiveWriter.defaultBaseDirectoryURL()`。
+    public init(writer: any DatabaseWriter, audioBaseDirectoryURL: URL? = nil) throws {
         self.writer = writer
         try ScribeStorageMigrator.migrate(writer)
-        self.repository = GRDBScribeRepository(database: writer)
+        self.repository = GRDBScribeRepository(database: writer, audioBaseDirectoryURL: audioBaseDirectoryURL)
         self.searchService = GRDBSearchService(database: writer)
     }
 

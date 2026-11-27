@@ -8,9 +8,20 @@ private let logger = Logger(subsystem: "com.scribe.storage", category: "GRDBScri
 /// 基于 GRDB 实现的 Scribe 数据库仓储。
 public final class GRDBScribeRepository: ScribeRepository {
     public let database: any DatabaseWriter
+    /// 对应 `Application Support` 的音频归档基目录（传 `nil` 时使用 `AudioArchiveWriter.defaultBaseDirectoryURL()`）。
+    public let audioBaseDirectoryURL: URL?
 
-    public init(database: any DatabaseWriter) {
+    public init(database: any DatabaseWriter, audioBaseDirectoryURL: URL? = nil) {
         self.database = database
+        self.audioBaseDirectoryURL = audioBaseDirectoryURL
+    }
+
+    @discardableResult
+    public func deleteAudio(sessionId: UUID) -> Bool {
+        AudioArchiveWriter.deleteAudio(
+            sessionId: sessionId,
+            baseDirectoryURL: audioBaseDirectoryURL
+        )
     }
 
     // MARK: - Sessions
@@ -37,6 +48,7 @@ public final class GRDBScribeRepository: ScribeRepository {
         try database.write { db in
             _ = try SessionRecord.deleteOne(db, key: id.uuidString)
         }
+        _ = deleteAudio(sessionId: id)
     }
 
     public func fetchSession(id: UUID) throws -> SessionRecord? {
@@ -264,6 +276,7 @@ public final class GRDBScribeRepository: ScribeRepository {
         try await database.write { db in
             _ = try SessionRecord.deleteOne(db, key: id.uuidString)
         }
+        _ = deleteAudio(sessionId: id)
     }
 
     public func fetchSessionAsync(id: UUID) async throws -> SessionRecord? {
@@ -393,13 +406,14 @@ public final class GRDBScribeRepository: ScribeRepository {
         try await database.write { db in
             _ = try SessionRecord.deleteOne(db, key: sessionId.uuidString)
         }
+        _ = deleteAudio(sessionId: sessionId)
     }
 
     @discardableResult
     public func cleanupEmptyUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> Int {
-        try await database.write { db in
-            var sql = """
-                DELETE FROM sessions
+        let (deletedCount, deletedIDs) = try await database.write { db -> (Int, [UUID]) in
+            var selectSQL = """
+                SELECT id FROM sessions
                 WHERE ended_at IS NULL
                   AND NOT EXISTS (
                       SELECT 1 FROM segments WHERE segments.session_id = sessions.id
@@ -407,11 +421,28 @@ public final class GRDBScribeRepository: ScribeRepository {
                 """
             var arguments: [any DatabaseValueConvertible] = []
             if let activeSessionId {
-                sql += " AND id != ?"
+                selectSQL += " AND id != ?"
                 arguments.append(activeSessionId.uuidString)
             }
-            try db.execute(sql: sql, arguments: StatementArguments(arguments))
-            return db.changesCount
+            let idStrings = try String.fetchAll(db, sql: selectSQL, arguments: StatementArguments(arguments))
+            let ids = idStrings.compactMap(UUID.init(uuidString:))
+
+            var deleteSQL = """
+                DELETE FROM sessions
+                WHERE ended_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM segments WHERE segments.session_id = sessions.id
+                  )
+                """
+            if activeSessionId != nil {
+                deleteSQL += " AND id != ?"
+            }
+            try db.execute(sql: deleteSQL, arguments: StatementArguments(arguments))
+            return (db.changesCount, ids)
         }
+        for id in deletedIDs {
+            _ = deleteAudio(sessionId: id)
+        }
+        return deletedCount
     }
 }

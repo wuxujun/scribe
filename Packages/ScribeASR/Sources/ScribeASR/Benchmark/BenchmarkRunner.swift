@@ -38,15 +38,52 @@ public final class BenchmarkRunner: @unchecked Sendable {
     private let manifest: BenchmarkManifest
     private let manifestDir: URL
     private let feedMode: BenchmarkFeedMode
+    /// 是否启用热词注入（任务 B-5，默认关闭）。
+    public let enableHotwords: Bool
+    /// 评测显式传入的热词列表（任务 B-5）。
+    public let hotwords: [String]
+    /// 评测带权重热词列表（任务 B-5）。
+    public let weightedHotwords: [WeightedHotword]
+    /// Whisper 热词提示的最大 token 数上限（默认 64）。
+    public let maxPromptTokens: Int
 
     public init(
         manifest: BenchmarkManifest,
         manifestDir: URL,
-        feedMode: BenchmarkFeedMode = .accelerated
+        feedMode: BenchmarkFeedMode = .accelerated,
+        enableHotwords: Bool = false,
+        hotwords: [String] = [],
+        weightedHotwords: [WeightedHotword] = [],
+        maxPromptTokens: Int = 64
     ) {
         self.manifest = manifest
         self.manifestDir = manifestDir
         self.feedMode = feedMode
+        self.enableHotwords = enableHotwords
+        self.hotwords = hotwords
+        self.weightedHotwords = weightedHotwords
+        self.maxPromptTokens = max(0, maxPromptTokens)
+    }
+
+    /// 解析单个评测条目实际应当注入的热词列表。
+    ///
+    /// 当 `enableHotwords == false` 时始终返回空数组；
+    /// 当 `enableHotwords == true` 时合并显式 `hotwords`、`weightedHotwords`、`manifest.defaultHotwords` 与 `item.hotwords`。
+    public func resolveHotwords(for item: BenchmarkItem) -> [String] {
+        guard enableHotwords else { return [] }
+        var combined: [String] = []
+        combined.append(contentsOf: hotwords)
+        if let manifestDefaults = manifest.defaultHotwords {
+            combined.append(contentsOf: manifestDefaults)
+        }
+        if let itemWords = item.hotwords {
+            combined.append(contentsOf: itemWords)
+        }
+        let ordered = WhisperHotwordPromptBuilder.resolveOrderedHotwords(
+            configHotwords: combined,
+            weightedHotwords: weightedHotwords
+        )
+        return ordered.map(\.word)
     }
 
     /// 执行评测并生成完整评测报告。
@@ -71,6 +108,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
             let audioExists = FileManager.default.fileExists(atPath: audioURL.path)
             let refExists = FileManager.default.fileExists(atPath: refURL.path)
 
+            let itemHotwords = resolveHotwords(for: item)
+
             if !audioExists || !refExists {
                 onProgress?("[未实测] 条目 \(item.id) 缺少音频或校对文件 (audio: \(audioExists), ref: \(refExists))")
                 for target in targets {
@@ -79,6 +118,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
                         scene: item.scene,
                         engine: target.engine == .whisper ? "whisper" : "appleSpeech",
                         model: target.whisperModel,
+                        hotwordsEnabled: enableHotwords,
+                        appliedHotwords: target.engine == .whisper ? itemHotwords : [],
                         status: "untested",
                         notes: "素材尚未提供，未实测"
                     ))
@@ -98,6 +139,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
                         scene: item.scene,
                         engine: target.engine == .whisper ? "whisper" : "appleSpeech",
                         model: target.whisperModel,
+                        hotwordsEnabled: enableHotwords,
+                        appliedHotwords: target.engine == .whisper ? itemHotwords : [],
                         status: "untested",
                         notes: "音频文件无法解码"
                     ))
@@ -123,6 +166,12 @@ public final class BenchmarkRunner: @unchecked Sendable {
 
         // 聚合场景统计
         let sceneSummaries = aggregateScenes(itemResults: itemResults, targets: targets)
+        let globalHotwords = enableHotwords
+            ? WhisperHotwordPromptBuilder.resolveOrderedHotwords(
+                configHotwords: hotwords + (manifest.defaultHotwords ?? []),
+                weightedHotwords: weightedHotwords
+            ).map(\.word)
+            : []
 
         return BenchmarkReport(
             timestamp: timestamp,
@@ -130,6 +179,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
             osVersion: getOSVersionInfo(),
             xcodeVersion: "Xcode 26.2 (17C52)",
             whisperKitVersion: "1.1.1 (argmax-oss-swift)",
+            hotwordsEnabled: enableHotwords,
+            configuredHotwords: globalHotwords,
             items: itemResults,
             sceneSummaries: sceneSummaries,
             isDryRunOrUntested: !anyItemTested,
@@ -147,10 +198,13 @@ public final class BenchmarkRunner: @unchecked Sendable {
     ) async -> BenchmarkItemResult {
         let engineKind = target.engine
         let whisperModel = target.whisperModel
+        let itemHotwords = resolveHotwords(for: item)
+        let appliedHotwords = engineKind == .whisper ? itemHotwords : []
 
         // 构造 ASRConfig 与 ASRFactoryOptions
         let config = ASRConfig(
             locale: Locale(identifier: "zh-CN"),
+            hotwords: itemHotwords,
             engine: engineKind,
             speaker: .remote
         )
@@ -158,7 +212,9 @@ public final class BenchmarkRunner: @unchecked Sendable {
         let factoryOptions = ASRFactoryOptions(
             modelName: whisperModel,
             allowFallback: false,
-            enableScriptNormalization: true
+            enableScriptNormalization: true,
+            maxPromptTokens: maxPromptTokens,
+            weightedHotwords: enableHotwords ? weightedHotwords : []
         )
 
         // 检查 AppleSpeech 兼容性
@@ -170,6 +226,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
                         scene: item.scene,
                         engine: "appleSpeech",
                         audioDurationSec: audioDuration,
+                        hotwordsEnabled: enableHotwords,
+                        appliedHotwords: appliedHotwords,
                         status: "untested",
                         notes: "AppleSpeech 在当前机器上不可用"
                     )
@@ -180,6 +238,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
                     scene: item.scene,
                     engine: "appleSpeech",
                     audioDurationSec: audioDuration,
+                    hotwordsEnabled: enableHotwords,
+                    appliedHotwords: appliedHotwords,
                     status: "untested",
                     notes: "AppleSpeech 需要 macOS 26.0+，已跳过"
                 )
@@ -196,6 +256,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
                 engine: engineKind == .whisper ? "whisper" : "appleSpeech",
                 model: whisperModel,
                 audioDurationSec: audioDuration,
+                hotwordsEnabled: enableHotwords,
+                appliedHotwords: appliedHotwords,
                 status: "untested",
                 notes: "工厂创建失败: \(error)"
             )
@@ -220,6 +282,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
                 engine: engineKind == .whisper ? "whisper" : "appleSpeech",
                 model: whisperModel,
                 audioDurationSec: audioDuration,
+                hotwordsEnabled: enableHotwords,
+                appliedHotwords: appliedHotwords,
                 status: "untested",
                 notes: "转写器启动失败: \(error)"
             )
@@ -319,6 +383,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
             p50FinalIntervalSec: p50Interval,
             p95FinalIntervalSec: p95Interval,
             peakMemoryMB: getResidentMemoryMB(),
+            hotwordsEnabled: enableHotwords,
+            appliedHotwords: appliedHotwords,
             status: "tested",
             notes: nil
         )

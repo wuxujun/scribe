@@ -282,9 +282,20 @@ public actor SessionRecorder {
         }
     }
 
-    /// 结束会话记录：冲刷全部剩余片段并持久化更新会话的 `endedAt`。
-    /// - Parameter endedAt: 会话结束时间，默认为当前时间。
-    public func end(endedAt: Date = Date()) async {
+    /// 更新当前活跃会话的音频相对路径（D-6b）。
+    /// - Parameter audioPath: 相对 `Application Support` 的路径（例如 `"Scribe/Audio/<sessionId>"`）。
+    public func setAudioPath(_ audioPath: String?) {
+        activeSession?.audioPath = audioPath
+    }
+
+    /// 结束会话记录：冲刷全部剩余片段并持久化更新会话的 `endedAt`（及可选的 `audioPath`）。
+    /// - Parameters:
+    ///   - endedAt: 会话结束时间，默认为当前时间。
+    ///   - audioPath: 可选的音频归档相对路径（相对 `Application Support`）；若非 `nil` 则一并写入 `SessionRecord.audioPath`。
+    public func end(endedAt: Date = Date(), audioPath: String? = nil) async {
+        if let audioPath {
+            activeSession?.audioPath = audioPath
+        }
         if let pendingEnd = endTask {
             await pendingEnd.value
             return

@@ -5,12 +5,68 @@ import WhisperKit
 import XCTest
 @testable import ScribeASR
 
+/// 用于 WhisperEngine 单元测试的 Mock 分词器（将每个 Unicode Scalar 映射为小于 `specialTokenBegin` 的确定性 token ID）。
+final class MockWhisperTokenizer: WhisperTokenizer {
+    let specialTokens: SpecialTokens
+    let allLanguageTokens: Set<Int>
+
+    init(specialTokenBegin: Int = 50257) {
+        self.specialTokens = SpecialTokens(
+            endToken: specialTokenBegin,
+            englishToken: specialTokenBegin + 2,
+            noSpeechToken: specialTokenBegin + 105,
+            noTimestampsToken: specialTokenBegin + 106,
+            specialTokenBegin: specialTokenBegin,
+            startOfPreviousToken: specialTokenBegin + 104,
+            startOfTranscriptToken: specialTokenBegin + 1,
+            timeTokenBegin: specialTokenBegin + 107,
+            transcribeToken: specialTokenBegin + 102,
+            translateToken: specialTokenBegin + 101,
+            whitespaceToken: 220
+        )
+        self.allLanguageTokens = [specialTokenBegin + 2]
+    }
+
+    func encode(text: String) -> [Int] {
+        var tokens: [Int] = []
+        for scalar in text.unicodeScalars {
+            // 将每個 scalar 映射为 100..<50000 范围内的确定性 token ID
+            let id = 100 + (Int(scalar.value) % 49000)
+            tokens.append(id)
+        }
+        return tokens
+    }
+
+    func decode(tokens: [Int]) -> String {
+        var scalars: [UnicodeScalar] = []
+        for token in tokens where token >= 100 && token < specialTokens.specialTokenBegin {
+            if let scalar = UnicodeScalar(token - 100) {
+                scalars.append(scalar)
+            }
+        }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    func convertTokenToId(_ token: String) -> Int? {
+        encode(text: token).first
+    }
+
+    func convertIdToToken(_ id: Int) -> String? {
+        decode(tokens: [id])
+    }
+
+    func splitToWordTokens(tokenIds: [Int]) -> (words: [String], wordTokens: [[Int]]) {
+        ([decode(tokens: tokenIds)], [tokenIds])
+    }
+}
+
 /// 用于 WhisperEngine 单元测试的 Mock 后端。
 final class MockWhisperTranscriber: WhisperTranscribing, @unchecked Sendable {
     var transcribeCallCount = 0
     var returnedSegments: [TranscriptionSegment] = []
     var shouldThrowError: Error?
     var lastDecodeOptions: DecodingOptions?
+    var tokenizer: (any WhisperTokenizer)? = MockWhisperTokenizer()
     var transcribeHandler: (([Float], DecodingOptions?) async throws -> [TranscriptionResult])?
 
     init(returnedSegments: [TranscriptionSegment] = []) {
@@ -1110,6 +1166,244 @@ final class WhisperEngineTests: XCTestCase {
 
     func testLiveWhisperKitSkipInCI() throws {
         throw XCTSkip("Skipping live WhisperKit download test in CI")
+    }
+
+    // MARK: - B-5 热词解码提示注入与提示复读过滤单元测试
+
+    /// B-5 验收 1：空热词（或仅空白字符）时 `DecodingOptions.promptTokens` 为 nil，行为与无热词完全一致。
+    func testHotwordsEmptyLeavesPromptTokensNil() async throws {
+        let config = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            hotwords: ["", "   ", "\n\t"],
+            engine: .whisper,
+            speaker: .me
+        )
+        let mockSegment = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.2, text: "今天开会讨论架构")
+        let mockBackend = MockWhisperTranscriber(returnedSegments: [mockSegment])
+        let engine = WhisperEngine(config: config, backend: mockBackend)
+
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        let buffer = makeDummyBuffer()
+        engine.feed(TimedBuffer(buffer: buffer, hostTime: sessionOrigin))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertEqual(segments.map(\.text), ["今天开会讨论架构"])
+        XCTAssertNil(mockBackend.lastDecodeOptions?.promptTokens, "热词为空时 promptTokens 必须为 nil")
+        XCTAssertEqual(engine.activePromptBuildResult?.activeWords, [])
+        XCTAssertEqual(engine.droppedPromptRepetitionCount, 0)
+    }
+
+    /// B-5 验收 2：替身后端收到经 tokenizer 编码后的 `DecodingOptions.promptTokens`，且按 `weight` 降序排列。
+    func testHotwordsPromptInjectionAndWeightSorting() async throws {
+        let config = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            hotwords: ["Scribe", "WhisperKit"],
+            engine: .whisper,
+            speaker: .remote
+        )
+        // 提供带权重热词：SpeechAnalyzer (3.0) > WhisperKit (2.5) > Scribe (默认 1.0)
+        let weighted = [
+            WeightedHotword(word: "WhisperKit", weight: 2.5),
+            WeightedHotword(word: "SpeechAnalyzer", weight: 3.0),
+        ]
+        let options = WhisperEngineOptions(
+            maxPromptTokens: 64,
+            weightedHotwords: weighted
+        )
+        let mockTokenizer = MockWhisperTokenizer()
+        let mockSegment = TranscriptionSegment(
+            id: 1,
+            seek: 0,
+            start: 0.0,
+            end: 2.0,
+            text: "我们在项目里接入了SpeechAnalyzer和WhisperKit进行对比测试"
+        )
+        let mockBackend = MockWhisperTranscriber(returnedSegments: [mockSegment])
+        mockBackend.tokenizer = mockTokenizer
+
+        let engine = WhisperEngine(config: config, backend: mockBackend, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        let buffer = makeDummyBuffer()
+        engine.feed(TimedBuffer(buffer: buffer, hostTime: sessionOrigin))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments.first?.text, "我们在项目里接入了SpeechAnalyzer和WhisperKit进行对比测试")
+
+        // 验证按权重排序后的提示词顺序：SpeechAnalyzer (3.0), WhisperKit (2.5), Scribe (1.0)
+        let expectedPromptText = "SpeechAnalyzer, WhisperKit, Scribe"
+        let expectedTokens = mockTokenizer.encode(text: expectedPromptText)
+        XCTAssertEqual(engine.activePromptBuildResult?.activeWords, ["SpeechAnalyzer", "WhisperKit", "Scribe"])
+        XCTAssertEqual(engine.activePromptBuildResult?.promptText, expectedPromptText)
+        XCTAssertEqual(mockBackend.lastDecodeOptions?.promptTokens, expectedTokens)
+    }
+
+    /// B-5 验收 3：超长热词列表按 `maxPromptTokens` 与 `weight` 排序截断，低权重超限词被丢弃，token 数严格不超过上限。
+    func testHotwordsPromptTruncationByMaxTokensAndWeight() async throws {
+        let weighted = [
+            WeightedHotword(word: "低权重词条Delta", weight: 0.5),
+            WeightedHotword(word: "核心词Alpha", weight: 5.0),
+            WeightedHotword(word: "次高词Beta", weight: 3.0),
+            WeightedHotword(word: "普通词Gamma", weight: 1.0),
+        ]
+        let mockTokenizer = MockWhisperTokenizer()
+        // MockWhisperTokenizer 中每个字符对应 1 个 token：
+        // "核心词Alpha" -> 8 tokens
+        // "核心词Alpha, 次高词Beta" -> 8 + 2 + 7 = 17 tokens
+        // 设置 maxPromptTokens = 18，仅允许前两个最高权重词条进入，后面两个被截断
+        let options = WhisperEngineOptions(
+            maxPromptTokens: 18,
+            weightedHotwords: weighted
+        )
+        let config = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            hotwords: [],
+            engine: .whisper,
+            speaker: .me
+        )
+        let mockSegment = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.5, text: "这里讨论核心词Alpha的实现细节")
+        let mockBackend = MockWhisperTranscriber(returnedSegments: [mockSegment])
+        mockBackend.tokenizer = mockTokenizer
+
+        let engine = WhisperEngine(config: config, backend: mockBackend, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        let buffer = makeDummyBuffer()
+        engine.feed(TimedBuffer(buffer: buffer, hostTime: sessionOrigin))
+        await engine.finish()
+
+        _ = try await collectTask.value
+
+        guard let buildResult = engine.activePromptBuildResult,
+              let receivedTokens = mockBackend.lastDecodeOptions?.promptTokens else {
+            XCTFail("Expected non-nil promptTokens")
+            return
+        }
+
+        XCTAssertEqual(buildResult.activeWords, ["核心词Alpha", "次高词Beta"])
+        XCTAssertEqual(buildResult.truncatedWordCount, 2)
+        XCTAssertLessThanOrEqual(receivedTokens.count, 18)
+        XCTAssertEqual(receivedTokens, mockTokenizer.encode(text: "核心词Alpha, 次高词Beta"))
+    }
+
+    /// B-5 验收 4：检测并丢弃「输出与提示高度重合」的复读片段（包括整串提示复读与多热词纯罗列复读），
+    /// 同时保留正常语境中包含热词的真实发言。
+    func testHotwordPromptRepetitionDetectionAndDrop() async throws {
+        let config = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            hotwords: ["Scribe", "WhisperKit", "ScreenCaptureKit", "GRDB"],
+            engine: .whisper,
+            speaker: .remote
+        )
+        let mockSegments = [
+            // 1. 完整复读提示（标点不同：顿号/句号 vs 逗号）-> 应丢弃
+            TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.0, text: "Scribe、WhisperKit、ScreenCaptureKit、GRDB。"),
+            // 2. 子集多热词纯罗列幻觉 -> 应丢弃
+            TranscriptionSegment(id: 2, seek: 0, start: 1.0, end: 2.0, text: "WhisperKit, ScreenCaptureKit, GRDB"),
+            // 3. 正常会议发言（包含其中 2 个热词，但有完整句子上下文）-> 必须保留
+            TranscriptionSegment(id: 3, seek: 0, start: 2.0, end: 4.5, text: "我们在 Scribe 项目的采集层使用 ScreenCaptureKit 捕获系统声音并写入本地数据库。")
+        ]
+        let mockBackend = MockWhisperTranscriber(returnedSegments: mockSegments)
+        let options = WhisperEngineOptions(enableWordTimestamps: false)
+        let engine = WhisperEngine(config: config, backend: mockBackend, options: options)
+
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        let buffer = makeDummyBuffer()
+        engine.feed(TimedBuffer(buffer: buffer, hostTime: sessionOrigin))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertEqual(segments.count, 1, "两条复读提示的片段应被丢弃，仅保留正常句子")
+        XCTAssertEqual(segments.first?.text, "我们在 Scribe 项目的采集层使用 ScreenCaptureKit 捕获系统声音并写入本地数据库。")
+        XCTAssertEqual(engine.droppedPromptRepetitionCount, 2)
+    }
+
+    /// B-5 验收 5：启用 `enableWordTimestamps` 时，词级路径同样能检测并丢弃复读提示的片段。
+    func testHotwordPromptRepetitionDroppedWithWordTimestamps() async throws {
+        let config = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            hotwords: ["腾讯云", "音视频", "实时转写"],
+            engine: .whisper,
+            speaker: .me
+        )
+        let repeatedWords = [
+            WordTiming(word: "腾讯云，", tokens: [1], start: 0.0, end: 0.4, probability: 0.5),
+            WordTiming(word: "音视频，", tokens: [2], start: 0.4, end: 0.8, probability: 0.5),
+            WordTiming(word: "实时转写。", tokens: [3], start: 0.8, end: 1.2, probability: 0.5),
+        ]
+        let validWords = [
+            WordTiming(word: "今天", tokens: [4], start: 1.5, end: 1.8, probability: 0.95),
+            WordTiming(word: "测试", tokens: [5], start: 1.8, end: 2.1, probability: 0.95),
+            WordTiming(word: "实时转写", tokens: [6], start: 2.1, end: 2.6, probability: 0.95),
+            WordTiming(word: "的延迟表现", tokens: [7], start: 2.6, end: 3.2, probability: 0.95),
+        ]
+        let mockSegments = [
+            TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 1.2, text: "腾讯云，音视频，实时转写。", words: repeatedWords),
+            TranscriptionSegment(id: 2, seek: 0, start: 1.5, end: 3.2, text: "今天测试实时转写的延迟表现", words: validWords),
+        ]
+        let mockBackend = MockWhisperTranscriber(returnedSegments: mockSegments)
+        let options = WhisperEngineOptions(enableWordTimestamps: true)
+        let engine = WhisperEngine(config: config, backend: mockBackend, options: options)
+
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segments: [Segment] = []
+            for try await seg in engine.segments {
+                segments.append(seg)
+            }
+            return segments
+        }
+
+        let buffer = makeDummyBuffer()
+        engine.feed(TimedBuffer(buffer: buffer, hostTime: sessionOrigin))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        XCTAssertEqual(segments.map(\.text), ["今天测试实时转写的延迟表现"])
+        XCTAssertEqual(engine.droppedPromptRepetitionCount, 1)
     }
 }
 

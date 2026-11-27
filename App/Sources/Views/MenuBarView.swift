@@ -299,6 +299,21 @@ public struct MenuBarView: View {
                 .foregroundColor(.secondary.opacity(0.5))
 
             Button(action: {
+                model.checkForUpdates()
+            }) {
+                Text(model.updaterController.menuDisplayTitle)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.updaterController.canCheckForUpdates)
+            .help(model.updaterController.unconfiguredStatusReason ?? model.updaterController.menuTitle)
+
+            Text("·")
+                .font(.caption)
+                .foregroundColor(.secondary.opacity(0.5))
+
+            Button(action: {
                 NSApplication.shared.terminate(nil)
             }) {
                 Text(NSLocalizedString("退出 Scribe", comment: ""))

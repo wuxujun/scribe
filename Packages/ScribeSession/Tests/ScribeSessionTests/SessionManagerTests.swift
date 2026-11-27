@@ -728,4 +728,187 @@ final class SessionManagerTests: XCTestCase {
         XCTAssertEqual(results[0].segment?.text, "对方正常片段")
         XCTAssertTrue(results[0].isFinal)
     }
+
+    // MARK: - AudioTap 旁路测试
+
+    private final class TapRecordCollector: @unchecked Sendable {
+        struct Entry: Equatable {
+            let hostTime: UInt64
+            let speaker: Speaker
+            let bufferObjectID: ObjectIdentifier
+        }
+
+        private let lock = NSLock()
+        private var _entries: [Entry] = []
+
+        var entries: [Entry] {
+            lock.withLock { _entries }
+        }
+
+        func record(_ buffer: TimedBuffer, speaker: Speaker) {
+            let entry = Entry(
+                hostTime: buffer.hostTime,
+                speaker: speaker,
+                bufferObjectID: ObjectIdentifier(buffer.buffer)
+            )
+            lock.withLock { _entries.append(entry) }
+        }
+    }
+
+    /// 验证音频旁路收到与两路转写器完全一致的 buffer（各路顺序、speaker 标记、底层 AVAudioPCMBuffer 引用均一致），且暂停期间不收到 buffer。
+    func testAudioTapReceivesSameBuffersAsTranscriberInOrderWithCorrectSpeaker() async throws {
+        let micBuf1 = TimedBuffer.silence(frames: 160, hostTime: 1001)
+        let micBuf2 = TimedBuffer.silence(frames: 160, hostTime: 1003)
+        let micBuf3 = TimedBuffer.silence(frames: 160, hostTime: 1005)
+        let remoteBuf1 = TimedBuffer.silence(frames: 160, hostTime: 2001)
+        let remoteBuf2 = TimedBuffer.silence(frames: 160, hostTime: 2002)
+
+        let capture = MockCaptureService(script: [
+            .mic(micBuf1),
+            .remote(remoteBuf1)
+        ])
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let collector = TapRecordCollector()
+
+        let manager = SessionManager(
+            captureService: capture,
+            meTranscriber: me,
+            remoteTranscriber: remote,
+            audioTap: { buffer, speaker in
+                collector.record(buffer, speaker: speaker)
+            }
+        )
+
+        try await manager.start()
+
+        capture.push(.mic(micBuf2))
+        capture.push(.remote(remoteBuf2))
+
+        // 暂停期间采集不输出 buffer，旁路自然收不到
+        try await manager.pause()
+        let countAtPause = collector.entries.count
+
+        try await manager.resume()
+        capture.push(.mic(micBuf3))
+
+        try await manager.stop()
+
+        let allEntries = collector.entries
+        let meEntries = allEntries.filter { $0.speaker == .me }
+        let remoteEntries = allEntries.filter { $0.speaker == .remote }
+
+        // 与转写器收到的 hostTime 顺序严格一致
+        XCTAssertEqual(me.fedHostTimes, [1001, 1003, 1005])
+        XCTAssertEqual(meEntries.map(\.hostTime), me.fedHostTimes)
+        XCTAssertEqual(
+            meEntries.map(\.bufferObjectID),
+            [ObjectIdentifier(micBuf1.buffer), ObjectIdentifier(micBuf2.buffer), ObjectIdentifier(micBuf3.buffer)]
+        )
+
+        XCTAssertEqual(remote.fedHostTimes, [2001, 2002])
+        XCTAssertEqual(remoteEntries.map(\.hostTime), remote.fedHostTimes)
+        XCTAssertEqual(
+            remoteEntries.map(\.bufferObjectID),
+            [ObjectIdentifier(remoteBuf1.buffer), ObjectIdentifier(remoteBuf2.buffer)]
+        )
+
+        // 确认暂停前与恢复后数量关系正确
+        XCTAssertLessThanOrEqual(countAtPause, 4)
+        XCTAssertEqual(allEntries.count, 5)
+    }
+
+    /// 验证未注入 audioTap（默认 nil）时行为不变，全流程正常。
+    func testAudioTapNilPreservesDefaultBehavior() async throws {
+        let capture = MockCaptureService(script: [
+            .mic(.silence(frames: 160, hostTime: 3001)),
+            .remote(.silence(frames: 160, hostTime: 3002))
+        ])
+        let meScript = [Segment(speaker: .me, start: 0.1, end: 0.5, text: "无旁路测试", isFinal: true)]
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me), script: meScript)
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+
+        let manager = SessionManager(
+            captureServiceFactory: { capture },
+            meTranscriberFactory: { me },
+            remoteTranscriberFactory: { remote },
+            audioTap: nil
+        )
+
+        try await manager.start()
+        try await manager.stop()
+
+        let finalState = await manager.state
+        XCTAssertEqual(finalState, .done)
+        XCTAssertEqual(me.fedHostTimes, [3001])
+        XCTAssertEqual(remote.fedHostTimes, [3002])
+        let segments = try await collect(await manager.meSegments)
+        XCTAssertEqual(segments, meScript)
+    }
+
+    /// 验证旁路实现慢（替身中异步消费 sleep 或回调中短暂延迟）不影响转写与停止。
+    func testSlowAudioTapDoesNotAffectTranscriptionOrStop() async throws {
+        let meScript = [
+            Segment(speaker: .me, start: 0.1, end: 1.0, text: "慢旁路下正常转写", isFinal: true)
+        ]
+        let remoteScript = [
+            Segment(speaker: .remote, start: 0.2, end: 1.2, text: "对方也正常转写", isFinal: true)
+        ]
+        let capture = MockCaptureService(script: [
+            .mic(.silence(frames: 160, hostTime: 4001)),
+            .remote(.silence(frames: 160, hostTime: 4002)),
+            .mic(.silence(frames: 160, hostTime: 4003))
+        ])
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me), script: meScript)
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote), script: remoteScript)
+        let collector = TapRecordCollector()
+
+        // 模拟慢速旁路消费者：回调入队后后台慢速 sleep（500ms），以及回调内微小 sleep（10ms），验证不阻塞转写与 stop 完成
+        let (tapStream, tapContinuation) = AsyncStream.makeStream(
+            of: (TimedBuffer, Speaker).self,
+            bufferingPolicy: .unbounded
+        )
+        let slowWorker = Task {
+            for await (buf, spk) in tapStream {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                _ = (buf, spk)
+            }
+        }
+        defer {
+            tapContinuation.finish()
+            slowWorker.cancel()
+        }
+
+        let manager = SessionManager(
+            captureService: capture,
+            meTranscriber: me,
+            remoteTranscriber: remote,
+            audioTap: { buffer, speaker in
+                Thread.sleep(forTimeInterval: 0.01)
+                collector.record(buffer, speaker: speaker)
+                tapContinuation.yield((buffer, speaker))
+            }
+        )
+
+        let mergedStream = await manager.mergedSegments
+        let mergedTask = Task {
+            try await self.collect(mergedStream)
+        }
+
+        try await withTimeout(seconds: 1.5) {
+            try await manager.start()
+            try await manager.stop()
+        }
+
+        let finalState = await manager.state
+        XCTAssertEqual(finalState, .done)
+
+        // 停止完成时，旁路的全部调用均已在采集流结束前完成
+        XCTAssertEqual(collector.entries.count, 3)
+        XCTAssertEqual(me.fedHostTimes, [4001, 4003])
+        XCTAssertEqual(remote.fedHostTimes, [4002])
+
+        let mutations = try await mergedTask.value
+        XCTAssertEqual(mutations.compactMap { $0.segment?.text }, ["慢旁路下正常转写", "对方也正常转写"])
+    }
 }

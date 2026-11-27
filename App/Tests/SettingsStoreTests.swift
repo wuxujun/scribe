@@ -95,6 +95,7 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.aiAPIKey, "")
         XCTAssertEqual(store.aiCleaningMode, .off)
         XCTAssertEqual(store.retentionDays, 0)
+        XCTAssertTrue(store.automaticallyChecksForUpdates)
     }
 
     // MARK: - 读写持久化测试
@@ -133,6 +134,7 @@ final class SettingsStoreTests: XCTestCase {
         store.aiModel = "qwen2.5:7b"
         store.aiCleaningMode = .ruleBased
         store.retentionDays = 30
+        store.automaticallyChecksForUpdates = false
 
         await store.flushPendingWrites()
 
@@ -164,6 +166,7 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.aiModel, "qwen2.5:7b")
         XCTAssertEqual(reloaded.aiCleaningMode, .ruleBased)
         XCTAssertEqual(reloaded.retentionDays, 30)
+        XCTAssertFalse(reloaded.automaticallyChecksForUpdates)
     }
 
     // MARK: - 类型错误旧值回退默认

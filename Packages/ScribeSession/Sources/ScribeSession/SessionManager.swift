@@ -41,6 +41,16 @@ public actor SessionManager {
     public typealias TranscriberFactory = @Sendable () -> Transcriber
     /// AudioCaptureService 工厂闭包类型。
     public typealias CaptureServiceFactory = @Sendable () -> AudioCaptureService
+    /// 音频旁路回调闭包类型。
+    ///
+    /// - Parameters:
+    ///   - buffer: 采集到的音频帧及其宿主机时间戳。**所有权与只读约束**：`buffer` 由转写器与旁路共享引用，旁路实现严禁就地修改 `buffer.buffer` 中的音频采样数据或帧长；如需异步处理或修改，必须在旁路内部自行拷贝或消费。
+    ///   - speaker: 该路音频对应的说话人（`.me` 表示麦克风，`.remote` 表示系统声音）。
+    /// - Note:
+    ///   - **调用线程**：在 `SessionManager` 内部的两路音频转发 `Task`（Swift Concurrency 协作线程池，非实时音频硬件回调线程）中、紧随 `Transcriber.feed(_:)` 之后同步调用；两路（`.me` 与 `.remote`）可能并发触发回调。
+    ///   - **非阻塞约束**：旁路实现必须非阻塞（仅做轻量入队，如 `AsyncStream.Continuation.yield`），不得执行耗时 I/O、重计算或阻塞等待；`SessionManager` 不会等待旁路的后续异步落盘完成。
+    ///   - **生命周期**：暂停期间采集服务不输出 buffer，旁路自然不会收到回调；停止流程中，旁路的最后一次调用发生在采集流结束、`Transcriber.finish()` 之前。
+    public typealias AudioTap = @Sendable (TimedBuffer, Speaker) -> Void
 
     /// 当前会话状态。
     public private(set) var state: SessionState = .idle
@@ -96,6 +106,7 @@ public actor SessionManager {
     private let clock: any Clock<Duration>
     private let filter: any MergedSegmentFilter
     private let mergerConfiguration: SegmentMergerConfiguration
+    private let audioTap: AudioTap?
 
     private let statesContinuation: AsyncStream<SessionState>.Continuation
     private let meContinuation: AsyncThrowingStream<Segment, Error>.Continuation
@@ -144,6 +155,10 @@ public actor SessionManager {
     ///   - crosstalkConfiguration: 串音去重过滤器配置，默认启用（戴耳机时可通过设置关闭）。
     ///   - filter: 自定义合并片段过滤器；若提供则使用该过滤器，否则默认使用基于 `crosstalkConfiguration` 与 `clock` 构建的 `CrosstalkFilter`。
     ///   - mergerConfiguration: 片段合并器配置，默认 1.5 秒容忍窗口、4.0 秒沉默超时、5.0 秒最大滞留。
+    ///   - audioTap: 可选的音频旁路回调，在两路转发 `Task` 中 `feed` 之后调用。
+    ///     - **调用线程**：在 `SessionManager` 内部的两路音频转发 `Task`（Swift Concurrency 协作线程池）中调用，`.me` 与 `.remote` 两路可能并发调用。
+    ///     - **所有权**：传入的 `TimedBuffer` 为只读共享引用，旁路实现**不得修改** `buffer` 内容。
+    ///     - **非阻塞**：旁路实现**不得阻塞**（只做非阻塞入队），`SessionManager` 不等待其后续工作；停止流程中最后一次调用发生在采集流结束之前。
     public init(
         captureServiceFactory: @escaping CaptureServiceFactory,
         meTranscriberFactory: @escaping TranscriberFactory,
@@ -152,7 +167,8 @@ public actor SessionManager {
         clock: any Clock<Duration> = ContinuousClock(),
         crosstalkConfiguration: CrosstalkFilterConfiguration = .init(),
         filter: (any MergedSegmentFilter)? = nil,
-        mergerConfiguration: SegmentMergerConfiguration = .init()
+        mergerConfiguration: SegmentMergerConfiguration = .init(),
+        audioTap: AudioTap? = nil
     ) {
         self.captureServiceFactory = captureServiceFactory
         self.meTranscriberFactory = meTranscriberFactory
@@ -161,6 +177,7 @@ public actor SessionManager {
         self.clock = clock
         self.filter = filter ?? CrosstalkFilter(configuration: crosstalkConfiguration, clock: clock)
         self.mergerConfiguration = mergerConfiguration
+        self.audioTap = audioTap
 
         (self.states, self.statesContinuation) = AsyncStream.makeStream(
             of: SessionState.self,
@@ -207,6 +224,7 @@ public actor SessionManager {
     ///   - crosstalkConfiguration: 串音去重过滤器配置。
     ///   - filter: 自定义合并片段过滤器。
     ///   - mergerConfiguration: 片段合并器配置。
+    ///   - audioTap: 可选的音频旁路回调（在两路转发 `Task` 中调用；`buffer` 只读不得修改；必须非阻塞只入队）。
     public init(
         captureService: AudioCaptureService,
         meTranscriberFactory: @escaping TranscriberFactory,
@@ -215,7 +233,8 @@ public actor SessionManager {
         clock: any Clock<Duration> = ContinuousClock(),
         crosstalkConfiguration: CrosstalkFilterConfiguration = .init(),
         filter: (any MergedSegmentFilter)? = nil,
-        mergerConfiguration: SegmentMergerConfiguration = .init()
+        mergerConfiguration: SegmentMergerConfiguration = .init(),
+        audioTap: AudioTap? = nil
     ) {
         self.init(
             captureServiceFactory: { captureService },
@@ -225,7 +244,8 @@ public actor SessionManager {
             clock: clock,
             crosstalkConfiguration: crosstalkConfiguration,
             filter: filter,
-            mergerConfiguration: mergerConfiguration
+            mergerConfiguration: mergerConfiguration,
+            audioTap: audioTap
         )
     }
 
@@ -240,6 +260,7 @@ public actor SessionManager {
     ///   - crosstalkConfiguration: 串音去重过滤器配置。
     ///   - filter: 自定义合并片段过滤器。
     ///   - mergerConfiguration: 片段合并器配置。
+    ///   - audioTap: 可选的音频旁路回调（在两路转发 `Task` 中调用；`buffer` 只读不得修改；必须非阻塞只入队）。
     public init(
         captureService: AudioCaptureService,
         meTranscriber: Transcriber,
@@ -248,7 +269,8 @@ public actor SessionManager {
         clock: any Clock<Duration> = ContinuousClock(),
         crosstalkConfiguration: CrosstalkFilterConfiguration = .init(),
         filter: (any MergedSegmentFilter)? = nil,
-        mergerConfiguration: SegmentMergerConfiguration = .init()
+        mergerConfiguration: SegmentMergerConfiguration = .init(),
+        audioTap: AudioTap? = nil
     ) {
         self.init(
             captureServiceFactory: { captureService },
@@ -258,7 +280,8 @@ public actor SessionManager {
             clock: clock,
             crosstalkConfiguration: crosstalkConfiguration,
             filter: filter,
-            mergerConfiguration: mergerConfiguration
+            mergerConfiguration: mergerConfiguration,
+            audioTap: audioTap
         )
     }
 
@@ -526,11 +549,13 @@ public actor SessionManager {
 
     private func startAudioPumps(capture: AudioCaptureService, me: Transcriber, remote: Transcriber) {
         let meGate = self.meGate
+        let audioTap = self.audioTap
         let micTask = Task {
             for await buffer in capture.micAudio {
                 if meGate.isOpen {
                     me.feed(buffer)
                 }
+                audioTap?(buffer, .me)
             }
         }
         micAudioTask = micTask
@@ -541,6 +566,7 @@ public actor SessionManager {
                 if remoteGate.isOpen {
                     remote.feed(buffer)
                 }
+                audioTap?(buffer, .remote)
             }
         }
         remoteAudioTask = remoteTask

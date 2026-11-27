@@ -113,10 +113,21 @@ public protocol ScribeRepository: Sendable {
     /// - Returns: 实际删除的空会话条数。
     @discardableResult
     func cleanupEmptyUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> Int
+
+    // MARK: - Audio Archive Cleanup (D-6b)
+    /// 删除指定会话关联的音频归档目录（`<baseDirectoryURL>/Scribe/Audio/<sessionId>/`）。
+    /// - Parameter sessionId: 会话 ID。
+    /// - Returns: 若目录原本存在且被成功删除返回 `true`，否则返回 `false`。
+    @discardableResult
+    func deleteAudio(sessionId: UUID) -> Bool
 }
 
 // MARK: - Default Async Implementations
 extension ScribeRepository {
+    @discardableResult
+    public func deleteAudio(sessionId: UUID) -> Bool {
+        AudioArchiveWriter.deleteAudio(sessionId: sessionId)
+    }
     public func insertSessionAsync(_ session: SessionRecord) async throws {
         try await Task.detached {
             try self.insertSession(session)

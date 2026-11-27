@@ -88,12 +88,23 @@ public enum ASRFactory {
         environment: (any ASREnvironment)? = nil
     ) async throws -> (transcriber: any Transcriber, decision: ASRFactoryDecision) {
         let env = environment ?? DefaultASREnvironment.shared
-        let decision = try await resolveDecision(for: config, options: options, environment: env)
+        let rawDecision = try await resolveDecision(for: config, options: options, environment: env)
+        let hotwordsCount = WhisperHotwordPromptBuilder.resolveOrderedHotwords(
+            configHotwords: config.hotwords,
+            weightedHotwords: options.weightedHotwords
+        ).count
+        let decision = ASRFactoryDecision(
+            requestedEngine: rawDecision.requestedEngine,
+            selectedEngine: rawDecision.selectedEngine,
+            isFallback: rawDecision.isFallback,
+            reason: rawDecision.reason,
+            configuredHotwordsCount: hotwordsCount
+        )
 
         if decision.isFallback {
-            logger.warning("\(decision.description)")
+            logger.warning("\(decision.description, privacy: .public)")
         } else {
-            logger.info("\(decision.description)")
+            logger.info("\(decision.description, privacy: .public)")
         }
 
         var effectiveConfig = config
@@ -107,6 +118,9 @@ public enum ASRFactory {
             } else {
                 var whisperOptions = WhisperEngineOptions()
                 whisperOptions.enableScriptNormalization = options.enableScriptNormalization
+                whisperOptions.maxPromptTokens = options.maxPromptTokens
+                whisperOptions.weightedHotwords = options.weightedHotwords
+                whisperOptions.promptRepetitionSimilarityThreshold = options.promptRepetitionSimilarityThreshold
                 transcriber = WhisperEngine(
                     config: effectiveConfig,
                     modelName: options.modelName,
@@ -133,6 +147,9 @@ public enum ASRFactory {
                         effectiveConfig.engine = .whisper
                         var whisperOptions = WhisperEngineOptions()
                         whisperOptions.enableScriptNormalization = options.enableScriptNormalization
+                        whisperOptions.maxPromptTokens = options.maxPromptTokens
+                        whisperOptions.weightedHotwords = options.weightedHotwords
+                        whisperOptions.promptRepetitionSimilarityThreshold = options.promptRepetitionSimilarityThreshold
                         transcriber = WhisperEngine(
                             config: effectiveConfig,
                             modelName: options.modelName,

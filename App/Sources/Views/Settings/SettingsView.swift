@@ -13,6 +13,14 @@ public struct SettingsView: View {
 
     public var body: some View {
         TabView {
+            GeneralSettingsTab(
+                store: settingsStore,
+                updaterController: appModel.updaterController
+            )
+            .tabItem {
+                Label(NSLocalizedString("通用", comment: ""), systemImage: "gearshape")
+            }
+
             TranscriptionSettingsTab(
                 store: settingsStore,
                 isRecordingActive: appModel.hasActiveSession,

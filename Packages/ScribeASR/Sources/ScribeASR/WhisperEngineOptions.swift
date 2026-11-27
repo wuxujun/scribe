@@ -92,6 +92,26 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     /// 理由：重叠区在相邻窗口中常因边界截断或上下文差异出现少量同音字替换或单字增删，0.25 可容忍此类偏差同时防止无关文本误匹配。
     public var fuzzyOverlapMaxEditDistanceRatio: Double
 
+    /// 热词解码提示（`DecodingOptions.promptTokens`）的最大 token 数上限（任务 B-5）。
+    ///
+    /// 默认 64（待实测；同时受 WhisperKit 底层 `(Constants.maxTokenContext / 2) - 1 = 111` 约束）。
+    /// 理由：Whisper 解码器总上下文窗口为 224 tokens，控制在 64 tokens 以内既可容纳约 15~30 个常见中英文专业术语/人名，
+    /// 又能为当前窗口的正文采样保留充裕的 token 空间，并降低过长提示引发模型幻觉或复读的概率。
+    public var maxPromptTokens: Int
+
+    /// 带权重的热词列表（可选，与 `ScribeStorage` 的 `hotwords` 表 `word` / `weight` 对应）。
+    ///
+    /// 当非空时，`WhisperEngine` 按 `weight` 降序排序并在 `maxPromptTokens` 上限内截断；
+    /// 若 `ASRConfig.hotwords` 中还有其他未列出的词，则以默认权重 `1.0` 合并参与构建。
+    public var weightedHotwords: [WeightedHotword]
+
+    /// 判定模型输出为「复读解码提示内容」的归一化相似度阈值（0.5 ... 1.0，任务 B-5）。
+    ///
+    /// 默认 0.75（待实测）。
+    /// 理由：当音频处于底噪或弱尾音时，Whisper 可能把 `promptTokens` 中的热词清单原样或带少量标点/变体复读出来；
+    /// 0.75 可有效拦截整段复读或多热词罗列，同时保留包含单个热词的正常发言。
+    public var promptRepetitionSimilarityThreshold: Double
+
     /// 初始化 Whisper 引擎配置。
     /// - Parameters:
     ///   - windowDuration: 滑动窗口总时长（秒），默认 5.0 秒。
@@ -108,6 +128,9 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     ///   - fuzzyOverlapMaxTailLength: 模糊重叠比对的尾部最大字符数（默认 30，待实测）。
     ///   - fuzzyOverlapMinMatchLength: 模糊重叠触发裁剪的最小对齐长度（默认 2，待实测）。
     ///   - fuzzyOverlapMaxEditDistanceRatio: 模糊重叠允许的最大归一化编辑距离比例（默认 0.25，待实测）。
+    ///   - maxPromptTokens: 热词解码提示的最大 token 数上限（默认 64，待实测）。
+    ///   - weightedHotwords: 可选的带权重热词列表（默认空，使用 `ASRConfig.hotwords` 默认权重 1.0）。
+    ///   - promptRepetitionSimilarityThreshold: 提示复读检测的相似度阈值（默认 0.75，待实测）。
     public init(
         windowDuration: TimeInterval = 5.0,
         overlapDuration: TimeInterval = 1.0,
@@ -122,7 +145,10 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         enableWordTimestamps: Bool = true,
         fuzzyOverlapMaxTailLength: Int = 30,
         fuzzyOverlapMinMatchLength: Int = 2,
-        fuzzyOverlapMaxEditDistanceRatio: Double = 0.25
+        fuzzyOverlapMaxEditDistanceRatio: Double = 0.25,
+        maxPromptTokens: Int = 64,
+        weightedHotwords: [WeightedHotword] = [],
+        promptRepetitionSimilarityThreshold: Double = 0.75
     ) {
         let validWindow = max(0.5, windowDuration)
         let validOverlap = max(0.0, min(overlapDuration, validWindow * 0.8))
@@ -140,6 +166,9 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         self.fuzzyOverlapMaxTailLength = max(2, fuzzyOverlapMaxTailLength)
         self.fuzzyOverlapMinMatchLength = max(1, fuzzyOverlapMinMatchLength)
         self.fuzzyOverlapMaxEditDistanceRatio = max(0.0, min(1.0, fuzzyOverlapMaxEditDistanceRatio))
+        self.maxPromptTokens = max(0, maxPromptTokens)
+        self.weightedHotwords = weightedHotwords
+        self.promptRepetitionSimilarityThreshold = max(0.5, min(1.0, promptRepetitionSimilarityThreshold))
     }
 
     /// 滑动窗口步长（秒）= 窗口总时长 - 重叠时长。

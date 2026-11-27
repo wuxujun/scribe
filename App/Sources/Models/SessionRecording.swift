@@ -15,4 +15,8 @@ public protocol SessionRecording: Sendable {
 }
 
 // 扩展 ScribeStorage 中的 SessionRecorder 以遵从 SessionRecording 协议
-extension SessionRecorder: SessionRecording {}
+extension SessionRecorder: SessionRecording {
+    public func end(endedAt: Date) async {
+        await self.end(endedAt: endedAt, audioPath: nil)
+    }
+}

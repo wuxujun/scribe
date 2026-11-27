@@ -18,6 +18,8 @@ public struct BenchmarkItem: Codable, Sendable, Identifiable {
     public let durationSec: Double?
     /// 说话人数量（可选）
     public let speakers: Int?
+    /// 该样本专属的评测热词列表（可选，任务 B-5）
+    public let hotwords: [String]?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -27,6 +29,7 @@ public struct BenchmarkItem: Codable, Sendable, Identifiable {
         case notes
         case durationSec = "duration_sec"
         case speakers
+        case hotwords
     }
 
     public init(
@@ -36,7 +39,8 @@ public struct BenchmarkItem: Codable, Sendable, Identifiable {
         scene: String,
         notes: String? = nil,
         durationSec: Double? = nil,
-        speakers: Int? = nil
+        speakers: Int? = nil,
+        hotwords: [String]? = nil
     ) {
         self.id = id
         self.audio = audio
@@ -45,6 +49,7 @@ public struct BenchmarkItem: Codable, Sendable, Identifiable {
         self.notes = notes
         self.durationSec = durationSec
         self.speakers = speakers
+        self.hotwords = hotwords
     }
 }
 
@@ -54,16 +59,27 @@ public struct BenchmarkManifest: Codable, Sendable {
     public let version: Int
     /// 清单描述
     public let description: String
+    /// 全局默认评测热词列表（可选，任务 B-5）
+    public let defaultHotwords: [String]?
     /// 素材条目列表
     public let items: [BenchmarkItem]
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case description
+        case defaultHotwords = "default_hotwords"
+        case items
+    }
 
     public init(
         version: Int = 1,
         description: String = "",
+        defaultHotwords: [String]? = nil,
         items: [BenchmarkItem] = []
     ) {
         self.version = version
         self.description = description
+        self.defaultHotwords = defaultHotwords
         self.items = items
     }
 
