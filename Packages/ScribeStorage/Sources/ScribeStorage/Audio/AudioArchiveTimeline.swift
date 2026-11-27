@@ -57,22 +57,25 @@ public struct AudioHostTimeConverter: Sendable, Equatable {
 
 /// 单声道音频归档时间轴对齐状态机（纯值类型）。
 ///
-/// ### 设计目标（任务 D-6b 第 2 条）
-/// 1. **以 `sessionOrigin` 为 0 秒起点**：`me.m4a` 与 `remote.m4a` 两路文件均以同一个 `sessionOrigin` 为 `0.0 s` 基准；
-/// 2. **整数帧计数器消除浮点累计漂移**：以精确的已写入总帧数 `writtenFrames: Int64` 维护当前文件末尾位置
-///    `currentEndSeconds = Double(writtenFrames) / sampleRate`，保证数小时长会话不会因逐包浮点累加产生漂移；
-/// 3. **正向间隙补静音（暂停、上游丢弃、单路晚启动）**：
-///    - 当观测时间比当前已写末尾 `currentEndSeconds` 超出 `gapThreshold`（默认 `0.02 s`，即 20 ms）时，
-///      精确补齐 `round(delta * sampleRate)` 帧静音，使写入位置重新锚定到真实时间轴
-///      （例如单路晚启动 `0.15 s` 或暂停 `3 s`，均超过 `0.02 s` 阈值，会被精确补齐静音；
-///      而首包 2 ms 以内的微小回调抖动不会误插入额外静音帧）；
-/// 4. **负向偏差与重叠裁剪（Overlap Dropping）**：
-///    - 在抖动容忍窗口 `jitterTolerance`（默认 `0.02 s`）以内的微小正负抖动（例如采集回调抖动或重采样分块边界），
-///      直接按样本无缝拼接，避免产生咔哒声（click/pop）；
-///    - 当 `observedStartSeconds < currentEndSeconds - jitterTolerance`（出现明显时间重叠或时间戳回退）时，
-///      计算重叠帧数 `overlapFrames = round((currentEndSeconds - observedStartSeconds) * sampleRate)`：
-///      若整包都在已写入区间内则整包丢弃；若部分重叠则丢弃前部重叠帧、仅写入尾部新增帧；
-///    - 若传入帧的起始时间早于 `sessionOrigin`（`observedStartSeconds < 0`），自动裁剪 `t < 0` 的部分。
+/// ### 设计目标（任务 D-6b 修订，对齐 `ScribeASR.AnalyzerTimeline` / KI-5）
+/// `Docs/capture-notes.md` 实测记录麦克风回调抖动最大约 48 ms。若逐 buffer 按 20 ms 阈值依据 `hostTime` 裁剪或补静音，
+/// 正常连续音频会被反复「裁剪真实样本 + 插入静音」，造成 `.m4a` 断字与咔哒声（click/pop）。
+///
+/// 因此本状态机采用**首包锚定 + 后续按样本数连续拼接 + 大间隙重定位 + 极端漂移兜底**策略：
+/// 1. **首个有效 buffer 相对 `sessionOrigin` 定位**：
+///    - 早于 `sessionOrigin`（`t < 0`）的部分先裁剪掉（若整包均在 `t < 0` 则整包丢弃，等待下一个有效包完成首包定位）；
+///    - 晚于 `sessionOrigin`（`t > 0`）时前置补齐 `round(t * sampleRate)` 帧静音，保证单路晚启动（如 remote 晚 0.15 s）精确对齐；
+/// 2. **后续 buffer 默认按已写入样本数连续拼接**：
+///    - 完成首包定位后，默认按精确整数帧计数 `writtenFrames: Int64` 无缝追加，不因 `hostTime` 回调抖动（如 ±50 ms）插入静音或丢弃样本；
+/// 3. **正向大间隙重新定位（Reanchor）**：
+///    - 仅当观测时间比当前已写末尾 `currentEndSeconds` 晚出超过 `reanchorThreshold`（默认 `0.2 s`，可配置，如暂停/恢复或上游丢弃）时，
+///      才重新定位并补齐 `round(delta * sampleRate)` 帧静音，同时 `reanchorCount += 1`；
+/// 4. **负向偏差（偏早）保护与时钟漂移兜底（Drift Limit）**：
+///    - 当 `observedStartSeconds < currentEndSeconds` 时，一律不因常规抖动裁剪真实样本、不倒退，仅更新 `maxNegativeDriftSeconds` 偏差统计；
+///    - 仅当偏早幅度超过 `driftLimit`（默认 `0.5 s`，可配置，即 `currentEndSeconds - observedStartSeconds > driftLimit`）时才触发重叠裁剪，
+///      并通过 `Plan.didTriggerDriftTrim` 通知调用方记录限频日志（`privacy: .public`）。这是对极端时钟漂移或重复包的兜底，正常录制不应触发；
+/// 5. **可观测性指标**：
+///    - 统计重新定位次数 `reanchorCount`、最大正偏差 `maxPositiveDriftSeconds`（`>= 0`）、最大负偏差 `maxNegativeDriftSeconds`（`<= 0`）。
 public struct AudioArchiveTimeline: Sendable, Equatable {
     /// 单次输入 buffer 经时间轴计算后的写入计划。
     public struct Plan: Sendable, Equatable {
@@ -88,25 +91,73 @@ public struct AudioArchiveTimeline: Sendable, Equatable {
         public let totalWrittenFramesAfter: Int64
         /// 本次操作完成后时间轴的最新结束秒数（相对 `sessionOrigin`）。
         public let endSecondsAfter: TimeInterval
+        /// 本次推进是否触发了重新定位补静音（不含首个 buffer 的初始晚启动补静音）。
+        public let didReanchor: Bool
+        /// 本次推进是否因累计偏早超过 `driftLimit` 触发了兜底裁剪（供调用方记录限频日志）。
+        public let didTriggerDriftTrim: Bool
+        /// 本次观测到的时间偏差 `observedStartSeconds - expectedEndSeconds`（秒；正值表示偏晚，负值表示偏早）。
+        public let observedDriftSeconds: TimeInterval
+
+        public init(
+            silenceFramesToPrepend: AVAudioFrameCount,
+            sourceFrameOffset: AVAudioFrameCount,
+            framesToWrite: AVAudioFrameCount,
+            droppedOverlapFrames: AVAudioFrameCount,
+            totalWrittenFramesAfter: Int64,
+            endSecondsAfter: TimeInterval,
+            didReanchor: Bool = false,
+            didTriggerDriftTrim: Bool = false,
+            observedDriftSeconds: TimeInterval = 0
+        ) {
+            self.silenceFramesToPrepend = silenceFramesToPrepend
+            self.sourceFrameOffset = sourceFrameOffset
+            self.framesToWrite = framesToWrite
+            self.droppedOverlapFrames = droppedOverlapFrames
+            self.totalWrittenFramesAfter = totalWrittenFramesAfter
+            self.endSecondsAfter = endSecondsAfter
+            self.didReanchor = didReanchor
+            self.didTriggerDriftTrim = didTriggerDriftTrim
+            self.observedDriftSeconds = observedDriftSeconds
+        }
     }
+
+    /// 默认触发重新定位的正向间隙阈值（0.2 秒）。
+    public static let defaultReanchorThreshold: TimeInterval = 0.2
+    /// 默认触发兜底裁剪的负向累计偏早上限（0.5 秒）。
+    public static let defaultDriftLimit: TimeInterval = 0.5
 
     /// 目标文件采样率（Hz），默认 `16_000`。
     public let sampleRate: Double
-    /// 后续连续包触发补静音的正向间隙阈值（秒），默认 `0.02`（20 ms）。
-    public let gapThreshold: TimeInterval
-    /// 后续连续包触发重叠丢弃的负向偏差阈值（秒），默认 `0.02`（20 ms）。
-    public let jitterTolerance: TimeInterval
+    /// 后续连续包触发重新定位并补静音的正向间隙阈值（秒），默认 `0.2`（200 ms）。
+    public let reanchorThreshold: TimeInterval
+    /// 后续连续包触发兜底裁剪的累计偏早上限（秒），默认 `0.5`（500 ms）。
+    public let driftLimit: TimeInterval
 
+    /// 兼容属性：等同于 `reanchorThreshold`。
+    public var gapThreshold: TimeInterval { reanchorThreshold }
+    /// 兼容属性：等同于 `driftLimit`。
+    public var jitterTolerance: TimeInterval { driftLimit }
+
+    /// 是否已完成首个有效 buffer 的初始锚定。
+    public private(set) var isAnchored: Bool = false
     /// 当前轨道已写入文件的总样本帧数（含静音帧与实际音频帧）。
     public private(set) var writtenFrames: Int64 = 0
-    /// 累计已补充的静音总帧数。
+    /// 累计已补充的静音总帧数（含首包晚启动静音与后续重定位静音）。
     public private(set) var totalSilenceFramesInserted: Int64 = 0
-    /// 累计已丢弃的重叠总帧数。
+    /// 累计已丢弃的重叠或早于起点总帧数。
     public private(set) var totalOverlapFramesDropped: Int64 = 0
-    /// 触发正向间隙重对齐（补静音）的次数。
+    /// 后续包因超过 `reanchorThreshold` 触发重新定位的次数（不含首包初始定位）。
+    public private(set) var reanchorCount: Int = 0
+    /// 触发正向间隙补静音的总次数（含首包晚启动补静音与后续重定位）。
     public private(set) var gapCorrectionCount: Int = 0
-    /// 触发重叠裁剪的次数。
+    /// 触发裁剪（首包早于起点或后续超过 `driftLimit` 兜底裁剪）的次数。
     public private(set) var overlapDropCount: Int = 0
+    /// 后续包因累计偏早超过 `driftLimit` 触发兜底裁剪的次数。
+    public private(set) var driftTrimCount: Int = 0
+    /// 观测到的最大正向时间偏差（秒，`>= 0`，即 `max(0, observedStart - expectedEnd)`）。
+    public private(set) var maxPositiveDriftSeconds: TimeInterval = 0
+    /// 观测到的最大负向时间偏差（秒，`<= 0`，即 `min(0, observedStart - expectedEnd)`，越负表示偏早越多）。
+    public private(set) var maxNegativeDriftSeconds: TimeInterval = 0
 
     /// 当前已写入音频对应的文件时长（秒，相对 `sessionOrigin`）。
     public var currentEndSeconds: TimeInterval {
@@ -114,19 +165,32 @@ public struct AudioArchiveTimeline: Sendable, Equatable {
         return Double(writtenFrames) / sampleRate
     }
 
-    /// 创建音频归档时间轴对齐器。
+    /// 创建音频归档时间轴状态机。
     /// - Parameters:
     ///   - sampleRate: 文件采样率（Hz），默认 `16_000`。
-    ///   - gapThreshold: 后续包触发补静音的最小正向间隙（秒），默认 `0.02`（20 ms）。
-    ///   - jitterTolerance: 后续包触发丢弃重叠的最小负向偏差（秒），默认 `0.02`（20 ms）。
+    ///   - reanchorThreshold: 后续包触发重新定位补静音的最小正向间隙（秒），默认 `0.2`（200 ms）。
+    ///   - driftLimit: 后续包触发兜底裁剪的最小负向偏早阈值（秒），默认 `0.5`（500 ms）。
     public init(
         sampleRate: Double = 16_000,
-        gapThreshold: TimeInterval = 0.02,
-        jitterTolerance: TimeInterval = 0.02
+        reanchorThreshold: TimeInterval = AudioArchiveTimeline.defaultReanchorThreshold,
+        driftLimit: TimeInterval = AudioArchiveTimeline.defaultDriftLimit
     ) {
         self.sampleRate = max(1, sampleRate)
-        self.gapThreshold = max(0, gapThreshold)
-        self.jitterTolerance = max(0, jitterTolerance)
+        self.reanchorThreshold = max(0, reanchorThreshold)
+        self.driftLimit = max(0, driftLimit)
+    }
+
+    /// 兼容旧参数名的初始化方法（将 `gapThreshold` 映射为 `reanchorThreshold`，`jitterTolerance` 映射为 `driftLimit`）。
+    public init(
+        sampleRate: Double = 16_000,
+        gapThreshold: TimeInterval,
+        jitterTolerance: TimeInterval
+    ) {
+        self.init(
+            sampleRate: sampleRate,
+            reanchorThreshold: gapThreshold,
+            driftLimit: jitterTolerance
+        )
     }
 
     /// 根据输入音频块的观测起始时间（相对 `sessionOrigin` 秒数）与帧数推进时间轴，返回写入计划。
@@ -150,44 +214,42 @@ public struct AudioArchiveTimeline: Sendable, Equatable {
         }
 
         let totalInputFrames = Int64(frameCount)
-        var effectiveStartSeconds = observedStartSeconds
-        var initialOffsetFrames: Int64 = 0
 
-        // 1. 若 buffer 起始时间早于 sessionOrigin (t < 0)，先裁剪掉 t < 0 的头部帧
-        if effectiveStartSeconds < 0 {
-            let framesBeforeOrigin = Int64((-effectiveStartSeconds * sampleRate).rounded())
-            if framesBeforeOrigin >= totalInputFrames {
-                totalOverlapFramesDropped += totalInputFrames
-                overlapDropCount += 1
-                return Plan(
-                    silenceFramesToPrepend: 0,
-                    sourceFrameOffset: frameCount,
-                    framesToWrite: 0,
-                    droppedOverlapFrames: frameCount,
-                    totalWrittenFramesAfter: writtenFrames,
-                    endSecondsAfter: currentEndSeconds
-                )
-            } else if framesBeforeOrigin > 0 {
-                initialOffsetFrames = framesBeforeOrigin
-                effectiveStartSeconds = 0
-            } else {
-                effectiveStartSeconds = 0
+        // MARK: 1. 首个有效 buffer：按 hostTime 相对 sessionOrigin 定位
+        if !isAnchored {
+            var effectiveStartSeconds = observedStartSeconds
+            var initialOffsetFrames: Int64 = 0
+
+            // 早于 sessionOrigin (t < 0) 的部分裁掉
+            if effectiveStartSeconds < 0 {
+                let framesBeforeOrigin = Int64((-effectiveStartSeconds * sampleRate).rounded())
+                if framesBeforeOrigin >= totalInputFrames {
+                    // 整包都在 sessionOrigin 之前：全部裁掉，保持 !isAnchored 等待下一个包定位
+                    totalOverlapFramesDropped += totalInputFrames
+                    overlapDropCount += 1
+                    return Plan(
+                        silenceFramesToPrepend: 0,
+                        sourceFrameOffset: frameCount,
+                        framesToWrite: 0,
+                        droppedOverlapFrames: frameCount,
+                        totalWrittenFramesAfter: writtenFrames,
+                        endSecondsAfter: currentEndSeconds
+                    )
+                } else if framesBeforeOrigin > 0 {
+                    initialOffsetFrames = framesBeforeOrigin
+                    effectiveStartSeconds = 0
+                } else {
+                    effectiveStartSeconds = 0
+                }
             }
-        }
 
-        let remainingFramesAfterOriginTrim = totalInputFrames - initialOffsetFrames
-        let expectedEndSeconds = currentEndSeconds
-        let deltaSeconds = effectiveStartSeconds - expectedEndSeconds
+            let remainingFrames = totalInputFrames - initialOffsetFrames
+            // 晚于 sessionOrigin (t > 0) 则补静音（精确到帧，保证单路晚启动对齐）
+            let silenceFrames = max(0, Int64((effectiveStartSeconds * sampleRate).rounded()))
 
-        // 2. 判断是正向间隙、重叠还是连续拼接
-        let isFirstWrite = (writtenFrames == 0)
+            writtenFrames = silenceFrames + remainingFrames
+            isAnchored = true
 
-        // 情况 A：正向间隙超出阈值（如晚启动 0.15s、暂停 3s、上游丢包） → 补静音
-        if deltaSeconds > gapThreshold {
-            let targetStartFrame = max(writtenFrames, Int64((effectiveStartSeconds * sampleRate).rounded()))
-            let silenceFrames = max(0, targetStartFrame - writtenFrames)
-
-            writtenFrames += silenceFrames + remainingFramesAfterOriginTrim
             if silenceFrames > 0 {
                 totalSilenceFramesInserted += silenceFrames
                 gapCorrectionCount += 1
@@ -200,64 +262,106 @@ public struct AudioArchiveTimeline: Sendable, Equatable {
             return Plan(
                 silenceFramesToPrepend: AVAudioFrameCount(clamping: silenceFrames),
                 sourceFrameOffset: AVAudioFrameCount(clamping: initialOffsetFrames),
-                framesToWrite: AVAudioFrameCount(clamping: remainingFramesAfterOriginTrim),
+                framesToWrite: AVAudioFrameCount(clamping: remainingFrames),
                 droppedOverlapFrames: AVAudioFrameCount(clamping: initialOffsetFrames),
                 totalWrittenFramesAfter: writtenFrames,
-                endSecondsAfter: currentEndSeconds
+                endSecondsAfter: currentEndSeconds,
+                didReanchor: false,
+                didTriggerDriftTrim: false,
+                observedDriftSeconds: 0
             )
         }
 
-        // 情况 B：负向重叠超出容忍阈值（effectiveStartSeconds < expectedEndSeconds - jitterTolerance）→ 丢弃重叠部分
-        if !isFirstWrite && deltaSeconds < -jitterTolerance {
-            let targetStartFrame = max(0, Int64((effectiveStartSeconds * sampleRate).rounded()))
+        // MARK: 2. 后续 buffer：记录相对当前累加末尾的偏差统计
+        let expectedEndSeconds = currentEndSeconds
+        let deltaSeconds = observedStartSeconds - expectedEndSeconds
+        if deltaSeconds > maxPositiveDriftSeconds {
+            maxPositiveDriftSeconds = deltaSeconds
+        }
+        if deltaSeconds < maxNegativeDriftSeconds {
+            maxNegativeDriftSeconds = deltaSeconds
+        }
+
+        // MARK: 3. 正向大间隙（deltaSeconds > reanchorThreshold）：重新定位并补静音（暂停、上游丢弃）
+        if deltaSeconds > reanchorThreshold {
+            let targetStartFrame = max(writtenFrames, Int64((observedStartSeconds * sampleRate).rounded()))
+            let silenceFrames = max(0, targetStartFrame - writtenFrames)
+
+            writtenFrames += silenceFrames + totalInputFrames
+            reanchorCount += 1
+            if silenceFrames > 0 {
+                totalSilenceFramesInserted += silenceFrames
+                gapCorrectionCount += 1
+            }
+
+            return Plan(
+                silenceFramesToPrepend: AVAudioFrameCount(clamping: silenceFrames),
+                sourceFrameOffset: 0,
+                framesToWrite: frameCount,
+                droppedOverlapFrames: 0,
+                totalWrittenFramesAfter: writtenFrames,
+                endSecondsAfter: currentEndSeconds,
+                didReanchor: true,
+                didTriggerDriftTrim: false,
+                observedDriftSeconds: deltaSeconds
+            )
+        }
+
+        // MARK: 4. 负向偏早超过 driftLimit（deltaSeconds < -driftLimit）：时钟漂移兜底裁剪
+        if deltaSeconds < -driftLimit {
+            let targetStartFrame = max(0, Int64((observedStartSeconds * sampleRate).rounded()))
             let overlapWithWritten = max(0, writtenFrames - targetStartFrame)
 
-            if overlapWithWritten >= remainingFramesAfterOriginTrim {
-                // 整包均落在已写入的时间区间内，全部丢弃
-                let totalDropped = totalInputFrames
-                totalOverlapFramesDropped += totalDropped
-                overlapDropCount += 1
+            driftTrimCount += 1
+            overlapDropCount += 1
+
+            if overlapWithWritten >= totalInputFrames {
+                // 整包均落在已写入区间内，全部裁剪丢弃
+                totalOverlapFramesDropped += totalInputFrames
                 return Plan(
                     silenceFramesToPrepend: 0,
                     sourceFrameOffset: frameCount,
                     framesToWrite: 0,
                     droppedOverlapFrames: frameCount,
                     totalWrittenFramesAfter: writtenFrames,
-                    endSecondsAfter: currentEndSeconds
+                    endSecondsAfter: currentEndSeconds,
+                    didReanchor: false,
+                    didTriggerDriftTrim: true,
+                    observedDriftSeconds: deltaSeconds
                 )
             } else {
-                // 部分重叠：跳过前部 overlapWithWritten 帧，仅写入后部新帧
-                let finalOffset = initialOffsetFrames + overlapWithWritten
-                let writeCount = totalInputFrames - finalOffset
+                // 部分重叠：裁剪前部 overlapWithWritten 帧，仅写入尾部新增帧
+                let writeCount = totalInputFrames - overlapWithWritten
                 writtenFrames += writeCount
-                totalOverlapFramesDropped += finalOffset
-                overlapDropCount += 1
+                totalOverlapFramesDropped += overlapWithWritten
 
                 return Plan(
                     silenceFramesToPrepend: 0,
-                    sourceFrameOffset: AVAudioFrameCount(clamping: finalOffset),
+                    sourceFrameOffset: AVAudioFrameCount(clamping: overlapWithWritten),
                     framesToWrite: AVAudioFrameCount(clamping: writeCount),
-                    droppedOverlapFrames: AVAudioFrameCount(clamping: finalOffset),
+                    droppedOverlapFrames: AVAudioFrameCount(clamping: overlapWithWritten),
                     totalWrittenFramesAfter: writtenFrames,
-                    endSecondsAfter: currentEndSeconds
+                    endSecondsAfter: currentEndSeconds,
+                    didReanchor: false,
+                    didTriggerDriftTrim: true,
+                    observedDriftSeconds: deltaSeconds
                 )
             }
         }
 
-        // 情况 C：正常连续帧（抖动在 [-jitterTolerance, +gapThreshold] 范围内）→ 无缝拼接
-        if initialOffsetFrames > 0 {
-            totalOverlapFramesDropped += initialOffsetFrames
-            overlapDropCount += 1
-        }
-        writtenFrames += remainingFramesAfterOriginTrim
+        // MARK: 5. 默认连续模式（[-driftLimit, +reanchorThreshold] 内）：按已写入样本数无缝拼接
+        writtenFrames += totalInputFrames
 
         return Plan(
             silenceFramesToPrepend: 0,
-            sourceFrameOffset: AVAudioFrameCount(clamping: initialOffsetFrames),
-            framesToWrite: AVAudioFrameCount(clamping: remainingFramesAfterOriginTrim),
-            droppedOverlapFrames: AVAudioFrameCount(clamping: initialOffsetFrames),
+            sourceFrameOffset: 0,
+            framesToWrite: frameCount,
+            droppedOverlapFrames: 0,
             totalWrittenFramesAfter: writtenFrames,
-            endSecondsAfter: currentEndSeconds
+            endSecondsAfter: currentEndSeconds,
+            didReanchor: false,
+            didTriggerDriftTrim: false,
+            observedDriftSeconds: deltaSeconds
         )
     }
 

@@ -1461,3 +1461,41 @@ Apple 引擎的结论有 SDK 依据;全部既有测试通过;依赖检查通过�
 xcodebuild Debug / Release build 与 test 通过;依赖检查通过。
 手测:开启保存录音录制 1 分钟 → 详情页播放,点击片段时间戳跳到对应语句;删除会话后音频目录消失。
 ```
+
+## D-6b 修订 · Agent-D · 音频归档时间轴(2026-11-26,Agent-0 验收不通过后追加)
+
+```
+你是 Scribe 项目的 Agent-D。任务:D-6b 修订(只修改 Packages/ScribeStorage/)。
+问题:AudioArchiveTimeline 对每个 buffer 都按 hostTime 判定,gapThreshold / jitterTolerance 默认 20 ms;
+Docs/capture-notes.md 记录 mic 回调抖动最大约 48 ms,正常连续音频会被反复「裁剪真实样本 + 插入静音」,
+导致 m4a 断字与咔哒声(对齐指标正常但内容受损)。
+修改(对齐 ScribeASR AnalyzerTimeline / KI-5 的做法,在本包内实现):
+1. 首个 buffer 按 hostTime 相对 sessionOrigin 定位(早于 origin 的部分裁掉,晚于 origin 则补静音,保证晚启动对齐);
+2. 之后默认按已写入样本数连续拼接,不看 hostTime;
+3. 只有 hostTime 比累加末尾晚出超过 reanchorThreshold(默认 0.2 s,可配置)时才重新定位并补静音(暂停、上游丢弃);
+4. 偏早(hostTime < 累加末尾)一律不裁剪真实样本、不倒退,只记录偏差统计;仅当累计偏早超过 driftLimit(默认 0.5 s,可配置)
+   时才裁剪,并记日志(privacy: .public,限频)。这是对时钟漂移的兜底,正常情况下不应触发;
+5. 指标增加:重新定位次数、最大正 / 负偏差。
+验收(新增测试,保留原 6 项):
+- hostTime 带 ±50 ms 随机抖动的 10 分钟连续输入:不补静音、不丢样本,写入帧数 == 输入帧数;
+- remote 晚 0.15 s 启动:对齐误差 ≤ 10 ms(仍通过);
+- 暂停 3 s:补静音且误差 ≤ 10 ms;
+- 上游丢弃 0.5 s:补静音;
+- 2 小时累计误差有界;全部既有测试通过;依赖检查通过。
+回复:变更文件、验证结果(swift test 汇总行)、已知限制。
+```
+
+## D-6c 补充(2026-11-26,随 D-6c 一并转发给 Agent-F)
+
+```
+在原 D-6c 提示词基础上补充:
+6. 接口:使用 ScribeStorage 的 AudioArchiveWriter(audioTap 属性可直接传给 SessionManager(audioTap:));
+   会话结束用 finish(updating:in:) 写回 audioPath;SessionRecording 的 end 改为传入真实 audioPath(当前固定为 nil)。
+7. 设置页占用估算以 AudioArchiveConfiguration 默认 32 kbps 为准:两路合计约 28.8 MB / 小时。
+8. 文档(本任务授权修改):Release/PRIVACY.md 第 2 节「当前版本不保存录音」改为按开关如实说明(默认关闭、
+   目录 ~/Library/Application Support/Scribe/Audio/<sessionId>/、me.m4a / remote.m4a、删除会话一并删除);
+   Release/FAQ.md 如涉及同步更新。
+9. 生命周期:AudioArchiveWriter.audioTap 内部弱引用 writer,AppModel 必须在整个会话期间强持有 writer;
+   顺序为 SessionManager.stop() 完成 → writer.finish(updating:in:) → recorder.end(endedAt:audioPath:),有测试覆盖。
+```
+

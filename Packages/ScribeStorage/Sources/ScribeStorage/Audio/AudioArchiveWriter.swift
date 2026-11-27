@@ -99,35 +99,66 @@ public struct AudioArchiveConfiguration: Sendable, Equatable {
     /// 每路异步写入流的最大积压 buffer 数量，默认 `1500`（约 15–30 秒音频）。
     /// 积压超过上限时采用 `.bufferingNewest` 策略丢弃最旧 buffer 并计数。
     public var maxBufferBacklog: Int
-    /// 后续连续包触发补静音的正向时间间隙阈值（秒），默认 `0.02`（20 ms）。
-    public var gapThreshold: TimeInterval
-    /// 后续连续包触发丢弃重叠帧的负向时间偏差阈值（秒），默认 `0.02`（20 ms）。
-    public var jitterTolerance: TimeInterval
+    /// 后续连续包触发重新定位并补静音的正向时间间隙阈值（秒），默认 `0.2`（200 ms）。
+    public var reanchorThreshold: TimeInterval
+    /// 后续连续包触发时钟漂移兜底裁剪的累计偏早阈值（秒），默认 `0.5`（500 ms）。
+    public var driftLimit: TimeInterval
     /// 单次补静音分块写入的最大帧数，默认 `16_000`（1 秒静音块），避免长暂停一次性分配超大内存。
     public var silenceChunkFrames: AVAudioFrameCount
+
+    /// 兼容属性：等同于 `reanchorThreshold`。
+    public var gapThreshold: TimeInterval {
+        get { reanchorThreshold }
+        set { reanchorThreshold = max(0, newValue) }
+    }
+
+    /// 兼容属性：等同于 `driftLimit`。
+    public var jitterTolerance: TimeInterval {
+        get { driftLimit }
+        set { driftLimit = max(0, newValue) }
+    }
 
     /// 创建音频归档配置。
     /// - Parameters:
     ///   - bitRate: AAC 比特率（bps），默认 `32_000`（32 kbps）。
     ///   - sampleRate: 目标采样率（Hz），默认 `16_000`。
     ///   - maxBufferBacklog: 单轨异步缓冲队列上限，默认 `1500`。
-    ///   - gapThreshold: 触发补静音的正向间隙阈值（秒），默认 `0.02`。
-    ///   - jitterTolerance: 触发重叠裁剪的负向偏差阈值（秒），默认 `0.02`。
+    ///   - reanchorThreshold: 触发重新定位补静音的正向间隙阈值（秒），默认 `0.2`。
+    ///   - driftLimit: 触发时钟漂移兜底裁剪的负向偏早阈值（秒），默认 `0.5`。
     ///   - silenceChunkFrames: 分块写入静音的单块帧数，默认 `16_000`。
     public init(
         bitRate: Int = AudioArchiveConfiguration.defaultBitRate,
         sampleRate: Double = 16_000,
         maxBufferBacklog: Int = 1500,
-        gapThreshold: TimeInterval = 0.02,
-        jitterTolerance: TimeInterval = 0.02,
+        reanchorThreshold: TimeInterval = AudioArchiveTimeline.defaultReanchorThreshold,
+        driftLimit: TimeInterval = AudioArchiveTimeline.defaultDriftLimit,
         silenceChunkFrames: AVAudioFrameCount = 16_000
     ) {
         self.bitRate = min(max(16_000, bitRate), 128_000)
         self.sampleRate = max(8_000, sampleRate)
         self.maxBufferBacklog = max(1, maxBufferBacklog)
-        self.gapThreshold = max(0, gapThreshold)
-        self.jitterTolerance = max(0, jitterTolerance)
+        self.reanchorThreshold = max(0, reanchorThreshold)
+        self.driftLimit = max(0, driftLimit)
         self.silenceChunkFrames = max(256, silenceChunkFrames)
+    }
+
+    /// 兼容旧参数名的初始化方法。
+    public init(
+        bitRate: Int = AudioArchiveConfiguration.defaultBitRate,
+        sampleRate: Double = 16_000,
+        maxBufferBacklog: Int = 1500,
+        gapThreshold: TimeInterval,
+        jitterTolerance: TimeInterval,
+        silenceChunkFrames: AVAudioFrameCount = 16_000
+    ) {
+        self.init(
+            bitRate: bitRate,
+            sampleRate: sampleRate,
+            maxBufferBacklog: maxBufferBacklog,
+            reanchorThreshold: gapThreshold,
+            driftLimit: jitterTolerance,
+            silenceChunkFrames: silenceChunkFrames
+        )
     }
 }
 
@@ -141,10 +172,22 @@ public struct AudioArchiveMetrics: Sendable, Equatable {
     public var meSilenceFramesInserted: Int64
     /// 对方已插入的静音帧总数。
     public var remoteSilenceFramesInserted: Int64
-    /// 我方因时间重叠被丢弃的样本帧总数。
+    /// 我方因时间重叠或早于起点被丢弃的样本帧总数。
     public var meOverlapFramesDropped: Int64
-    /// 对方因时间重叠被丢弃的样本帧总数。
+    /// 对方因时间重叠或早于起点被丢弃的样本帧总数。
     public var remoteOverlapFramesDropped: Int64
+    /// 我方发生正向大间隙重新定位（Reanchor）的次数（不含首包初始定位）。
+    public var meReanchorCount: Int
+    /// 对方发生正向大间隙重新定位（Reanchor）的次数（不含首包初始定位）。
+    public var remoteReanchorCount: Int
+    /// 我方观测到的最大正向时间偏差（秒，`>= 0`）。
+    public var meMaxPositiveDriftSeconds: TimeInterval
+    /// 对方观测到的最大正向时间偏差（秒，`>= 0`）。
+    public var remoteMaxPositiveDriftSeconds: TimeInterval
+    /// 我方观测到的最大负向时间偏差（秒，`<= 0`）。
+    public var meMaxNegativeDriftSeconds: TimeInterval
+    /// 对方观测到的最大负向时间偏差（秒，`<= 0`）。
+    public var remoteMaxNegativeDriftSeconds: TimeInterval
     /// 因有界缓冲队列满而被丢弃的最旧 buffer 总数（两路合计）。
     public var droppedBacklogBufferCount: Int
     /// 底层文件打开或写入失败的次数（两路合计；任何失败均不抛给调用方）。
@@ -157,6 +200,12 @@ public struct AudioArchiveMetrics: Sendable, Equatable {
         remoteSilenceFramesInserted: Int64 = 0,
         meOverlapFramesDropped: Int64 = 0,
         remoteOverlapFramesDropped: Int64 = 0,
+        meReanchorCount: Int = 0,
+        remoteReanchorCount: Int = 0,
+        meMaxPositiveDriftSeconds: TimeInterval = 0,
+        remoteMaxPositiveDriftSeconds: TimeInterval = 0,
+        meMaxNegativeDriftSeconds: TimeInterval = 0,
+        remoteMaxNegativeDriftSeconds: TimeInterval = 0,
         droppedBacklogBufferCount: Int = 0,
         writeFailureCount: Int = 0
     ) {
@@ -166,6 +215,12 @@ public struct AudioArchiveMetrics: Sendable, Equatable {
         self.remoteSilenceFramesInserted = remoteSilenceFramesInserted
         self.meOverlapFramesDropped = meOverlapFramesDropped
         self.remoteOverlapFramesDropped = remoteOverlapFramesDropped
+        self.meReanchorCount = meReanchorCount
+        self.remoteReanchorCount = remoteReanchorCount
+        self.meMaxPositiveDriftSeconds = meMaxPositiveDriftSeconds
+        self.remoteMaxPositiveDriftSeconds = remoteMaxPositiveDriftSeconds
+        self.meMaxNegativeDriftSeconds = meMaxNegativeDriftSeconds
+        self.remoteMaxNegativeDriftSeconds = remoteMaxNegativeDriftSeconds
         self.droppedBacklogBufferCount = droppedBacklogBufferCount
         self.writeFailureCount = writeFailureCount
     }
@@ -555,6 +610,12 @@ public actor AudioArchiveWriter {
             remoteSilenceFramesInserted: completedRemoteTimeline.totalSilenceFramesInserted,
             meOverlapFramesDropped: completedMeTimeline.totalOverlapFramesDropped,
             remoteOverlapFramesDropped: completedRemoteTimeline.totalOverlapFramesDropped,
+            meReanchorCount: completedMeTimeline.reanchorCount,
+            remoteReanchorCount: completedRemoteTimeline.reanchorCount,
+            meMaxPositiveDriftSeconds: completedMeTimeline.maxPositiveDriftSeconds,
+            remoteMaxPositiveDriftSeconds: completedRemoteTimeline.maxPositiveDriftSeconds,
+            meMaxNegativeDriftSeconds: completedMeTimeline.maxNegativeDriftSeconds,
+            remoteMaxNegativeDriftSeconds: completedRemoteTimeline.maxNegativeDriftSeconds,
             droppedBacklogBufferCount: dropped,
             writeFailureCount: failures
         )
@@ -654,8 +715,8 @@ public actor AudioArchiveWriter {
         Task.detached(priority: .utility) {
             var timeline = AudioArchiveTimeline(
                 sampleRate: configuration.sampleRate,
-                gapThreshold: configuration.gapThreshold,
-                jitterTolerance: configuration.jitterTolerance
+                reanchorThreshold: configuration.reanchorThreshold,
+                driftLimit: configuration.driftLimit
             )
 
             // 1. 创建会话目录并打开 AAC 文件
@@ -724,6 +785,15 @@ public actor AudioArchiveWriter {
                     timeConverter: timeConverter,
                     frameCount: normalizedBuffer.frameLength
                 )
+
+                if plan.didTriggerDriftTrim {
+                    let count = timeline.driftTrimCount
+                    if count <= 5 || count % 100 == 0 {
+                        logger.warning(
+                            "AudioArchiveWriter negative drift exceeded driftLimit (\(configuration.driftLimit, privacy: .public)s), trimmed \(plan.droppedOverlapFrames, privacy: .public) overlapping frame(s) (speaker=\(speaker.rawValue, privacy: .public), drift=\(plan.observedDriftSeconds, privacy: .public)s, count=\(count, privacy: .public))"
+                        )
+                    }
+                }
 
                 // 4. 如存在正向间隙（暂停/晚启动/丢包），分块写入静音帧
                 if plan.silenceFramesToPrepend > 0 {

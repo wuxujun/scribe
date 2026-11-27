@@ -12,6 +12,7 @@
 | KI-6 | 2026-11-25 | App(F-2)+ ScribeStorage(D-2) | 第二次及之后的录制,final 片段全部不落盘:日志反复出现「Attempted to record segment after session has ended. Ignored.」 | 同一次启动 App 内录制两次以上;第二次起的片段在数据库中缺失 | 已修复(2026-11-25 手测:同一次启动连续 3 次录制,片段数 12 / 11 / 6,日志无异常) | Agent-0 |
 | KI-7 | 2026-11-25 | ScribeASR(WhisperEngine) | Whisper 中间推理单次耗时 1.0–2.1 s,超过 1.0 s 间隔后被自动关闭,之后只在整窗结束时出字(用户感受:又慢又少) | Release 构建,Whisper 引擎,App 内录制 | 待 0-4 评测时统一处理:按实测耗时自适应间隔,而非一次超时就永久关闭 | Agent-B |
 | KI-8 | 2026-11-25 | App(测试隔离) | App 单元测试在真实进程中写入真实数据库(产生空会话)、注册真实全局快捷键(OSStatus -9878 冲突) | 运行 xcodebuild test 后数据库出现 0 片段会话 | 已修复(Agent-0 代修;2026-11-25 验证:75 测试全过,测试前后真实库会话数均为 22):新增 RuntimeEnvironment 检测 XCTest 宿主;测试中共享数据库改为内存库、热键后端改为 MockHotKeyBackend、SettingsStore 使用 InMemoryKeychainStore 与隔离的 UserDefaults suite、字幕窗状态写入隔离 suite、App 入口不自动弹权限引导与注册热键;新增 RuntimeIsolationTests 3 项 | Agent-0 |
+| KI-9 | 2026-11-26 | ScribeASR(B-5) | AppleSpeech 引擎不支持热词的结论来自 SDK 文档推断(contextualStrings 仅在 DictationTranscriber 文档声明),未实测 SpeechTranscriber 下是否生效 | 0-4 评测时用含专有名词素材对照:SpeechAnalyzer 设置 AnalysisContext.contextualStrings 前后 CER | 待实测(0-4) | Agent-B |
 ## 待实测项(AGENTS.md 第 8 / 9 节)
 
 | 项 | 结论 | 来源 |

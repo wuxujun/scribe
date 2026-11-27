@@ -243,7 +243,7 @@ final class AudioArchiveWriterTests: XCTestCase {
         XCTAssertLessThan(leadingSilenceRMS, 0.02)
     }
 
-    // MARK: - 3. 暂停 3 秒补静音
+    // MARK: - 3. 暂停 3 秒补静音且误差 ≤ 10 ms
 
     func testPauseThreeSecondsPadsSilence() async throws {
         let baseDir = try makeTempBaseDirectory()
@@ -261,7 +261,7 @@ final class AudioArchiveWriterTests: XCTestCase {
         let chunkFrames: AVAudioFrameCount = 1_600
         for i in 0..<5 {
             let t = Double(i) * 0.1
-            let buf = makeSineBuffer(frames: chunkFrames, hostTime: origin + secondsToTicks(t), frequency: 440, amplitude: 0.6)
+            let buf = makeSineBuffer(frames: chunkFrames, hostTime: origin + secondsToTicks(t), frequency: 440, amplitude: 0.7)
             writer.append(buf, speaker: .me)
         }
 
@@ -270,7 +270,7 @@ final class AudioArchiveWriterTests: XCTestCase {
         // 第二段：3.5 s ..< 4.0 s（0.5 秒正弦波，5 个 100 ms 块）
         for i in 0..<5 {
             let t = 3.5 + Double(i) * 0.1
-            let buf = makeSineBuffer(frames: chunkFrames, hostTime: origin + secondsToTicks(t), frequency: 440, amplitude: 0.6)
+            let buf = makeSineBuffer(frames: chunkFrames, hostTime: origin + secondsToTicks(t), frequency: 440, amplitude: 0.7)
             writer.append(buf, speaker: .me)
         }
 
@@ -280,6 +280,8 @@ final class AudioArchiveWriterTests: XCTestCase {
         // 3.0 秒静音 = 48,000 帧；总写入帧数 = 8,000 + 48,000 + 8,000 = 64,000 帧 (4.0 秒)
         XCTAssertEqual(metrics.meSilenceFramesInserted, 48_000)
         XCTAssertEqual(metrics.meWrittenFrames, 64_000)
+        XCTAssertEqual(metrics.meReanchorCount, 1)
+        XCTAssertEqual(metrics.meMaxPositiveDriftSeconds, 3.0, accuracy: 1e-6)
 
         let (samples, rate) = try readDecodedSamples(from: writer.meFileURL)
         let totalDuration = Double(samples.count) / rate
@@ -293,9 +295,21 @@ final class AudioArchiveWriterTests: XCTestCase {
         XCTAssertGreaterThan(active1RMS, 0.25)
         XCTAssertLessThan(pauseSilenceRMS, 0.01)
         XCTAssertGreaterThan(active2RMS, 0.25)
+
+        // 验证暂停恢复后的发声起点在 3.50 s 处，误差 ≤ 10 ms (0.010 s)
+        let searchStartIndex = Int((2.0 * rate).rounded())
+        let tailSamples = Array(samples.dropFirst(searchStartIndex))
+        let secondOnsetRelative = try XCTUnwrap(detectFirstOnsetSeconds(samples: tailSamples, sampleRate: rate))
+        let secondOnset = 2.0 + secondOnsetRelative
+        let resumeError = abs(secondOnset - 3.50)
+        XCTAssertLessThanOrEqual(
+            resumeError,
+            0.010,
+            "暂停 3 s 恢复后的发声起点应为 ~3.50s，实际 \(secondOnset)s，误差 \(resumeError)s"
+        )
     }
 
-    // MARK: - 4. 时间重叠时丢弃重叠部分 & 累计误差有界
+    // MARK: - 4. 负向偏早保护与 driftLimit 兜底裁剪 & 2 小时累计误差有界
 
     func testOverlapDropsOverlappingFramesAndLongSessionBoundedError() async throws {
         let baseDir = try makeTempBaseDirectory()
@@ -309,47 +323,55 @@ final class AudioArchiveWriterTests: XCTestCase {
             timeConverter: converter
         )
 
-        // 1) 写入 0.0 s ..< 0.5 s (8000 帧)
+        // 1) 写入 0.0 s ..< 1.0 s (16000 帧)
         writer.append(
-            makeSineBuffer(frames: 8_000, hostTime: origin, frequency: 440),
+            makeSineBuffer(frames: 16_000, hostTime: origin, frequency: 440),
             speaker: .me
         )
 
-        // 2) 发送一个完全重叠的旧包 0.1 s ..< 0.3 s (3200 帧) → 应整包丢弃
+        // 2) 发送一个偏早 0.8 s（> driftLimit 0.5 s）且完全落在已写入区间内的旧包 0.2 s ..< 0.4 s (3200 帧) → 触发 driftLimit 兜底整包裁剪
         writer.append(
-            makeSineBuffer(frames: 3_200, hostTime: origin + secondsToTicks(0.1), frequency: 440),
+            makeSineBuffer(frames: 3_200, hostTime: origin + secondsToTicks(0.2), frequency: 440),
             speaker: .me
         )
 
-        // 3) 发送一个部分重叠的包 0.3 s ..< 0.8 s (8000 帧)：前 0.2 s (3200 帧) 与已写 [0, 0.5) 重叠应丢弃，仅写入后 0.3 s (4800 帧)
+        // 3) 发送一个偏早 0.7 s（> driftLimit 0.5 s）的部分重叠包 0.3 s ..< 1.3 s (16000 帧)：
+        //    前 0.7 s (11200 帧) 与已写 [0, 1.0) 重叠应被裁剪，仅写入后 0.3 s (4800 帧)
         writer.append(
-            makeSineBuffer(frames: 8_000, hostTime: origin + secondsToTicks(0.3), frequency: 440),
+            makeSineBuffer(frames: 16_000, hostTime: origin + secondsToTicks(0.3), frequency: 440),
             speaker: .me
         )
 
         _ = await writer.finish()
 
         let metrics = await writer.metrics
-        // 预期总写入帧数 = 8000 + 4800 = 12800 帧 (0.8 s)
-        // 预期总丢弃重叠帧数 = 3200 + 3200 = 6400 帧
-        XCTAssertEqual(metrics.meWrittenFrames, 12_800)
-        XCTAssertEqual(metrics.meOverlapFramesDropped, 6_400)
+        // 预期总写入帧数 = 16000 + 4800 = 20800 帧 (1.3 s)
+        // 预期总丢弃重叠帧数 = 3200 + 11200 = 14400 帧
+        XCTAssertEqual(metrics.meWrittenFrames, 20_800)
+        XCTAssertEqual(metrics.meOverlapFramesDropped, 14_400)
+        XCTAssertEqual(metrics.meMaxNegativeDriftSeconds, -0.8, accuracy: 1e-6)
 
         let (samples, rate) = try readDecodedSamples(from: writer.meFileURL)
         let duration = Double(samples.count) / rate
-        XCTAssertEqual(duration, 0.8, accuracy: 0.08)
+        XCTAssertEqual(duration, 1.3, accuracy: 0.08)
 
-        // 验证纯状态机在 2 小时（720,000 个 10 ms buffer，带 ±3 ms 随机抖动）下的累计误差有界（= 0 帧漂移）
-        var timeline = AudioArchiveTimeline(sampleRate: 16_000, gapThreshold: 0.02, jitterTolerance: 0.02)
-        let framesPer10ms: AVAudioFrameCount = 160
-        for i in 0..<720_000 {
-            let nominalSec = Double(i) * 0.010
-            let jitter = (i % 2 == 0) ? 0.002 : -0.002
+        // 验证纯状态机在 2 小时（360,000 个 20 ms buffer，带 ±50 ms 抖动）下的累计误差有界（= 0 帧漂移，不补静音、不丢样本）
+        var timeline = AudioArchiveTimeline(sampleRate: 16_000, reanchorThreshold: 0.2, driftLimit: 0.5)
+        let framesPer20ms: AVAudioFrameCount = 320
+        let jitters: [TimeInterval] = [0.0, -0.050, +0.050, -0.048, +0.048, -0.035, +0.040, -0.020]
+        for i in 0..<360_000 {
+            let nominalSec = Double(i) * 0.020
+            let jitter = (i == 0) ? 0.0 : jitters[i % jitters.count]
             let observed = max(0, nominalSec + jitter)
-            _ = timeline.advance(observedStartSeconds: observed, frameCount: framesPer10ms)
+            _ = timeline.advance(observedStartSeconds: observed, frameCount: framesPer20ms)
         }
-        XCTAssertEqual(timeline.writtenFrames, 720_000 * 160)
+        XCTAssertEqual(timeline.writtenFrames, 360_000 * 320)
+        XCTAssertEqual(timeline.totalSilenceFramesInserted, 0)
+        XCTAssertEqual(timeline.totalOverlapFramesDropped, 0)
+        XCTAssertEqual(timeline.reanchorCount, 0)
         XCTAssertEqual(timeline.currentEndSeconds, 7_200.0, accuracy: 1e-9)
+        XCTAssertEqual(timeline.maxPositiveDriftSeconds, 0.050, accuracy: 1e-6)
+        XCTAssertEqual(timeline.maxNegativeDriftSeconds, -0.050, accuracy: 1e-6)
     }
 
     // MARK: - 5. 写入失败不抛给调用方（不影响转写与落盘）& 有界缓冲溢出计数
@@ -536,5 +558,151 @@ final class AudioArchiveWriterTests: XCTestCase {
             defaultBase.path.contains("ScribeAudioTests-"),
             "单元测试中 defaultBaseDirectoryURL 必须指向临时目录，实际为: \(defaultBase.path)"
         )
+    }
+
+    // MARK: - 7. hostTime 带 ±50 ms 随机抖动的 10 分钟连续输入：不补静音、不丢样本，写入帧数 == 输入帧数
+
+    func testTenMinutesContinuousInputWith50msRandomJitterNeverPadsOrDrops() {
+        var timeline = AudioArchiveTimeline(
+            sampleRate: 16_000,
+            reanchorThreshold: 0.2,
+            driftLimit: 0.5
+        )
+        // 10 分钟 = 600 秒；按 20 ms/包 (320 帧) 共 30,000 个 buffer，总帧数 9,600,000 帧
+        let frameCount: AVAudioFrameCount = 320
+        let packetCount = 30_000
+        var totalInputFrames: Int64 = 0
+        var totalWrittenFromPlans: Int64 = 0
+
+        // 确定性伪随机生成器（LCG），生成 [-0.050, +0.050] 秒（±50 ms）均匀分布抖动，并覆盖 ±0.050 边界极值
+        var rngState: UInt64 = 0x5DEECE66D
+        for i in 0..<packetCount {
+            let nominalStart = Double(i) * 0.020
+            let jitter: TimeInterval
+            if i == 0 {
+                // 首包按 sessionOrigin 锚定在 0.0 s
+                jitter = 0.0
+            } else if i == 1 {
+                jitter = -0.050
+            } else if i == 2 {
+                jitter = +0.050
+            } else {
+                rngState = rngState &* 6364136223846793005 &+ 1442695040888963407
+                let unit = Double(rngState >> 11) / Double(1 << 53) // [0.0, 1.0)
+                jitter = (unit * 2.0 - 1.0) * 0.050 // [-0.050, +0.050]
+            }
+
+            let observedStart = nominalStart + jitter
+            let plan = timeline.advance(
+                observedStartSeconds: observedStart,
+                frameCount: frameCount
+            )
+
+            XCTAssertEqual(plan.silenceFramesToPrepend, 0, "第 \(i) 包（jitter=\(jitter)s）不应插入静音")
+            XCTAssertEqual(plan.droppedOverlapFrames, 0, "第 \(i) 包（jitter=\(jitter)s）不应裁剪样本")
+            XCTAssertEqual(plan.sourceFrameOffset, 0)
+            XCTAssertEqual(plan.framesToWrite, frameCount, "第 \(i) 包写入帧数应等于输入帧数")
+            XCTAssertFalse(plan.didReanchor)
+            XCTAssertFalse(plan.didTriggerDriftTrim)
+
+            totalInputFrames += Int64(frameCount)
+            totalWrittenFromPlans += Int64(plan.framesToWrite)
+        }
+
+        XCTAssertEqual(timeline.writtenFrames, totalInputFrames, "写入总帧数必须严格等于输入总帧数")
+        XCTAssertEqual(totalWrittenFromPlans, totalInputFrames)
+        XCTAssertEqual(timeline.totalSilenceFramesInserted, 0)
+        XCTAssertEqual(timeline.totalOverlapFramesDropped, 0)
+        XCTAssertEqual(timeline.reanchorCount, 0)
+        XCTAssertEqual(timeline.driftTrimCount, 0)
+        XCTAssertEqual(timeline.currentEndSeconds, 600.0, accuracy: 1e-9)
+        XCTAssertEqual(timeline.maxPositiveDriftSeconds, 0.050, accuracy: 1e-6)
+        XCTAssertEqual(timeline.maxNegativeDriftSeconds, -0.050, accuracy: 1e-6)
+    }
+
+    // MARK: - 8. 上游丢弃 0.5 s：触发重新定位并补齐静音；首包早于 sessionOrigin 与后续偏早统计
+
+    func testUpstreamDrop500msPadsSilenceAndFirstBufferBeforeOriginTrims() async throws {
+        // 1) 纯时间轴验证：首包早于 sessionOrigin 裁剪 + 正常连续 + 上游丢弃 0.5 s 补静音 + 偏早仅记录不裁剪
+        var timeline = AudioArchiveTimeline(
+            sampleRate: 16_000,
+            reanchorThreshold: 0.2,
+            driftLimit: 0.5
+        )
+
+        // 首包在 -0.05 s ..< +0.05 s (1600 帧)：前 800 帧 (< 0) 被裁掉，后 800 帧从 0.0 s 写入
+        let firstPlan = timeline.advance(observedStartSeconds: -0.05, frameCount: 1_600)
+        XCTAssertEqual(firstPlan.silenceFramesToPrepend, 0)
+        XCTAssertEqual(firstPlan.sourceFrameOffset, 800)
+        XCTAssertEqual(firstPlan.framesToWrite, 800)
+        XCTAssertEqual(firstPlan.droppedOverlapFrames, 800)
+        XCTAssertFalse(firstPlan.didReanchor)
+        XCTAssertEqual(timeline.writtenFrames, 800) // 当前末尾 0.05 s
+
+        // 连续写入到 0.50 s（9 个 50 ms / 800 帧包，带 -45 ms 偏早抖动，验证偏早一律不裁剪真实样本）
+        for i in 0..<9 {
+            let nominal = 0.05 + Double(i) * 0.05
+            let plan = timeline.advance(observedStartSeconds: nominal - 0.045, frameCount: 800)
+            XCTAssertEqual(plan.silenceFramesToPrepend, 0)
+            XCTAssertEqual(plan.droppedOverlapFrames, 0)
+            XCTAssertEqual(plan.framesToWrite, 800)
+            XCTAssertFalse(plan.didReanchor)
+            XCTAssertFalse(plan.didTriggerDriftTrim)
+        }
+        XCTAssertEqual(timeline.writtenFrames, 8_000) // 0.50 s
+        XCTAssertEqual(timeline.maxNegativeDriftSeconds, -0.045, accuracy: 1e-6)
+        XCTAssertEqual(timeline.reanchorCount, 0)
+
+        // 上游丢弃 0.50 s（0.50 s ..< 1.00 s 丢失），下一包在 t = 1.00 s 到达（delta = +0.50 s > reanchorThreshold 0.20 s）
+        let afterDropPlan = timeline.advance(observedStartSeconds: 1.00, frameCount: 800)
+        XCTAssertTrue(afterDropPlan.didReanchor)
+        XCTAssertEqual(afterDropPlan.silenceFramesToPrepend, 8_000, "上游丢弃 0.5 s 应补齐 8000 帧静音")
+        XCTAssertEqual(afterDropPlan.framesToWrite, 800)
+        XCTAssertEqual(timeline.reanchorCount, 1)
+        XCTAssertEqual(timeline.totalSilenceFramesInserted, 8_000)
+        XCTAssertEqual(timeline.writtenFrames, 16_800) // 1.05 s
+        XCTAssertEqual(timeline.maxPositiveDriftSeconds, 0.50, accuracy: 1e-6)
+
+        // 2) AudioArchiveWriter 端到端验证：上游丢弃 0.5 s 时真实写入 m4a 静音并更新指标
+        let baseDir = try makeTempBaseDirectory()
+        let sessionId = UUID()
+        let origin: UInt64 = 40_000_000_000
+        let writer = AudioArchiveWriter(
+            sessionId: sessionId,
+            sessionOrigin: origin,
+            baseDirectoryURL: baseDir,
+            timeConverter: converter
+        )
+
+        // 0.0 s ..< 0.5 s (5 个 100 ms 块)
+        for i in 0..<5 {
+            let t = Double(i) * 0.1
+            writer.append(
+                makeSineBuffer(frames: 1_600, hostTime: origin + secondsToTicks(t), frequency: 440, amplitude: 0.7),
+                speaker: .remote
+            )
+        }
+        // 上游丢弃 0.5 s (0.5 s ..< 1.0 s)，从 1.0 s ..< 1.5 s 恢复 (5 个 100 ms 块)
+        for i in 0..<5 {
+            let t = 1.0 + Double(i) * 0.1
+            writer.append(
+                makeSineBuffer(frames: 1_600, hostTime: origin + secondsToTicks(t), frequency: 440, amplitude: 0.7),
+                speaker: .remote
+            )
+        }
+
+        _ = await writer.finish()
+
+        let metrics = await writer.metrics
+        XCTAssertEqual(metrics.remoteSilenceFramesInserted, 8_000)
+        XCTAssertEqual(metrics.remoteWrittenFrames, 24_000) // 1.5 s
+        XCTAssertEqual(metrics.remoteReanchorCount, 1)
+        XCTAssertEqual(metrics.remoteMaxPositiveDriftSeconds, 0.5, accuracy: 1e-6)
+
+        let (samples, rate) = try readDecodedSamples(from: writer.remoteFileURL)
+        let dropSilenceRMS = computeRMS(samples: samples, sampleRate: rate, from: 0.58, to: 0.92)
+        let resumedRMS = computeRMS(samples: samples, sampleRate: rate, from: 1.05, to: 1.45)
+        XCTAssertLessThan(dropSilenceRMS, 0.02, "上游丢弃的 0.5 s 区间应被补齐为静音")
+        XCTAssertGreaterThan(resumedRMS, 0.25)
     }
 }
