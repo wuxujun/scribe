@@ -68,6 +68,8 @@ public final class SettingsStore {
 
     /// 保留天数：0 表示永久保留（清理逻辑留给后续任务）。
     public static let defaultRetentionDays: Int = 0
+    /// 是否保存录音音频（默认 false，不产生 .m4a 文件）。
+    public static let defaultSaveAudioRecording: Bool = false
 
     /// 是否自动检查更新（默认开启，对应 Info.plist `SUEnableAutomaticChecks = true`）。
     public static let defaultAutomaticallyChecksForUpdates: Bool = true
@@ -79,6 +81,9 @@ public final class SettingsStore {
 
     /// 当前运行环境的 macOS 主版本号（可注入用于测试 macOS 15 不可选 AppleSpeech）。
     public let macOSMajorVersion: Int
+
+    /// 热词管理存储（共享同一 `ScribeRepository`，所有数据库操作后台执行）。
+    public let hotwordStore: HotwordStore
 
     private let repository: (any ScribeRepository)?
     private let keychain: any KeychainStoring
@@ -387,6 +392,14 @@ public final class SettingsStore {
         }
     }
 
+    /// 是否保存录音文件（默认 false，开启后每次录制创建 AudioArchiveWriter 保存 me.m4a 与 remote.m4a）。
+    public var saveAudioRecording: Bool = defaultSaveAudioRecording {
+        didSet {
+            guard !isApplyingLoadedValues else { return }
+            persist(saveAudioRecording, forKey: .saveAudioRecording)
+        }
+    }
+
     // MARK: - 通用 / 更新设置（立即生效）
 
     /// 是否自动检查更新（持久化到 `settings` 表，并与 `UpdaterController` 同步）。
@@ -450,9 +463,10 @@ public final class SettingsStore {
     ///   - observeDeviceNotifications: 是否自动监听麦克风插拔通知。
     public init(
         repository: (any ScribeRepository)? = nil,
+        hotwordStore: HotwordStore? = nil,
         keychain: any KeychainStoring = SystemKeychainStore(),
         microphoneProvider: any MicrophoneDeviceProviding = SystemMicrophoneDeviceProvider(),
-        runningApplicationProvider: any RunningApplicationProviding = RuntimeEnvironment.isRunningUnitTests
+        runningApplicationProvider: any RunningApplicationProviding = RuntimeEnvironment.isIsolated
             ? EmptyRunningApplicationProvider()
             : SystemRunningApplicationProvider(),
         llmClientFactory: @escaping LLMClientFactory = { OpenAICompatibleClient(configuration: $0) },
@@ -462,6 +476,7 @@ public final class SettingsStore {
         observeDeviceNotifications: Bool = true
     ) {
         self.repository = repository
+        self.hotwordStore = hotwordStore ?? HotwordStore(repository: repository, autoLoad: autoLoad)
         self.keychain = keychain
         self.microphoneProvider = microphoneProvider
         self.runningApplicationProvider = runningApplicationProvider
@@ -487,6 +502,22 @@ public final class SettingsStore {
     /// Apple SpeechAnalyzer 在当前系统版本是否可选（仅 macOS 26+ 可选）。
     public var isAppleSpeechSelectable: Bool {
         macOSMajorVersion >= 26
+    }
+
+    /// 按 `ASRFactory.defaultEngine(for:)` 与当前 `enginePreference` 判断下一次录制将请求的引擎是否为 Apple Speech（用于展示「当前引擎为 Apple Speech,热词仅对 Whisper 生效」提示）。
+    public var isEffectiveEngineAppleSpeech: Bool {
+        let effectivePreference: EnginePreference = (enginePreference == .appleSpeech && !isAppleSpeechSelectable)
+            ? .auto
+            : enginePreference
+        switch effectivePreference {
+        case .appleSpeech:
+            return true
+        case .whisper:
+            return false
+        case .auto:
+            let env = SettingsASREnvironmentProxy(macOSMajorVersion: macOSMajorVersion)
+            return ASRFactory.defaultEngine(for: env) == .appleSpeech
+        }
     }
 
     /// 当前系统版本下可选的转写引擎偏好列表。
@@ -536,7 +567,9 @@ public final class SettingsStore {
             microphoneDeviceID: effectiveMicrophoneDeviceID,
             captureFilter: effectiveFilter,
             crosstalkEnabled: crosstalkEnabled,
-            crosstalkSimilarityThreshold: crosstalkSimilarityThreshold
+            crosstalkSimilarityThreshold: crosstalkSimilarityThreshold,
+            saveAudioRecording: saveAudioRecording,
+            hotwords: hotwordStore.orderedWeightedHotwords
         )
     }
 
@@ -564,16 +597,19 @@ public final class SettingsStore {
     /// 等待初始化阶段的异步加载完成。
     public func waitForInitialLoad() async {
         await initialLoadTask?.value
+        await hotwordStore.waitForInitialLoad()
     }
 
     /// 等待全部排队的后台持久化写入完成（单元测试与退出前调用）。
     public func flushPendingWrites() async {
         await writeTail?.value
+        await hotwordStore.flushPendingWrites()
     }
 
     /// 从数据库与 Keychain 重新加载全部设置。
     public func reload() async {
         await load(respectDirtyKeys: false)
+        await hotwordStore.reload()
     }
 
     private func load(respectDirtyKeys: Bool) async {
@@ -684,6 +720,14 @@ public final class SettingsStore {
         if shouldApply(.retentionDays) {
             let value = decode(Int.self, from: rawSettings[.retentionDays], defaultValue: Self.defaultRetentionDays, key: .retentionDays)
             self.retentionDays = max(0, value)
+        }
+        if shouldApply(.saveAudioRecording) {
+            self.saveAudioRecording = decode(
+                Bool.self,
+                from: rawSettings[.saveAudioRecording],
+                defaultValue: Self.defaultSaveAudioRecording,
+                key: .saveAudioRecording
+            )
         }
         if shouldApply(.automaticallyChecksForUpdates) {
             self.automaticallyChecksForUpdates = decode(
@@ -796,7 +840,7 @@ public final class SettingsStore {
     }
 
     /// 去重并清理空白 Bundle ID，保持选择顺序。
-    public static func normalizeBundleIDs(_ bundleIDs: [String]) -> [String] {
+    public nonisolated static func normalizeBundleIDs(_ bundleIDs: [String]) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
         for raw in bundleIDs {
@@ -989,5 +1033,18 @@ public final class SettingsStore {
 
     private func notifyAutomaticallyChecksForUpdatesChanged() {
         onAutomaticallyChecksForUpdatesChanged?(automaticallyChecksForUpdates)
+    }
+}
+
+/// 供 `SettingsStore` 调用 `ASRFactory.defaultEngine(for:)` 时使用的轻量环境代理（支持按注入的 `macOSMajorVersion` 进行单元测试）。
+private struct SettingsASREnvironmentProxy: ASREnvironment {
+    let macOSMajorVersion: Int
+
+    var isAppleSpeechAvailable: Bool {
+        DefaultASREnvironment.shared.isAppleSpeechAvailable
+    }
+
+    func isAppleSpeechLocaleSupported(_ locale: Locale) async -> Bool {
+        await DefaultASREnvironment.shared.isAppleSpeechLocaleSupported(locale)
     }
 }

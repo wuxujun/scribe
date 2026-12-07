@@ -48,6 +48,35 @@ enum SampleBufferConversion {
         guard pts.isValid, pts.isNumeric, pts.value >= 0 else { return mach_absolute_time() }
         return CMClockConvertHostTimeToSystemUnits(pts)
     }
+
+    /// 从原始音频 `CMSampleBuffer` 提取只读时间戳与格式元数据（不分配或拷贝 PCM 音频数据）。
+    ///
+    /// 仅供 `--self-check` 诊断回调在 `SCStreamOutput` 回调线程中记录原始 PTS 与 `callbackWallClock`。
+    /// - Parameters:
+    ///   - sampleBuffer: 原始音频 sample buffer。
+    ///   - callbackWallClock: 回调被系统唤醒时的墙钟时刻（`mach_absolute_time()`）。
+    /// - Returns: 含原始 PTS、回调墙钟时刻、帧数与采样率的 `BufferTimingSample`；非有效音频时返回 `nil`。
+    static func rawTimingSample(
+        from sampleBuffer: CMSampleBuffer,
+        callbackWallClock: UInt64
+    ) -> BufferTimingSample? {
+        guard CMSampleBufferIsValid(sampleBuffer),
+              let description = CMSampleBufferGetFormatDescription(sampleBuffer),
+              CMFormatDescriptionGetMediaType(description) == kCMMediaType_Audio,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)
+        else {
+            return nil
+        }
+        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frameCount > 0 else { return nil }
+        let hostTime = Self.hostTime(of: sampleBuffer)
+        return BufferTimingSample(
+            hostTime: hostTime,
+            frameCount: frameCount,
+            sampleRate: asbd.pointee.mSampleRate,
+            callbackWallClock: callbackWallClock
+        )
+    }
 }
 
 /// 把任意 PCM 格式统一为目标格式（默认 16 kHz 单声道 Float32 非交错），并修正输出 buffer 的 hostTime。

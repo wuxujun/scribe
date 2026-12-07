@@ -48,7 +48,10 @@ public struct SettingsView: View {
                     Label("AI", systemImage: "sparkles")
                 }
 
-            StorageSettingsTab()
+            StorageSettingsTab(
+                store: settingsStore,
+                isRecordingActive: appModel.hasActiveSession
+            )
                 .tabItem {
                     Label(NSLocalizedString("存储", comment: ""), systemImage: "externaldrive")
                 }

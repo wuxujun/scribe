@@ -6,7 +6,8 @@ let package = Package(
     name: "ScribeCapture",
     platforms: [.macOS(.v15)],
     products: [
-        .library(name: "ScribeCapture", targets: ["ScribeCapture"])
+        .library(name: "ScribeCapture", targets: ["ScribeCapture"]),
+        .executable(name: "CaptureDemo", targets: ["CaptureDemo"])
     ],
     dependencies: [
         .package(path: "../ScribeCore"),

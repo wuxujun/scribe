@@ -5,6 +5,7 @@
 *.xcworkspace/xcuserdata/
 xcuserdata/
 DerivedData/
+/build/
 Packages/*/.build/
 Packages/*/.swiftpm/
 # Package.resolved 提交到仓库，用于锁定版本
@@ -21,3 +22,5 @@ Scripts/release.env
 Release/logs/
 Release/build/
 *.dmg
+# 命令行一键自检产物(S-4)
+SelfCheck/

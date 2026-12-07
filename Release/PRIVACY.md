@@ -33,8 +33,15 @@ Scribe 的所有历史记录与应用配置均保存在当前用户的本机目�
    - 查看与管理：你可以在「设置… → 存储 → 本地数据库」中查看完整路径，并点击「在 Finder 中显示」直接定位该文件；也可以在「历史」窗口中随时删除单条会话（删除后 5 秒内可撤销，超时后从数据库中永久移除，关联片段通过外键级联删除）。
 2. **窗口界面状态（`UserDefaults`）**：
    - 悬浮字幕窗的位置与尺寸（`ScribeSubtitleWindowFrame`）、显示/隐藏状态（`ScribeSubtitleVisible`）与点击穿透状态（`ScribeSubtitleClickThrough`）保存在应用的 `UserDefaults`（`~/Library/Preferences/com.scribe.app.plist`）中。
-3. **原始音频文件**：
-   - **当前版本不将录音保存为本地音频文件**（`sessions.audio_path` 保持为空）。音频在内存中完成实时转写后即被释放，磁盘上不留存录音音频。
+3. **原始音频文件（可选，默认关闭）**：
+   - 在默认设置下，「设置… → 存储 → 录音存档 → 保存录音」处于**关闭**状态，Scribe 不产生任何音频文件（`sessions.audio_path` 保持为空），音频在内存中完成实时转写后即被释放。
+   - 仅当你主动开启**「保存录音」**后，Scribe 才会在每次录制时将音频仅保存在本机目录：
+     ```text
+     ~/Library/Application Support/Scribe/Audio/<sessionId>/
+     ```
+     每个会话目录下包含 `me.m4a`（麦克风/我）与 `remote.m4a`（系统声音/对方）两个单声道 AAC 音频文件（默认 32 kbps，两路合计每小时约 28.8 MB），并在数据库中记录相对路径 `Scribe/Audio/<sessionId>`。
+   - **音频文件只保存在本机，绝不会上传到任何服务器。**
+   - 当你在「历史」窗口中删除某条会话（或丢弃未完成会话）时，对应的 `<sessionId>` 音频目录会一并从磁盘永久删除；你也可以在「设置… → 存储 → 录音存档」中点击「在 Finder 中显示音频目录」直接查看或管理本地音频文件。
 
 ---
 

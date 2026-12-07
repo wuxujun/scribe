@@ -95,6 +95,7 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.aiAPIKey, "")
         XCTAssertEqual(store.aiCleaningMode, .off)
         XCTAssertEqual(store.retentionDays, 0)
+        XCTAssertFalse(store.saveAudioRecording)
         XCTAssertTrue(store.automaticallyChecksForUpdates)
     }
 
@@ -134,6 +135,7 @@ final class SettingsStoreTests: XCTestCase {
         store.aiModel = "qwen2.5:7b"
         store.aiCleaningMode = .ruleBased
         store.retentionDays = 30
+        store.saveAudioRecording = true
         store.automaticallyChecksForUpdates = false
 
         await store.flushPendingWrites()
@@ -166,6 +168,7 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.aiModel, "qwen2.5:7b")
         XCTAssertEqual(reloaded.aiCleaningMode, .ruleBased)
         XCTAssertEqual(reloaded.retentionDays, 30)
+        XCTAssertTrue(reloaded.saveAudioRecording)
         XCTAssertFalse(reloaded.automaticallyChecksForUpdates)
     }
 

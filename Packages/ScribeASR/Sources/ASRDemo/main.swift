@@ -6,9 +6,163 @@ import ScribeCore
 @main
 struct ASRDemoMain {
     static func main() async {
+        let args = CommandLine.arguments
+
+        if args.contains("--self-check") {
+            let exitCode = await runSelfCheckMode(args: args)
+            if exitCode != 0 {
+                Foundation.exit(exitCode)
+            }
+            return
+        }
+
+        await runInteractiveDemoMode(args: args)
+    }
+
+    // MARK: - 自检模式 (任务 S-2)
+
+    /// 解析命令行参数并执行 `--self-check` 自检模式。
+    ///
+    /// 参数：`--self-check <wav> [--reference <txt>] [--engine apple|whisper|both] [--model <名>] [--hotwords a,b,c] --report <json>`
+    /// 附加统一约定参数：`[--include-transcript] [--work-dir <目录>] [--whisper-folder <目录>]`
+    private static func runSelfCheckMode(args: [String]) async -> Int32 {
+        var wavPath: String? = nil
+        var referencePath: String? = nil
+        var engineSelection: ASRSelfCheckEngineSelection = .both
+        var modelName: String? = "openai_whisper-tiny"
+        var modelFolder: String? = nil
+        var hotwords: [String] = []
+        var reportPath: String? = nil
+        var includeTranscript = false
+        var workDir = "/tmp/scribe-selfcheck-\(ProcessInfo.processInfo.processIdentifier)"
+        var feedMode: BenchmarkFeedMode = .accelerated
+
+        var i = 1
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--self-check":
+                if i + 1 < args.count, !args[i + 1].hasPrefix("--") {
+                    i += 1
+                    wavPath = args[i]
+                }
+            case "--reference":
+                guard i + 1 < args.count else {
+                    fputs("Error: --reference requires a file path argument\n", stderr)
+                    return 1
+                }
+                i += 1
+                referencePath = args[i]
+            case "--engine":
+                guard i + 1 < args.count else {
+                    fputs("Error: --engine requires one of: apple, whisper, both\n", stderr)
+                    return 1
+                }
+                i += 1
+                let rawEngine = args[i].lowercased()
+                guard let parsed = ASRSelfCheckEngineSelection(rawValue: rawEngine) else {
+                    fputs("Error: Unsupported --engine value '\(args[i])' (expected apple|whisper|both)\n", stderr)
+                    return 1
+                }
+                engineSelection = parsed
+            case "--model":
+                guard i + 1 < args.count else {
+                    fputs("Error: --model requires a model name\n", stderr)
+                    return 1
+                }
+                i += 1
+                modelName = args[i]
+            case "--whisper-folder":
+                guard i + 1 < args.count else {
+                    fputs("Error: --whisper-folder requires a folder path\n", stderr)
+                    return 1
+                }
+                i += 1
+                modelFolder = args[i]
+            case "--hotwords":
+                guard i + 1 < args.count else {
+                    fputs("Error: --hotwords requires comma-separated words (e.g. a,b,c)\n", stderr)
+                    return 1
+                }
+                i += 1
+                hotwords.append(args[i])
+            case "--report":
+                guard i + 1 < args.count else {
+                    fputs("Error: --report requires an output JSON path\n", stderr)
+                    return 1
+                }
+                i += 1
+                reportPath = args[i]
+            case "--include-transcript":
+                includeTranscript = true
+            case "--work-dir":
+                guard i + 1 < args.count else {
+                    fputs("Error: --work-dir requires a directory path\n", stderr)
+                    return 1
+                }
+                i += 1
+                workDir = args[i]
+            case "--realtime":
+                feedMode = .realtime
+            default:
+                if !arg.hasPrefix("--"), wavPath == nil {
+                    wavPath = arg
+                }
+            }
+            i += 1
+        }
+
+        guard let resolvedWav = wavPath, !resolvedWav.isEmpty else {
+            fputs("Error: --self-check requires a target <wav> path\n", stderr)
+            return 1
+        }
+
+        let resolvedReport = reportPath ?? "\(workDir)/asr-report.json"
+
+        let config = ASRSelfCheckConfiguration(
+            wavPath: resolvedWav,
+            referencePath: referencePath,
+            engineSelection: engineSelection,
+            modelName: modelName,
+            modelFolder: modelFolder,
+            hotwords: hotwords,
+            reportPath: resolvedReport,
+            includeTranscript: includeTranscript,
+            workDir: workDir,
+            feedMode: feedMode
+        )
+
+        let runner = ASRSelfCheckRunner(configuration: config)
+        do {
+            let report = try await runner.run()
+            let passCount = report.checks.filter { $0.status == .pass }.count
+            let failCount = report.checks.filter { $0.status == .fail }.count
+            let skipCount = report.checks.filter { $0.status == .skip }.count
+            print(
+                String(
+                    format: "[ASRDemo --self-check] duration=%.2fs pass=%d fail=%d skip=%d report=%@",
+                    report.durationSec,
+                    passCount,
+                    failCount,
+                    skipCount,
+                    resolvedReport
+                )
+            )
+            for item in report.checks {
+                print("  - [\(item.status.rawValue.uppercased())] \(item.id): \(item.detail)")
+            }
+            return report.hasFailure ? 1 : 0
+        } catch {
+            fputs("Error running ASRDemo --self-check: \(error)\n", stderr)
+            return 1
+        }
+    }
+
+    // MARK: - 原有交互式演示模式 (任务 0-3)
+
+    private static func runInteractiveDemoMode(args: [String]) async {
         print("=== Scribe ASRDemo ===")
 
-        let args = CommandLine.arguments
         var wavPath = "/tmp/chinese_test.wav"
         var runWhisper = true
         var runApple = true

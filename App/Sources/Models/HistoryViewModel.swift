@@ -28,6 +28,7 @@ public final class HistoryViewModel {
     private let sleeper: AsyncSleeper
     private let searchDebounceDuration: Duration
     private let undoDeleteDuration: Duration
+    private let audioPlayerController: SessionAudioPlayerController
     private let logger = Logger(subsystem: "com.scribe.app", category: "HistoryViewModel")
 
     // MARK: - 数据库与会话列表状态
@@ -101,11 +102,56 @@ public final class HistoryViewModel {
     /// 当前高亮的片段 ID（点击时间戳或搜索命中跳转后设置）。
     public var highlightedSegmentID: UUID?
 
+    /// 音频正在播放时命中的当前片段 ID（用于播放中实时高亮，D-6c）。
+    public private(set) var playingSegmentID: UUID?
+
     /// 需要滚动定位的目标片段 ID。
     public private(set) var scrollTargetSegmentID: UUID?
 
     /// 每次跳转自增，确保重复点击同一目标也能触发滚动。
     public private(set) var scrollRequestNonce: Int = 0
+
+    // MARK: - 音频回放状态 (D-6c)
+
+    /// 当前会话的音频可用性状态（`.none` 时界面不显示播放控件，不做假按钮）。
+    public private(set) var audioAvailability: SessionAudioAvailability = .none
+
+    /// 当前会话是否应当显示音频播放区域（`.playable` 或 `.unavailable`）。
+    public var shouldShowAudioPlayerSection: Bool {
+        audioAvailability.shouldShowPlayerSection
+    }
+
+    /// 当前会话是否具有可播放的录音。
+    public var isAudioPlayable: Bool {
+        audioAvailability.isPlayable
+    }
+
+    /// 录音是否正在播放中。
+    public private(set) var isAudioPlaying: Bool = false
+
+    /// 当前音频播放进度（秒，相对会话起点 0.0）。
+    public private(set) var audioCurrentTime: TimeInterval = 0
+
+    /// 当前音频总时长（秒）。
+    public private(set) var audioDuration: TimeInterval = 0
+
+    /// 当前音频播放声道模式（混合 / 仅我 / 仅对方）。
+    public var audioTrackMode: AudioPlaybackTrackMode = .both {
+        didSet {
+            guard oldValue != audioTrackMode else { return }
+            audioPlayerController.setTrackMode(audioTrackMode)
+        }
+    }
+
+    /// 我方（麦克风）音轨是否可用。
+    public var hasMeAudioTrack: Bool {
+        audioPlayerController.hasMeTrack
+    }
+
+    /// 对方（系统声音）音轨是否可用。
+    public var hasRemoteAudioTrack: Bool {
+        audioPlayerController.hasRemoteTrack
+    }
 
     // MARK: - 导出状态
 
@@ -199,6 +245,7 @@ public final class HistoryViewModel {
     private var searchTask: Task<Void, Never>?
     private var undoDeleteTask: Task<Void, Never>?
     private var aiTask: Task<Void, Never>?
+    private var audioProgressTimerTask: Task<Void, Never>?
     private var pendingScrollSegmentIDAfterLoad: UUID?
 
     // MARK: - 初始化
@@ -231,6 +278,7 @@ public final class HistoryViewModel {
         sleeper: @escaping AsyncSleeper = defaultAsyncSleeper,
         searchDebounceDuration: Duration = .milliseconds(300),
         undoDeleteDuration: Duration = .seconds(5),
+        audioPlayerController: SessionAudioPlayerController? = nil,
         autoStartObserving: Bool = true
     ) {
         self.repository = repository
@@ -242,6 +290,7 @@ public final class HistoryViewModel {
         self.sleeper = sleeper
         self.searchDebounceDuration = searchDebounceDuration
         self.undoDeleteDuration = undoDeleteDuration
+        self.audioPlayerController = audioPlayerController ?? SessionAudioPlayerController()
 
         if repository == nil {
             self.databaseErrorMessage = databaseErrorMessage
@@ -283,19 +332,24 @@ public final class HistoryViewModel {
         searchTask = nil
         aiTask?.cancel()
         aiTask = nil
+        stopAudioPlaybackAndUnload()
     }
 
     private func applyObservedSessions(_ sessions: [SessionRecord]) {
+        let previousSelected = selectedSession
         self.allSessions = sessions.sorted { $0.startedAt > $1.startedAt }
 
         // 同步清理已恢复或已删除的未完成会话条目
         let unfinishedIDs = Set(sessions.filter { $0.endedAt == nil }.map(\.id))
         unfinishedSessions.removeAll { !unfinishedIDs.contains($0.id) }
 
-        // 若当前选中会话的 summary 更新了，同步刷新待办解析
+        // 若当前选中会话的 summary 或 audioPath 更新了，同步刷新
         if let current = selectedSession {
             if actionItems.isEmpty, let summary = current.summary {
                 self.actionItems = SummaryStorageCodec.parseActionItems(from: summary, matching: segments)
+            }
+            if previousSelected?.audioPath != current.audioPath || (previousSelected?.endedAt == nil && current.endedAt != nil) {
+                reloadAudioPlayerForSelectedSession()
             }
         } else if let selectedID = selectedSessionID,
                   pendingDeletion?.session.id != selectedID,
@@ -336,10 +390,11 @@ public final class HistoryViewModel {
             }
         }
 
-        pendingDeletion = PendingSessionDeletion(session: session)
         if selectedSessionID == session.id {
+            stopAudioPlaybackAndUnload()
             selectedSessionID = nil
         }
+        pendingDeletion = PendingSessionDeletion(session: session)
 
         let targetID = session.id
         let duration = undoDeleteDuration
@@ -385,6 +440,7 @@ public final class HistoryViewModel {
             } else {
                 try await repository.deleteSessionAsync(id: id)
             }
+            _ = repository.deleteAudio(sessionId: id)
             unfinishedSessions.removeAll { $0.id == id }
             allSessions.removeAll { $0.id == id }
         } catch {
@@ -433,6 +489,9 @@ public final class HistoryViewModel {
             if let index = allSessions.firstIndex(where: { $0.id == id }) {
                 allSessions[index] = updated
             }
+            if selectedSessionID == id {
+                reloadAudioPlayerForSelectedSession()
+            }
             recoveryErrorMessage = nil
         } catch {
             logger.error("Failed to recover session: \(error.localizedDescription, privacy: .public)")
@@ -478,6 +537,7 @@ public final class HistoryViewModel {
         do {
             for item in targets {
                 try await repository.discard(sessionId: item.id)
+                _ = repository.deleteAudio(sessionId: item.id)
                 unfinishedSessions.removeAll { $0.id == item.id }
                 allSessions.removeAll { $0.id == item.id }
                 if selectedSessionID == item.id {
@@ -609,6 +669,7 @@ public final class HistoryViewModel {
         segmentsLoadTask?.cancel()
         liveSegmentsObservationTask?.cancel()
         aiTask?.cancel()
+        stopAudioPlaybackAndUnload()
 
         aiStatus = .idle
         aiErrorMessage = nil
@@ -620,12 +681,16 @@ public final class HistoryViewModel {
         cleaningResult = nil
         cleanedBySegmentID = [:]
         actionItems = []
+        highlightedSegmentID = nil
+        playingSegmentID = nil
 
         guard let sessionID = selectedSessionID, let repository else {
             segments = []
             isLoadingSegments = false
             return
         }
+
+        reloadAudioPlayerForSelectedSession()
 
         isLoadingSegments = true
         let targetAfterLoad = pendingScrollSegmentIDAfterLoad
@@ -638,6 +703,9 @@ public final class HistoryViewModel {
                 guard !Task.isCancelled, self.selectedSessionID == sessionID else { return }
                 self.segments = loaded
                 self.isLoadingSegments = false
+
+                // 重新结合片段时长校验恢复会话的音频完整性提示
+                self.reloadAudioPlayerForSelectedSession()
 
                 // 解析已保存的摘要中的待办事项
                 if let summary = self.selectedSession?.summary {
@@ -679,26 +747,177 @@ public final class HistoryViewModel {
         }
     }
 
-    /// 跳转到指定片段（或最接近指定时间戳的片段）并高亮。
+    /// 跳转到指定片段（或最接近指定时间戳的片段）并高亮；若当前会话有可播放音频，同时定位音频到对应时间戳。
     public func jumpToSegment(id: UUID?, timestamp: TimeInterval?) {
-        let resolvedID: UUID?
-        if let id, segments.contains(where: { $0.id == id }) {
-            resolvedID = id
+        let resolvedSegment: Segment?
+        if let id, let matched = segments.first(where: { $0.id == id }) {
+            resolvedSegment = matched
         } else if let timestamp, !segments.isEmpty {
-            resolvedID = segments.min(by: { abs($0.start - timestamp) < abs($1.start - timestamp) })?.id
+            resolvedSegment = segments.min(by: { abs($0.start - timestamp) < abs($1.start - timestamp) })
         } else {
-            resolvedID = id
+            resolvedSegment = nil
         }
 
+        let resolvedID = resolvedSegment?.id ?? id
         guard let resolvedID else { return }
         highlightedSegmentID = resolvedID
         scrollTargetSegmentID = resolvedID
         scrollRequestNonce += 1
+
+        if isAudioPlayable, let seekTime = timestamp ?? resolvedSegment?.start {
+            seekAudio(to: seekTime, autoPlay: isAudioPlaying)
+        }
     }
 
-    /// 点击某条片段的时间戳：高亮该片段（D-6 前不做音频播放）。
+    /// 点击某条片段的时间戳：高亮该片段；若当前会话有可播放音频，则跳转到 `segment.start` 并开始播放（D-6c）。
     public func selectSegmentTimestamp(_ segment: Segment) {
         highlightedSegmentID = segment.id
+        if isAudioPlayable {
+            seekAudio(to: segment.start, autoPlay: true)
+            playingSegmentID = segment.id
+        }
+    }
+
+    // MARK: - 音频播放控制 (D-6c)
+
+    /// 切换音频播放 / 暂停。
+    public func toggleAudioPlayPause() {
+        guard isAudioPlayable else { return }
+        audioPlayerController.togglePlayPause()
+        syncStateFromAudioPlayer()
+        if isAudioPlaying {
+            startAudioProgressTimer()
+        } else {
+            stopAudioProgressTimer()
+        }
+    }
+
+    /// 开始或继续播放录音。
+    public func playAudio() {
+        guard isAudioPlayable else { return }
+        audioPlayerController.play()
+        syncStateFromAudioPlayer()
+        if isAudioPlaying {
+            startAudioProgressTimer()
+        }
+    }
+
+    /// 暂停播放录音。
+    public func pauseAudio() {
+        audioPlayerController.pause()
+        syncStateFromAudioPlayer()
+        stopAudioProgressTimer()
+    }
+
+    /// 跳转音频到指定秒数（例如拖动进度条或点击片段时间戳）。
+    /// - Parameters:
+    ///   - timestamp: 目标相对秒数（相对会话起点 0.0）。
+    ///   - autoPlay: 跳转后是否自动播放。
+    @discardableResult
+    public func seekAudio(to timestamp: TimeInterval, autoPlay: Bool = false) -> TimeInterval {
+        let clamped = audioPlayerController.seek(to: timestamp, autoPlay: autoPlay)
+        syncStateFromAudioPlayer()
+        if isAudioPlaying {
+            startAudioProgressTimer()
+        } else {
+            stopAudioProgressTimer()
+        }
+        return clamped
+    }
+
+    /// 手动刷新一次音频播放进度与当前高亮片段（供定时器与单元测试直接驱动）。
+    public func refreshAudioPlaybackProgress() {
+        _ = audioPlayerController.pollPlaybackProgress()
+        syncStateFromAudioPlayer()
+        if !isAudioPlaying {
+            stopAudioProgressTimer()
+        }
+    }
+
+    /// 判断某条片段在详情列表中是否应处于高亮状态（手动点击高亮或当前正在播放命中）。
+    public func isSegmentHighlighted(_ segment: Segment) -> Bool {
+        if let playingID = playingSegmentID, isAudioPlaying {
+            return playingID == segment.id
+        }
+        return highlightedSegmentID == segment.id || playingSegmentID == segment.id
+    }
+
+    private func reloadAudioPlayerForSelectedSession() {
+        let session = selectedSession
+        // 若该会话当前正在录制中，不提前打开正在写入的 m4a
+        if let session, session.id == activeSessionId {
+            stopAudioPlaybackAndUnload()
+            return
+        }
+        let wasPlaying = isAudioPlaying
+        let previousTime = audioCurrentTime
+        let expectedDur: TimeInterval? = {
+            if let s = session, let end = s.endedAt {
+                return max(0, end.timeIntervalSince(s.startedAt))
+            }
+            if let maxEnd = segments.map(\.end).max() {
+                return max(0, maxEnd)
+            }
+            return nil
+        }()
+
+        audioPlayerController.load(session: session, expectedDuration: expectedDur)
+        if wasPlaying && audioPlayerController.availability.isPlayable {
+            _ = audioPlayerController.seek(to: previousTime, autoPlay: true)
+        }
+        syncStateFromAudioPlayer()
+    }
+
+    private func stopAudioPlaybackAndUnload() {
+        stopAudioProgressTimer()
+        audioPlayerController.stopAndUnload()
+        syncStateFromAudioPlayer()
+        playingSegmentID = nil
+    }
+
+    private func syncStateFromAudioPlayer() {
+        audioAvailability = audioPlayerController.availability
+        isAudioPlaying = audioPlayerController.isPlaying
+        audioCurrentTime = audioPlayerController.currentTime
+        audioDuration = audioPlayerController.duration
+        if audioTrackMode != audioPlayerController.trackMode {
+            audioTrackMode = audioPlayerController.trackMode
+        }
+
+        if audioAvailability.isPlayable {
+            let matchedID = SessionAudioPlayerController.activeSegmentID(
+                at: audioCurrentTime,
+                in: segments
+            )
+            if isAudioPlaying {
+                if let matchedID {
+                    playingSegmentID = matchedID
+                    highlightedSegmentID = matchedID
+                }
+            } else if audioCurrentTime > 0, let matchedID {
+                playingSegmentID = matchedID
+            } else if !isAudioPlaying && audioCurrentTime == 0 {
+                playingSegmentID = nil
+            }
+        } else {
+            playingSegmentID = nil
+        }
+    }
+
+    private func startAudioProgressTimer() {
+        guard audioProgressTimerTask == nil else { return }
+        audioProgressTimerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000) // 10 Hz (100 ms)
+                guard let self, !Task.isCancelled else { break }
+                self.refreshAudioPlaybackProgress()
+            }
+        }
+    }
+
+    private func stopAudioProgressTimer() {
+        audioProgressTimerTask?.cancel()
+        audioProgressTimerTask = nil
     }
 
     // MARK: - 导出（后台执行，失败原位提示）

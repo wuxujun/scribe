@@ -145,6 +145,16 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         public var mic: String?
     }
 
+    /// 只读诊断：原始 `CMSampleBuffer`（重采样与时间戳合成前）时间戳与回调墙钟时刻回调。
+    ///
+    /// - Parameters:
+    ///   - isMic: `true` 表示麦克风原始回调（`.microphone`），`false` 表示系统声音原始回调（`.audio`）。
+    ///   - sample: 转换前原始 `CMSampleBuffer` 的呈现时间（PTS，mach ticks）、回调被调用的墙钟时刻（`callbackWallClock`，mach ticks）、原始帧数与原始采样率。
+    /// - Note: 仅在自检（`CaptureDemo --self-check`）时启用；在 `SCStreamOutput.stream(_:didOutputSampleBuffer:of:)` 回调函数体内
+    ///   （早于 `feedRawSample` 转发到 `AsyncStream` 之前）调用 `mach_absolute_time()` 记录 `callbackWallClock` 并上报。
+    ///   诊断回调为 `nil` 时仅多一次 `mach_absolute_time()` 调用，不改变 `feedRawSample` 转发路径与生产性能。
+    public typealias RawSampleTimingHandler = @Sendable (_ isMic: Bool, _ sample: BufferTimingSample) -> Void
+
     typealias StreamFactory = @Sendable (CaptureFilter, ScreenCaptureKitCapture) async throws -> SCStreamControlling
 
     private let configuration: Configuration
@@ -157,6 +167,7 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let paused = OSAllocatedUnfairLock(initialState: false)
     private let nativeFormatsLock = OSAllocatedUnfairLock(initialState: NativeFormats())
+    private let rawSampleTimingHandlerLock = OSAllocatedUnfairLock<RawSampleTimingHandler?>(initialState: nil)
     private let normalizerResetFlags = OSAllocatedUnfairLock(initialState: (remote: false, mic: false))
     private let droppedEventsCount = OSAllocatedUnfairLock(initialState: 0)
     private let meter = LevelMeter()
@@ -178,6 +189,15 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
 
     /// 最近一次观察到的两路原生格式（转换前）。
     public var nativeFormats: NativeFormats { nativeFormatsLock.withLock { $0 } }
+
+    /// 设置仅在自检时启用的原始 `CMSampleBuffer` 时间戳与回调墙钟时刻只读诊断回调。
+    ///
+    /// - Parameter handler: 诊断回调；传 `nil` 关闭诊断。
+    /// - Note: `callbackWallClock` 在 `SCStreamOutput.stream(_:didOutputSampleBuffer:of:)` 回调线程内（早于 `feedRawSample` 转发到 `AsyncStream` 之前）
+    ///   通过 `mach_absolute_time()` 记录；诊断回调为 `nil` 时仅多一次 `mach_absolute_time()` 调用，开销可忽略。
+    public func setRawSampleTimingHandler(_ handler: RawSampleTimingHandler?) {
+        rawSampleTimingHandlerLock.withLock { $0 = handler }
+    }
 
     /// 内置常见会议软件预设（任务 A-4）。
     public static var meetingAppPresets: [AppFilterPreset] { AppFilterPreset.meetingPresets }
@@ -761,13 +781,36 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
 // MARK: - SCStreamOutput
 
 extension ScreenCaptureKitCapture: SCStreamOutput {
-    /// 回调队列：只做包装与 yield。
+    /// 回调队列：在早于 `feedRawSample` 转发到 `AsyncStream` 之前调用 `mach_absolute_time()` 记录回调被唤醒的墙钟时刻；
+    /// 仅当 `--self-check` 设置了只读诊断回调时上报 `(PTS, callbackWallClock)`，随后只做包装与 `yield`。
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        feedRawSample(sampleBuffer, of: type)
+        let callbackWallClock = mach_absolute_time()
+        if let rawHandler = rawSampleTimingHandlerLock.withLock({ $0 }) {
+            Self.emitRawTimingSample(
+                sampleBuffer,
+                of: type,
+                callbackWallClock: callbackWallClock,
+                handler: rawHandler
+            )
+        }
+        feedRawSample(sampleBuffer, of: type, reportTiming: false)
     }
 
     /// 内部原始流输入分发（供回调队列及单元测试注入使用）。
-    func feedRawSample(_ sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+    func feedRawSample(
+        _ sampleBuffer: CMSampleBuffer,
+        of type: SCStreamOutputType,
+        callbackWallClock: UInt64 = mach_absolute_time(),
+        reportTiming: Bool = true
+    ) {
+        if reportTiming, let rawHandler = rawSampleTimingHandlerLock.withLock({ $0 }) {
+            Self.emitRawTimingSample(
+                sampleBuffer,
+                of: type,
+                callbackWallClock: callbackWallClock,
+                handler: rawHandler
+            )
+        }
         switch type {
         case .audio:
             rawRemoteContinuation.yield(RawSample(sampleBuffer: sampleBuffer))
@@ -778,6 +821,32 @@ extension ScreenCaptureKitCapture: SCStreamOutput {
         @unknown default:
             break
         }
+    }
+
+    private static func emitRawTimingSample(
+        _ sampleBuffer: CMSampleBuffer,
+        of type: SCStreamOutputType,
+        callbackWallClock: UInt64,
+        handler: RawSampleTimingHandler
+    ) {
+        let isMic: Bool
+        switch type {
+        case .audio:
+            isMic = false
+        case .microphone:
+            isMic = true
+        case .screen:
+            return
+        @unknown default:
+            return
+        }
+        guard let timingSample = SampleBufferConversion.rawTimingSample(
+            from: sampleBuffer,
+            callbackWallClock: callbackWallClock
+        ) else {
+            return
+        }
+        handler(isMic, timingSample)
     }
 }
 

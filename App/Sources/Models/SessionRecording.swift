@@ -10,13 +10,16 @@ public protocol SessionRecording: Sendable {
     /// 记录单个确定性 final 片段（非 final 片段应在传入前过滤或在实现中丢弃）。
     func record(_ segment: Segment) async
 
-    /// 结束会话落盘，冲刷剩余片段并更新 endedAt。
-    func end(endedAt: Date) async
+    /// 结束会话落盘，冲刷剩余片段并更新 endedAt 与可选的 audioPath。
+    func end(endedAt: Date, audioPath: String?) async
+}
+
+extension SessionRecording {
+    /// 兼容不传 audioPath 的调用点（默认 nil）。
+    public func end(endedAt: Date) async {
+        await end(endedAt: endedAt, audioPath: nil)
+    }
 }
 
 // 扩展 ScribeStorage 中的 SessionRecorder 以遵从 SessionRecording 协议
-extension SessionRecorder: SessionRecording {
-    public func end(endedAt: Date) async {
-        await self.end(endedAt: endedAt, audioPath: nil)
-    }
-}
+extension SessionRecorder: SessionRecording {}

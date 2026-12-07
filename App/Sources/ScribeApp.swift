@@ -1,13 +1,26 @@
+import AppKit
 import SwiftUI
 
 /// Scribe 菜单栏应用入口。
 @main
 struct ScribeApp: App {
-    // KI-8:作为单元测试宿主运行时,不自动弹权限引导、不注册全局快捷键
+    // KI-8 / S-3:作为单元测试宿主或命令行自检运行时,不自动弹权限引导、不注册全局快捷键
     @State private var appModel = AppModel(
-        autoCheckPermissionsOnInit: !RuntimeEnvironment.isRunningUnitTests,
-        autoRegisterGlobalShortcuts: !RuntimeEnvironment.isRunningUnitTests
+        autoCheckPermissionsOnInit: !RuntimeEnvironment.isIsolated,
+        autoRegisterGlobalShortcuts: !RuntimeEnvironment.isIsolated
     )
+
+    init() {
+        if RuntimeEnvironment.isSelfCheck {
+            Task { @MainActor in
+                let code = await AppSelfCheckLauncher.runFromCommandLine(
+                    arguments: ProcessInfo.processInfo.arguments,
+                    appModel: nil
+                )
+                Darwin.exit(code)
+            }
+        }
+    }
 
     var body: some Scene {
         MenuBarExtra {

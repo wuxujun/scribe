@@ -18,7 +18,7 @@
 2. `Docs/ARCHITECTURE.md`:依赖图、线程模型、**变更与验收记录**(每个任务的结论都在表格末尾)
 3. `Docs/known-issues.md`:已知问题(KI-n)与待实测项
 4. `Docs/agent-prompts.md`:已派发的全部提示词;末尾「第六批任务」是当前进行中的批次
-5. `Docs/m1-manual-test.md`:M1 真机手测清单(27 项,未开始填写)
+5. `Docs/m1-manual-test.md`:真机手测清单(47 项:M1 T-1–T-27 + D-5 / A-4 / D-6 / 热词 / 更新入口 T-28–T-47,未开始填写)
 6. `Docs/capture-notes.md`、`Release/CHECKLIST.md`、`Release/SPARKLE.md`、`App/README.md`(按需)
 
 ## 3. 当前状态
@@ -36,26 +36,35 @@
 |---|---|
 | ScribeCore | 14 |
 | ScribeCapture | 43 |
-| ScribeASR | 106(2 个 live 测试按设计跳过) |
-| ScribeSession | 40 |
-| ScribeStorage | 82 |
+| ScribeASR | 113(2 个 live 测试按设计跳过) |
+| ScribeSession | 43 |
+| ScribeStorage | 90 |
 | ScribeAI | 86 |
-| App(xcodebuild test) | 82 |
+| App(xcodebuild test) | 102(2026-11-27,Agent 自报) |
 依赖检查 `python3 .github/scripts/check_testing_deps.py .` 通过。
 
 ### 进行中:第六批(见 agent-prompts.md「第六批任务」)
 | 任务 | Agent | 状态 |
 |---|---|---|
-| Sparkle 接入 App | F | ✅ 2026-11-26 验收通过(App 测试数待本机确认;端到端待 G-2) |
+| Sparkle 接入 App | F | ✅ 2026-11-26 验收通过(App 87 测试本机确认;端到端待 G-2) |
 | G-5 文档 + appcast.sh 修复(不得在全局 DerivedData 搜 generate_appcast) | G | ✅ 2026-11-26 验收通过(shellcheck 未安装未检查) |
 | B-5 热词(Whisper prompt;Apple 引擎查 SDK,无则写明不支持) | B | ✅ 2026-11-26 验收通过(Apple 不支持;近音替换不做;KI-9 待实测) |
-| D-6a 音频旁路 → D-6b 写入 m4a → D-6c 接入与播放 | C → D → F | D-6a ✅;D-6b ✅;D-6c 可派发 Agent-F(原提示词 + agent-prompts.md「D-6c 补充」) |
+| D-6a 音频旁路 → D-6b 写入 m4a → D-6c 接入与播放 | C → D → F | ✅ 2026-11-27 全部验收通过(D-6c 修订后;回放对齐待手测) |
 
 ### 待办(未派发)
-- B-5 验收后:Agent-F 热词管理设置页(存 `hotwords` 表)(B-5 已关闭,可派发;按 WeightedHotword(word:weight:) 经 WhisperEngineOptions.weightedHotwords 注入,Apple 引擎时显示「热词仅对 Whisper 生效」)
+- 第七批 H-1:✅ 2026-11-27 验收通过(热词效果手测未实测,并入 0-4)
 - 0-4 评测:等负责人按 `Benchmarks/README.md` 准备 ≥10 段素材;之后校准 B-1 默认引擎、Whisper 默认模型、B-2 / B-3 / C-2 / C-3 参数,并处理 KI-7
-- 手测:M1 全部 27 项、D-5(录制中 `pkill -9` 后恢复)、A-4(只采集 Chrome)
+- 手测:M1 全部 27 项、D-5(录制中 `pkill -9` 后恢复)、A-4(只采集 Chrome)、D-6(开启保存录音,录制 3 秒后说话,点击时间戳播放误差 < 0.3 s;删除会话后音频目录消失)
 - 负责人决定:是否加入付费 Apple Developer Program(G-1 export、G-2 公证、Sparkle 端到端)
+
+### 第八批(待派发):命令行自检替代手测
+| 任务 | Agent | 状态 |
+|---|---|---|
+| S-1 CaptureDemo --self-check(两路 wav、抖动统计、设备监听) | A | ✅ 2026-11-28 二次修订后实跑验收通过(callbackSchedulingDelay 实测与 capture-notes 原记录量级一致) |
+| S-2 ASRDemo --self-check(时间轴、重复、繁体、CER、热词命中) | B | ✅ 2026-11-27 实跑通过(14 pass / 0 fail / 4 skip) |
+| S-3 Scribe.app --self-check / --crash-after / --self-check-recover(隔离 work-dir,端到端含落盘、音频对齐、恢复) | F | ✅ 2026-11-29 排查后实跑验收通过(10 pass;persist.session 为真实回归已修复,audio.alignment 为自检工具检测逻辑缺陷已修正) |
+| S-4 Scripts/selfcheck.sh 一键串联 + SelfCheck/ 汇总报告 | G | 已交付,未正式运行;疑需改用 open -n -W 启动 Scribe(TCC 责任进程) |
+覆盖关系见 agent-prompts.md「第八批任务」末尾表格;首次授权、窗口 / 全屏、会议软件、长时间运行仍需人工。
 
 ### 未关闭的已知问题
 - KI-7:Whisper 中间推理 1–2 s 超过 1 s 间隔后被永久关闭 → 放到 0-4 处理(改为自适应间隔)

@@ -13,6 +13,7 @@
 | KI-7 | 2026-11-25 | ScribeASR(WhisperEngine) | Whisper 中间推理单次耗时 1.0–2.1 s,超过 1.0 s 间隔后被自动关闭,之后只在整窗结束时出字(用户感受:又慢又少) | Release 构建,Whisper 引擎,App 内录制 | 待 0-4 评测时统一处理:按实测耗时自适应间隔,而非一次超时就永久关闭 | Agent-B |
 | KI-8 | 2026-11-25 | App(测试隔离) | App 单元测试在真实进程中写入真实数据库(产生空会话)、注册真实全局快捷键(OSStatus -9878 冲突) | 运行 xcodebuild test 后数据库出现 0 片段会话 | 已修复(Agent-0 代修;2026-11-25 验证:75 测试全过,测试前后真实库会话数均为 22):新增 RuntimeEnvironment 检测 XCTest 宿主;测试中共享数据库改为内存库、热键后端改为 MockHotKeyBackend、SettingsStore 使用 InMemoryKeychainStore 与隔离的 UserDefaults suite、字幕窗状态写入隔离 suite、App 入口不自动弹权限引导与注册热键;新增 RuntimeIsolationTests 3 项 | Agent-0 |
 | KI-9 | 2026-11-26 | ScribeASR(B-5) | AppleSpeech 引擎不支持热词的结论来自 SDK 文档推断(contextualStrings 仅在 DictationTranscriber 文档声明),未实测 SpeechTranscriber 下是否生效 | 0-4 评测时用含专有名词素材对照:SpeechAnalyzer 设置 AnalysisContext.contextualStrings 前后 CER | 待实测(0-4) | Agent-B |
+| KI-10 | 2026-11-27 | ScribeStorage(D-6b)/ App(D-6c) | 录制中进程被强杀时 m4a 未写入 moov,D-5 恢复的会话录音无法播放(详情页提示不可用,转写不受影响) | 开启保存录音录制 1 分钟后 pkill -9 Scribe,重启恢复会话后打开详情 | 待评估(M2 后:改写 CAF 或分段 m4a,结束 / 恢复时转封装;非阻塞) | Agent-D |
 ## 待实测项(AGENTS.md 第 8 / 9 节)
 
 | 项 | 结论 | 来源 |

@@ -171,7 +171,7 @@ public final class UpdaterController {
     ///   - backendFactory: 底层 `SparkleUpdaterControlling` 工厂，默认创建 `StandardSparkleUpdaterBackend`。
     public init(
         configuration: UpdaterConfiguration = .fromBundle(),
-        isRunningUnitTests: Bool = RuntimeEnvironment.isRunningUnitTests,
+        isRunningUnitTests: Bool = RuntimeEnvironment.isIsolated,
         initialAutomaticallyChecksForUpdates: Bool = SettingsStore.defaultAutomaticallyChecksForUpdates,
         backendFactory: @MainActor () -> any SparkleUpdaterControlling = { StandardSparkleUpdaterBackend() }
     ) {

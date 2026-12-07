@@ -12,8 +12,27 @@ public final class DatabaseManager: @unchecked Sendable {
     public private(set) var isUsingInMemoryDatabase = false
 
     public static func defaultDatabaseURL() -> URL {
+        if RuntimeEnvironment.isSelfCheck {
+            return selfCheckDatabaseURL(workDirectoryURL: RuntimeEnvironment.selfCheckWorkDirectoryURL)
+        }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return appSupport.appendingPathComponent("Scribe/scribe.sqlite")
+    }
+
+    /// 返回自检工作目录下的隔离数据库 URL(`<work-dir>/scribe.sqlite`)。
+    public static func selfCheckDatabaseURL(workDirectoryURL: URL) -> URL {
+        workDirectoryURL.appendingPathComponent("scribe.sqlite", isDirectory: false)
+    }
+
+    /// 返回默认的音频归档基目录(对应 `Application Support`,音频实际存放在 `<base>/Scribe/Audio/<sessionId>/`)。
+    /// - 单元测试宿主:由 `AudioArchiveWriter.defaultBaseDirectoryURL()` 返回临时隔离目录
+    /// - 自检模式(`isSelfCheck == true`):返回 `--work-dir` 目录
+    /// - 正常生产运行:返回 `~/Library/Application Support`
+    public static func defaultAudioBaseDirectoryURL() -> URL {
+        if RuntimeEnvironment.isSelfCheck {
+            return RuntimeEnvironment.selfCheckWorkDirectoryURL
+        }
+        return AudioArchiveWriter.defaultBaseDirectoryURL()
     }
 
     /// 获取或打开默认路径的共享 `ScribeDatabase` 实例（避免多个模块重复建立连接池）。
@@ -34,6 +53,13 @@ public final class DatabaseManager: @unchecked Sendable {
                 isUsingInMemoryDatabase = inMemory != nil
                 return inMemory
             }
+            if RuntimeEnvironment.isSelfCheck {
+                let workDir = RuntimeEnvironment.selfCheckWorkDirectoryURL
+                let dbURL = Self.selfCheckDatabaseURL(workDirectoryURL: workDir)
+                let opened = openDatabase(at: dbURL, audioBaseDirectoryURL: workDir)
+                cachedDefaultDatabase = opened
+                return opened
+            }
             let opened = openDatabase(at: Self.defaultDatabaseURL())
             cachedDefaultDatabase = opened
             return opened
@@ -41,9 +67,13 @@ public final class DatabaseManager: @unchecked Sendable {
     }
 
     /// 打开位于指定路径的 ScribeDatabase。
-    public func openDatabase(at url: URL = defaultDatabaseURL()) -> ScribeDatabase? {
+    public func openDatabase(
+        at url: URL = defaultDatabaseURL(),
+        audioBaseDirectoryURL: URL? = nil
+    ) -> ScribeDatabase? {
         do {
-            let database = try ScribeDatabase.open(at: url)
+            let pool = try ScribeDatabase.makePool(at: url)
+            let database = try ScribeDatabase(writer: pool, audioBaseDirectoryURL: audioBaseDirectoryURL)
             logger.info("Successfully opened Scribe database at \(url.path, privacy: .public)")
             return database
         } catch {

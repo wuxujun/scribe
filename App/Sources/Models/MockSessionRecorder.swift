@@ -7,6 +7,7 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
     private var _activeSession: SessionRecord?
     private var _recordedSegments: [Segment] = []
     private var _endedAt: Date?
+    private var _lastEndedAudioPath: String?
     private var _beginCount: Int = 0
     private var _endCount: Int = 0
     private var _sessions: [(session: SessionRecord, segments: [Segment], ended: Bool)] = []
@@ -23,6 +24,10 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
 
     public var endedAt: Date? {
         lock.withLock { _endedAt }
+    }
+
+    public var lastEndedAudioPath: String? {
+        lock.withLock { _lastEndedAudioPath }
     }
 
     public var beginCount: Int {
@@ -63,11 +68,21 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
         }
     }
 
-    public func end(endedAt: Date = Date()) async {
+    public func end(endedAt: Date = Date(), audioPath: String? = nil) async {
         lock.withLock {
             _endCount += 1
             _endedAt = endedAt
-            if let last = _sessions.indices.last { _sessions[last].ended = true }
+            _lastEndedAudioPath = audioPath
+            if let audioPath {
+                _activeSession?.audioPath = audioPath
+            }
+            if let last = _sessions.indices.last {
+                _sessions[last].ended = true
+                _sessions[last].session.endedAt = endedAt
+                if let audioPath {
+                    _sessions[last].session.audioPath = audioPath
+                }
+            }
         }
     }
 }

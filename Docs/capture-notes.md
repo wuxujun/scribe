@@ -169,3 +169,49 @@
 - **各会议软件真机音频隔离实测**：
   - Google Chrome（对比其他发声应用）：待在有屏幕录制权限的桌面终端实测后补充实测电平与切换行为。
   - 腾讯会议 / Zoom / Teams / 飞书 / 钉钉 / Safari：待真机会议场景实测后补充。
+
+---
+
+## 8. 自检模式抖动拆分与静音判定实测结论 (S-1 / S-1 修订)
+
+> 追加日期：2026-11-28（Agent-A，任务 S-1 修订）。
+
+### 1. 原始回调抖动 (`callbackJitter`) vs 输出时间戳连续性 (`outputJitter`)
+
+- **成因与区分**：
+  - `AudioFormatNormalizer`（`SampleBufferConversion.swift`）在将麦克风原生格式（如 48 kHz）重采样为 16 kHz 时，按「锚点 `anchorHostTime` + 已产出帧偏移 `producedFrames - anchorTargetFrames`」合成下游 `TimedBuffer.hostTime`；只要重采样器不发生 `reset()`，相邻输出 buffer 的 `hostTime 差 − 帧时长` 恒等于 **0.00 ms**。
+  - 系统声音（`.audio`）原生即为 16 kHz 单声道 Float32（320 帧 = 20.00 ms），走直通分支原样透传 `CMSampleBuffer` PTS；由于系统音频合成时钟按精确帧步进打标，其 PTS 相邻差与 20 ms 帧时长偏差也极小（实测 `p50 = 0.00 ms`、`p95 = 0.00 ms`、`max = 0.04 ms`）。
+  - 第 4 节记录的「mic 最大约 44–48 ms」是**到达墙钟延迟**（`mach_absolute_time() - hostTime`，受内核音频缓冲与线程调度影响），而非重采样后合成的相邻 `TimedBuffer.hostTime` 抖动。
+- **双组统计设计**：
+  - `timing.mic.callbackJitter` / `timing.remote.callbackJitter`：通过仅在 `--self-check` 时启用的只读诊断回调 `ScreenCaptureKitCapture.setRawSampleTimingHandler`，在后台处理 Task 中（转换与重采样前）记录原始 `CMSampleBuffer` 的 PTS、原始帧数与原始采样率，统计 `|PTS 差 − 原始帧时长|` 的 `p50 / p95 / max (ms)`。音频回调线程仍严格只做 `yield`，生产路径零开销。
+  - `timing.mic.outputJitter` / `timing.remote.outputJitter`：保留对公开流 `TimedBuffer.hostTime` 的统计（`mic` 重采样输出 `p50 = 0.00 ms`、`p95 = 0.00 ms`、`max = 0.00 ms`；`remote` 输出 `p50 = 0.00 ms`、`p95 = 0.00 ms`、`max = 0.04 ms`），用于证明交给下游转写器（Agent-B）与音频归档（Agent-D）的时间轴天然连续无跳变。
+  - 单元测试合成序列验证：当原始 48 kHz 回调存在 `[-25, +48] ms` 抖动时，`timing.mic.callbackJitter` 准确反映 `p50 = 12.00 ms, max = 48.00 ms`，而 `timing.mic.outputJitter` 保持 `p50 = 0.00 ms, max = 0.00 ms`。真机授权终端重跑 `--self-check` 的实测 `callbackJitter` 与 `outputJitter` 分位数直接写入 `capture-report.json`。
+
+### 2. `--expect-mic` / `--expect-remote` 静音防失真判定
+
+- 当指定 `--expect-mic` 或 `--expect-remote` 时，对应通道的 `levels.<channel>` 检查不再只看样本数，同时校验：
+  - `nonZeroRatio >= 0.05`（默认阈值，可通过 `CaptureSelfCheckInput.minLevelNonZeroRatio` 配置）
+  - `maxRMS >= 0.001`（默认阈值，可通过 `CaptureSelfCheckInput.minLevelMaxRMS` 配置）
+- 任一指标低于阈值（或未收到任何电平样本）时，`levels.<channel>` 必判 `fail`，`threshold` 字段写入 `{"minMaxRMS": 0.001, "minNonZeroRatio": 0.05}`，`detail` 明确提示「该路全程静音」。
+- 未指定 `--expect-*` 时保持只记录实际 `maxRMS` 与 `nonZeroRatio`，`threshold` 为 `null`，静音仍判 `pass`。
+- 实测对比（负责人本机 10 s 自检）：
+  - 全程未播放音频时指定 `--expect-remote`：`remote` 虽然收到 503 个静音 buffer，但 `maxRMS = 0`、`nonZeroRatio = 0`，现准确拦截并判 `fail`（提示「该路全程静音」）；
+  - 采集启动 2 秒后通过 `afplay /tmp/s2.wav` 播放音频：`levels.remote` 实测 `maxRMS = 0.1800`、`nonZeroRatio = 0.395 (60/152)`，`levels.mic` 实测 `maxRMS = 0.0109`、`nonZeroRatio = 1.00 (152/152)`，双路均满足阈值判 `pass`。
+
+### 3. S-1 二次修订更正说明：`callbackPTSJitter` 与 `callbackSchedulingDelay` 的区分
+
+> 更正说明：S-1 首次修订中的 `callbackJitter` 当时统计的是 PTS 相邻差，未捕捉调度延迟本身；本次（S-1 二次修订）将其拆分为 `timing.*.callbackPTSJitter` 并补充 `timing.*.callbackSchedulingDelay` 字段。
+
+- **为什么首次修订的 `callbackJitter` 在真机重跑中仍趋近于 0**：
+  - S-1 首次修订虽然在重采样前取了原始 `CMSampleBuffer` 的 `SampleBufferConversion.hostTime(of:)`，但该值来自 `CMSampleBufferGetPresentationTimeStamp`（PTS），即音频驱动按硬件采样时钟连续推算的**理论采样时间戳**（48 kHz 下每 512 帧恒定递增 `10.667 ms`，16 kHz 下每 320 帧恒定递增 `20.000 ms`）。
+  - 因此无论系统线程调度器唤醒 `SCStreamOutput` 回调队列的延迟有多大，PTS 相邻差 `|PTS[i] - PTS[i-1] - frameDuration|` 恒趋近于 `0`（真机实测 `mic` 为 `p50 = 0.00 ms, max = 0.00 ms`，`remote` 为 `p50 = 0.00 ms, max = 0.04 ms`），它反映的是**音频驱动打 PTS 时间戳的均匀性**，而非回调被系统调度器实际唤醒的时刻抖动。
+  - 本文第 4 节所记录的「`mic` 平均 `12.7 ms`、最大 `44–48 ms`；`remote` 平均 `79–82 ms`、最大 `116–149 ms`」，当时在 `CaptureDemo` 中测量的是 `mach_absolute_time() - hostTime`（即**回调到达墙钟时刻相对 PTS 的调度/管线延迟**）。
+- **S-1 二次修订的实现与两次结论的区别**：
+  1. **回调线程入口采集 `callbackWallClock`**：在 `SCStreamOutput.stream(_:didOutputSampleBuffer:of:)` 回调函数体内（回调队列，早于 `feedRawSample` 转发到 `AsyncStream` 之前），立即调用 `mach_absolute_time()` 记录回调被唤醒的墙钟时刻 `callbackWallClock`，与该 sample 的原始 PTS 一并通过只读诊断回调上报（诊断回调为 `nil` 的生产路径仅多一次 `mach_absolute_time()` 调用，不改变 `feedRawSample` 转发路径与生产性能）。
+  2. **报告同时输出两套原始回调指标（共 6 项 `timing.*` 抖动/延迟指标）**：
+     - `timing.mic.callbackPTSJitter` / `timing.remote.callbackPTSJitter`：统计 `|相邻 PTS 差 − 原始帧时长|`（`p50Ms / p95Ms / maxMs`），验证驱动硬件采样时钟 PTS 无跳变、无丢帧（`mic` 恒为 `0.00 ms`，`remote` `max ≈ 0.04 ms`）。
+     - `timing.mic.callbackSchedulingDelay` / `timing.remote.callbackSchedulingDelay`：基于 `delay = callbackWallClock − PTS`，同时给出：
+       - **相邻差绝对值分布**（`|Δ(callbackWallClock − PTS)|`，字段 `p50Ms / p95Ms / maxMs` 及 `adjacentDiffMs`）：刻画相邻两次回调被系统调度唤醒的延迟抖动幅度；
+       - **该值本身（非差值）分布**（`callbackWallClock − PTS`，字段 `delayP50Ms / delayP95Ms / delayMaxMs / delayMinMs` 及 `delayMs`）：直接刻画「回调晚于首帧 PTS 多久」（包含单包帧时长缓冲 + CoreAudio/ScreenCaptureKit IPC 与队列调度延迟），对应第 4 节「`mic` 最大约 `44–48 ms`、`remote` 最大约 `116–149 ms`」的量级来源。
+     - `timing.mic.outputJitter` / `timing.remote.outputJitter`：统计重采样与格式统一后公开流 `TimedBuffer.hostTime` 的 `|相邻 hostTime 差 − 帧时长|`，验证交付给下游 ASR 与存储的时间轴连续稳定。
+  3. **单元测试验证**：`SelfCheckTests.testCallbackPTSJitterZeroWhileCallbackSchedulingDelayDetects48MsWallClockJitter` 合成「PTS 严格按 512 帧 / 48 kHz 均匀步进、但 `callbackWallClock` 带 `48 ms` 调度抖动」的样本序列，验证 `timing.mic.callbackPTSJitter` 的 `p50 / p95 / max` 均为 `0.00 ms`，而 `timing.mic.callbackSchedulingDelay` 的 `maxMs` 与 `delayMaxMs` 均准确测出 `48.00 ms`。

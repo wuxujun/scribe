@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ScribeAI
+import ScribeASR
 import ScribeCore
 import SwiftUI
 
@@ -181,6 +182,10 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
     public var crosstalkEnabled: Bool
     /// 串音去重相似度阈值（0.5 ... 0.95）。
     public var crosstalkSimilarityThreshold: Double
+    /// 是否保存录音文件（.m4a，默认 false）。
+    public var saveAudioRecording: Bool
+    /// 带权重的热词列表（按 weight 降序、同权重按字母序稳定排列，B-5）。
+    public var hotwords: [WeightedHotword]
 
     public init(
         enginePreference: EnginePreference = .auto,
@@ -191,7 +196,9 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
         microphoneDeviceID: String? = nil,
         captureFilter: CaptureFilter = .allSystemAudio,
         crosstalkEnabled: Bool = true,
-        crosstalkSimilarityThreshold: Double = 0.8
+        crosstalkSimilarityThreshold: Double = 0.8,
+        saveAudioRecording: Bool = false,
+        hotwords: [WeightedHotword] = []
     ) {
         self.enginePreference = enginePreference
         self.whisperModelName = whisperModelName
@@ -202,6 +209,8 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
         self.captureFilter = captureFilter
         self.crosstalkEnabled = crosstalkEnabled
         self.crosstalkSimilarityThreshold = crosstalkSimilarityThreshold
+        self.saveAudioRecording = saveAudioRecording
+        self.hotwords = HotwordStore.sortWeightedHotwords(hotwords)
     }
 }
 
@@ -251,6 +260,7 @@ public enum SettingKey: String, CaseIterable, Sendable {
 
     // 存储
     case retentionDays = "storage.retentionDays"
+    case saveAudioRecording = "storage.saveAudioRecording"
 
     // 快捷键
     case globalShortcuts = "shortcuts.bindings"

@@ -13,6 +13,31 @@ public typealias SessionManagerFactory = @Sendable () async throws -> SessionMan
 /// 基于设置快照的会话管理器工厂闭包类型（同时返回 ASRFactory 最近一次决策）。
 public typealias ConfiguredSessionManagerFactory = @Sendable (SessionConfigurationSnapshot) async throws -> (manager: SessionManager, decision: ASRFactoryDecision?)
 
+/// 支持可选注入 `SessionManager.AudioTap` 与 `SessionManager.MachTimeProvider` 的会话管理器工厂闭包类型（D-6c）。
+public typealias TapAwareSessionManagerFactory = @Sendable (
+    SessionConfigurationSnapshot,
+    SessionManager.AudioTap?,
+    @escaping SessionManager.MachTimeProvider
+) async throws -> (manager: SessionManager, decision: ASRFactoryDecision?)
+
+/// 音频归档写入器抽象协议（支持生产 `AudioArchiveWriter` 与测试替身）。
+public protocol AudioArchiveWriting: AnyObject, Sendable {
+    /// 会话 ID。
+    nonisolated var sessionId: UUID { get }
+    /// 可直接传给 `SessionManager(audioTap:)` 的非阻塞旁路闭包。
+    nonisolated var audioTap: SessionManager.AudioTap { get }
+    /// 设置会话起点时间戳（mach ticks）。
+    nonisolated func setSessionOrigin(_ sessionOrigin: UInt64)
+    /// 冲刷并关闭音频文件，同时原地更新传入的 `SessionRecord.audioPath` 并可选持久化到仓储。
+    @discardableResult
+    func finish(updating session: inout SessionRecord, in repository: (any ScribeRepository)?) async -> String?
+}
+
+extension AudioArchiveWriter: AudioArchiveWriting {}
+
+/// 音频归档写入器构建工厂闭包类型（参数为 `sessionId` 与初始 `sessionOrigin`）。
+public typealias AudioArchiveWriterFactory = @Sendable (UUID, UInt64) -> any AudioArchiveWriting
+
 /// Scribe 菜单栏应用的核心视图模型（MVVM）。
 ///
 /// 职责：
@@ -60,6 +85,15 @@ public final class AppModel {
     /// 当前正在落盘记录的会话记录。
     public private(set) var currentSessionRecord: SessionRecord?
 
+    /// 当前会话的音频归档写入器（仅在「保存录音」开启时创建，整个会话期间由 AppModel 强持有，D-6c）。
+    public private(set) var currentAudioArchiveWriter: (any AudioArchiveWriting)?
+
+    /// 当前会话内存合并流中累计产出的确定性 final 片段集合（按 id 去重，会话开始时清空，不受 `maxRecentSegmentsCount` 截断影响）。
+    public private(set) var mergedFinalSegmentsByID: [UUID: Segment] = [:]
+
+    /// 当前会话观察到的串音去重丢弃片段计数（会话开始时置 0，录制与停止前持续从 `SessionManager` 同步）。
+    public private(set) var lastCrosstalkDroppedCount: Int = 0
+
     /// ASRFactory 最近一次构建转写器产生的决策与回退原因。
     public private(set) var lastASRDecision: ASRFactoryDecision?
 
@@ -90,7 +124,10 @@ public final class AppModel {
     /// Sparkle 应用更新控制器（支持注入配置或 Mock 后端进行单元测试）。
     public let updaterController: UpdaterController
 
-    private let configuredSessionManagerFactory: ConfiguredSessionManagerFactory
+    private let tapAwareSessionManagerFactory: TapAwareSessionManagerFactory
+    private let audioArchiveWriterFactory: AudioArchiveWriterFactory
+    private let machTimeProvider: SessionManager.MachTimeProvider
+    private let audioRepository: (any ScribeRepository)?
     private let isGlobalShortcutsEnabled: Bool
     private var isUpdatingShortcutLocally: Bool = false
     private var streamTasks: [Task<Void, Never>] = []
@@ -110,6 +147,10 @@ public final class AppModel {
     /// - Parameters:
     ///   - sessionManagerFactory: 简化会话管理器工厂（兼容旧测试；若为 nil 则按 `configuredSessionManagerFactory` 与 `settingsStore` 构建）。
     ///   - configuredSessionManagerFactory: 接收 `SessionConfigurationSnapshot` 的会话管理器工厂，默认使用 `AppModel.makeSessionManager(using:)`。
+    ///   - tapAwareSessionManagerFactory: 接收 `(SessionConfigurationSnapshot, SessionManager.AudioTap?, SessionManager.MachTimeProvider)` 的工厂（D-6c 优先使用）。
+    ///   - audioArchiveWriterFactory: 创建 `AudioArchiveWriting` 的工厂，默认创建带初始 `sessionOrigin` 的 `AudioArchiveWriter(sessionId:sessionOrigin:)`。
+    ///   - machTimeProvider: 会话起点（mach ticks）提供者，默认调用 `mach_absolute_time()`，在创建 writer 与 SessionManager 前确定统一起点。
+    ///   - audioRepository: 供 `AudioArchiveWriter.finish(updating:in:)` 写回 `audioPath` 的仓储（默认取共享数据库仓储）。
     ///   - settingsStore: 全局设置存储，默认接入共享数据库与系统 Keychain。
     ///   - permissionChecker: 权限检查器，默认使用系统底层检查器。
     ///   - windowManager: 权限窗口管理器，默认使用独立窗口控制器。
@@ -122,6 +163,16 @@ public final class AppModel {
     public init(
         sessionManagerFactory: SessionManagerFactory? = nil,
         configuredSessionManagerFactory: ConfiguredSessionManagerFactory? = nil,
+        tapAwareSessionManagerFactory: TapAwareSessionManagerFactory? = nil,
+        audioArchiveWriterFactory: @escaping AudioArchiveWriterFactory = { sessionId, sessionOrigin in
+            AudioArchiveWriter(
+                sessionId: sessionId,
+                sessionOrigin: sessionOrigin,
+                baseDirectoryURL: DatabaseManager.defaultAudioBaseDirectoryURL()
+            )
+        },
+        machTimeProvider: @escaping SessionManager.MachTimeProvider = { mach_absolute_time() },
+        audioRepository: (any ScribeRepository)? = DatabaseManager.shared.sharedDatabase()?.repository,
         settingsStore: SettingsStore? = nil,
         permissionChecker: any CapturePermissionChecking = SystemCapturePermissionChecker(),
         windowManager: (any PermissionsWindowManaging)? = nil,
@@ -133,27 +184,45 @@ public final class AppModel {
         autoCheckPermissionsOnInit: Bool = false,
         autoRegisterGlobalShortcuts: Bool = false
     ) {
-        if let configuredSessionManagerFactory {
-            self.configuredSessionManagerFactory = configuredSessionManagerFactory
+        if let tapAwareSessionManagerFactory {
+            self.tapAwareSessionManagerFactory = tapAwareSessionManagerFactory
+        } else if let configuredSessionManagerFactory {
+            self.tapAwareSessionManagerFactory = { snapshot, _, _ in
+                try await configuredSessionManagerFactory(snapshot)
+            }
         } else if let sessionManagerFactory {
-            self.configuredSessionManagerFactory = { _ in
+            self.tapAwareSessionManagerFactory = { _, _, _ in
                 (try await sessionManagerFactory(), nil)
             }
         } else {
-            self.configuredSessionManagerFactory = { snapshot in
-                try await AppModel.makeSessionManager(using: snapshot)
+            self.tapAwareSessionManagerFactory = { snapshot, audioTap, machTimeProvider in
+                try await AppModel.makeSessionManager(
+                    using: snapshot,
+                    audioTap: audioTap,
+                    machTimeProvider: machTimeProvider
+                )
             }
         }
+        self.audioArchiveWriterFactory = audioArchiveWriterFactory
+        self.machTimeProvider = machTimeProvider
+        self.audioRepository = audioRepository
 
         self.settingsStore = settingsStore ?? AppModel.defaultSettingsStore()
         self.permissionChecker = permissionChecker
-        self.windowManager = windowManager ?? PermissionsWindowController.shared
-        self.subtitleViewModel = subtitleViewModel ?? SubtitleWindowController.shared.viewModel
-        self.subtitleWindowManager = subtitleWindowManager ?? SubtitleWindowController.shared
+        self.windowManager = windowManager ?? (
+            RuntimeEnvironment.isSelfCheck ? MockPermissionsWindowManager() : PermissionsWindowController.shared
+        )
+        let defaultSubVM = RuntimeEnvironment.isSelfCheck
+            ? SubtitleViewModel()
+            : SubtitleWindowController.shared.viewModel
+        self.subtitleViewModel = subtitleViewModel ?? defaultSubVM
+        self.subtitleWindowManager = subtitleWindowManager ?? (
+            RuntimeEnvironment.isSelfCheck ? MockSubtitleWindowManager() : SubtitleWindowController.shared
+        )
         self.sessionRecorder = sessionRecorder
         self.historyViewModel = AppModel.defaultHistoryViewModel(settingsStore: self.settingsStore)
-        // KI-8:测试宿主进程中不注册真实的全局快捷键
-        let defaultBackend: any HotKeyRegistering = RuntimeEnvironment.isRunningUnitTests
+        // KI-8 / S-3:测试宿主进程与自检模式中不注册真实的全局快捷键
+        let defaultBackend: any HotKeyRegistering = RuntimeEnvironment.isIsolated
             ? MockHotKeyBackend()
             : CarbonHotKeyBackend()
         self.shortcutManager = GlobalShortcutManager(backend: hotKeyBackend ?? defaultBackend)
@@ -196,7 +265,7 @@ public final class AppModel {
         }
 
         // 使用默认引导窗口时，把自身注入为其会话控制（重新启动前正常停止会话，F-3）
-        if windowManager == nil {
+        if windowManager == nil && !RuntimeEnvironment.isSelfCheck {
             PermissionsWindowController.shared.viewModel.sessionController = self
         }
 
@@ -283,8 +352,10 @@ public final class AppModel {
         errorMessage = nil
         waitingForTargetAppsNotice = nil
         recentSegments.removeAll()
+        mergedFinalSegmentsByID.removeAll()
         subtitleViewModel.clear()
         recordingDuration = 0
+        lastCrosstalkDroppedCount = 0
         levels = AudioLevels(remote: 0, mic: 0, hostTime: 0)
 
         // 预检必要系统权限（屏幕录制与麦克风）
@@ -301,22 +372,40 @@ public final class AppModel {
         await settingsStore.waitForInitialLoad()
         let configSnapshot = settingsStore.makeSessionConfiguration()
 
-        // 新建会话管理器并订阅其流
+        // 在创建 writer 与 SessionManager 之前确定统一的会话起点 origin，
+        // 确保首个 audioTap buffer 到达前 writer 已持有与转写器完全一致的 sessionOrigin（D-6c 修订）
+        let origin = machTimeProvider()
+        let sessionID = UUID()
+        let archiveWriter: (any AudioArchiveWriting)?
+        if configSnapshot.saveAudioRecording {
+            let writer = audioArchiveWriterFactory(sessionID, origin)
+            self.currentAudioArchiveWriter = writer
+            archiveWriter = writer
+        } else {
+            self.currentAudioArchiveWriter = nil
+            archiveWriter = nil
+        }
+
+        // 新建会话管理器（注入 machTimeProvider: { origin }）并订阅其流
         let manager: SessionManager
         let decision: ASRFactoryDecision?
         do {
-            let result = try await configuredSessionManagerFactory(configSnapshot)
+            let result = try await tapAwareSessionManagerFactory(
+                configSnapshot,
+                archiveWriter?.audioTap,
+                { origin }
+            )
             manager = result.manager
             decision = result.decision
         } catch let scribeError as ScribeError {
             logger.error("Failed to create session manager: \(scribeError.localizedDescription)")
             handleScribeError(scribeError)
-            await cleanupManager()
+            await cleanupManager(forFailedSessionId: sessionID)
             return
         } catch {
             logger.error("Failed to create session manager with unknown error: \(error.localizedDescription)")
             self.errorMessage = error.localizedDescription
-            await cleanupManager()
+            await cleanupManager(forFailedSessionId: sessionID)
             return
         }
         if let decision {
@@ -328,7 +417,7 @@ public final class AppModel {
 
         // 初始化并启动数据库落盘（异步后台执行，不阻塞主线程）
         let session = SessionRecord(
-            id: UUID(),
+            id: sessionID,
             title: "会话 \(DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .medium))",
             startedAt: Date(),
             endedAt: nil,
@@ -342,7 +431,6 @@ public final class AppModel {
 
         self.persistenceWarning = nil
         if let recorder = self.sessionRecorder {
-            let sessionID = session.id
             enqueuePersistence { [weak self] in
                 do {
                     try await recorder.begin(session: session)
@@ -360,10 +448,15 @@ public final class AppModel {
 
         do {
             try await manager.start(filter: configSnapshot.captureFilter)
+            if let managerOrigin = await manager.sessionOrigin, managerOrigin != origin {
+                logger.error(
+                    "SessionManager.sessionOrigin (\(managerOrigin, privacy: .public)) does not match pre-assigned origin (\(origin, privacy: .public))"
+                )
+            }
         } catch let scribeError as ScribeError {
             logger.error("Failed to start session: \(scribeError.localizedDescription)")
             handleScribeError(scribeError)
-            await cleanupManager()
+            await cleanupManager(forFailedSessionId: sessionID)
         } catch {
             let nsErr = error as NSError
             if nsErr.domain.contains("ScribeError") && nsErr.code == 0 {
@@ -372,7 +465,7 @@ public final class AppModel {
                 logger.error("Failed to start session with unknown error: \(error.localizedDescription)")
                 self.errorMessage = error.localizedDescription
             }
-            await cleanupManager()
+            await cleanupManager(forFailedSessionId: sessionID)
         }
     }
 
@@ -402,6 +495,12 @@ public final class AppModel {
     }
 
     /// 停止录制并完成转写。
+    ///
+    /// - Note: `SessionManager.stop()` 在转入 `.done` 并关闭 `states` 流后返回，
+    ///   但主 Actor 上订阅 `states` 流的异步监听任务（`stateTask`）可能尚未执行到 `handleStateChange(.done)`。
+    ///   因此这里在 `manager.stop()` 返回后，若 `handleStateChange(.done)` 尚未触发，
+    ///   立即在主 Actor 同步执行 `.done` 收尾调度，确保 `stop()` 返回时 `pendingEndScheduling` 已就位，
+    ///   紧随其后的 `waitForPendingPersistence()` 必然等待合并流排空、`writer.finish` 与 `recorder.end` 全部完成。
     public func stop() async {
         guard sessionState == .recording || sessionState == .paused else { return }
         // KI-6:不能在这里先 end。停止时 SessionManager 会冲刷尾部 final 片段(C-1 / C-2),
@@ -412,7 +511,13 @@ public final class AppModel {
             return
         }
         do {
+            self.lastCrosstalkDroppedCount = await manager.crosstalkDroppedCount
             try await manager.stop()
+            self.lastCrosstalkDroppedCount = await manager.crosstalkDroppedCount
+            // 确保 stop() 返回前已触发 .done 收尾调度（消除 stateTask 异步调度竞态）
+            if self.currentSessionManager === manager {
+                self.handleStateChange(.done)
+            }
         } catch {
             logger.error("Failed to stop session: \(error.localizedDescription)")
             self.errorMessage = error.localizedDescription
@@ -532,6 +637,13 @@ public final class AppModel {
         historyViewModel.activeSessionId = activeSessionId
     }
 
+    /// 替换内部 `HistoryViewModel`（供自检隔离容器与测试绑定指定 `work-dir` 下的仓储与音频目录）。
+    internal func replaceHistoryViewModelForSelfCheck(_ newHistoryViewModel: HistoryViewModel) {
+        self.historyViewModel.stopObserving()
+        self.historyViewModel = newHistoryViewModel
+        syncHistoryActiveSessionId()
+    }
+
     // MARK: - 内部流订阅与调度
 
     private func subscribeToManager(_ manager: SessionManager) async {
@@ -616,15 +728,25 @@ public final class AppModel {
     }
 
     private func handleStateChange(_ newState: SessionState) {
-        self.sessionState = newState
-
         switch newState {
         case .recording:
+            self.sessionState = newState
             startDurationTimer()
         case .paused:
+            self.sessionState = newState
             pauseDurationTimer()
         case .done:
+            guard self.currentSessionManager != nil else { return }
+            self.sessionState = newState
             stopDurationTimer()
+            if let mgr = self.currentSessionManager {
+                Task { @MainActor [weak self] in
+                    let dropped = await mgr.crosstalkDroppedCount
+                    if let self, dropped > self.lastCrosstalkDroppedCount {
+                        self.lastCrosstalkDroppedCount = dropped
+                    }
+                }
+            }
             levels = AudioLevels(remote: 0, mic: 0, hostTime: 0)
             waitingForTargetAppsNotice = nil
             subtitleViewModel.waitingForTargetAppsNotice = nil
@@ -644,18 +766,59 @@ public final class AppModel {
                 self?.endSessionRecording()
             }
         case .idle, .preparing, .finishing:
-            break
+            self.sessionState = newState
         }
     }
 
-    /// 结束本会话落盘(排在本会话所有 record 之后)。
+    /// 结束本会话音频归档与落盘（排在本会话所有 record 之后；顺序：SessionManager.stop() 已完成 → writer.finish(updating:in:) → recorder.end(endedAt:audioPath:)）。
     private func endSessionRecording() {
-        guard !isSessionRecordingEnded, let recorder = self.sessionRecorder else { return }
+        guard !isSessionRecordingEnded else { return }
+        let recorder = self.sessionRecorder
+        let writer = self.currentAudioArchiveWriter
+        self.currentAudioArchiveWriter = nil
+        guard recorder != nil || writer != nil else {
+            isSessionRecordingEnded = true
+            syncHistoryActiveSessionId()
+            return
+        }
         isSessionRecordingEnded = true
         syncHistoryActiveSessionId()
         let endedAt = Date()
-        enqueuePersistence {
-            await recorder.end(endedAt: endedAt)
+        let sessionSnapshot = self.currentSessionRecord
+        let sessionIDStr = sessionSnapshot?.id.uuidString ?? "unknown"
+        let inMemoryFinalCount = self.mergedFinalSegmentsByID.count
+        let repo = self.audioRepository
+        logger.info(
+            "Scheduling endSessionRecording (sessionId=\(sessionIDStr, privacy: .public), inMemoryFinalCount=\(inMemoryFinalCount, privacy: .public), hasWriter=\(writer != nil, privacy: .public), hasRecorder=\(recorder != nil, privacy: .public))"
+        )
+        enqueuePersistence { [weak self] in
+            var audioPath: String? = nil
+            if let writer {
+                var updatingRecord = sessionSnapshot ?? SessionRecord(
+                    id: writer.sessionId,
+                    title: "",
+                    startedAt: endedAt,
+                    endedAt: endedAt,
+                    engine: .whisper
+                )
+                updatingRecord.endedAt = endedAt
+                audioPath = await writer.finish(updating: &updatingRecord, in: repo)
+                if let audioPath {
+                    let updatedID = updatingRecord.id
+                    await MainActor.run {
+                        guard let self, self.currentSessionRecord?.id == updatedID else { return }
+                        self.currentSessionRecord?.audioPath = audioPath
+                    }
+                }
+            }
+            if let recorder {
+                await recorder.end(endedAt: endedAt, audioPath: audioPath)
+            }
+            if let self {
+                self.logger.info(
+                    "Completed endSessionRecording persistence (sessionId=\(sessionIDStr, privacy: .public), audioPathPresent=\(audioPath != nil, privacy: .public))"
+                )
+            }
         }
     }
 
@@ -698,9 +861,22 @@ public final class AppModel {
         subtitleViewModel.handleMutation(mutation)
 
         // 3. 实时落盘：仅处理 isFinal == true 的片段，非主线程异步写入
-        if mutation.isFinal, let segment = mutation.segment, let recorder = self.sessionRecorder {
-            enqueuePersistence {
-                await recorder.record(segment)
+        if case let .remove(removedID) = mutation {
+            if mergedFinalSegmentsByID.removeValue(forKey: removedID) != nil {
+                logger.info(
+                    "Removed retracted final segment from in-memory map (id=\(removedID.uuidString, privacy: .public), remainingCount=\(self.mergedFinalSegmentsByID.count, privacy: .public))"
+                )
+            }
+        } else if mutation.isFinal, let segment = mutation.segment {
+            mergedFinalSegmentsByID[segment.id] = segment
+            let inMemoryCount = mergedFinalSegmentsByID.count
+            logger.info(
+                "Enqueuing final segment for persistence (id=\(segment.id.uuidString, privacy: .public), speaker=\(segment.speaker.rawValue, privacy: .public), start=\(segment.start, format: .fixed(precision: 3), privacy: .public)s, end=\(segment.end, format: .fixed(precision: 3), privacy: .public)s, inMemoryFinalCount=\(inMemoryCount, privacy: .public))"
+            )
+            if let recorder = self.sessionRecorder {
+                enqueuePersistence {
+                    await recorder.record(segment)
+                }
             }
         }
     }
@@ -804,9 +980,18 @@ public final class AppModel {
         streamTasks.removeAll()
     }
 
-    private func cleanupManager() async {
+    private func cleanupManager(forFailedSessionId failedSessionId: UUID? = nil) async {
         cancelExistingTasks()
         stopDurationTimer()
+        if let writer = self.currentAudioArchiveWriter {
+            self.currentAudioArchiveWriter = nil
+            let writerSessionId = writer.sessionId
+            var dummy = SessionRecord(id: writerSessionId, title: "", startedAt: Date(), engine: .whisper)
+            _ = await writer.finish(updating: &dummy, in: nil)
+            _ = AudioArchiveWriter.deleteAudio(sessionId: writerSessionId)
+        } else if let failedSessionId {
+            _ = AudioArchiveWriter.deleteAudio(sessionId: failedSessionId)
+        }
         self.waitingForTargetAppsNotice = nil
         self.subtitleViewModel.waitingForTargetAppsNotice = nil
         self.sessionState = .idle
@@ -817,9 +1002,18 @@ public final class AppModel {
     // MARK: - 生产默认工厂实现
 
     /// 生产环境下根据设置快照创建 SessionManager 与 ASRFactory 决策。
+    /// - Parameters:
+    ///   - snapshot: 会话配置快照。
+    ///   - environment: 可选的 ASR 环境抽象（测试用）。
+    ///   - audioTap: 可选音频归档旁路。
+    ///   - machTimeProvider: 会话起点（mach ticks）提供者。
+    ///   - onTranscriberBuilt: 可选回调，在两路转写器构建后触发（用于单元测试检验生成的 `WhisperEngine` 及其 `options` / `config`）。
     @Sendable nonisolated public static func makeSessionManager(
         using snapshot: SessionConfigurationSnapshot,
-        environment: (any ASREnvironment)? = nil
+        environment: (any ASREnvironment)? = nil,
+        audioTap: SessionManager.AudioTap? = nil,
+        machTimeProvider: @escaping SessionManager.MachTimeProvider = { mach_absolute_time() },
+        onTranscriberBuilt: (@Sendable (any Transcriber) -> Void)? = nil
     ) async throws -> (manager: SessionManager, decision: ASRFactoryDecision) {
         let locale = Locale(identifier: snapshot.localeIdentifier)
         let requestedEngine: ASREngineKind
@@ -833,6 +1027,9 @@ public final class AppModel {
         }
 
         let enableInterim = snapshot.enableInterimResults
+        let orderedHotwords = HotwordStore.sortWeightedHotwords(snapshot.hotwords)
+        let hotwordStrings = orderedHotwords.map(\.word)
+
         let options = ASRFactoryOptions(
             modelName: snapshot.whisperModelName,
             allowFallback: true,
@@ -841,6 +1038,9 @@ public final class AppModel {
                 var whisperOptions = WhisperEngineOptions()
                 whisperOptions.enableInterimResults = enableInterim
                 whisperOptions.enableScriptNormalization = opts.enableScriptNormalization
+                whisperOptions.maxPromptTokens = opts.maxPromptTokens
+                whisperOptions.weightedHotwords = orderedHotwords
+                whisperOptions.promptRepetitionSimilarityThreshold = opts.promptRepetitionSimilarityThreshold
                 return WhisperEngine(
                     config: effectiveConfig,
                     modelName: opts.modelName,
@@ -851,11 +1051,12 @@ public final class AppModel {
                     scriptNormalizer: opts.scriptNormalizer
                 )
             },
-            enableScriptNormalization: snapshot.enableScriptNormalization
+            enableScriptNormalization: snapshot.enableScriptNormalization,
+            weightedHotwords: orderedHotwords
         )
 
-        let meConfig = ASRConfig(locale: locale, hotwords: [], engine: requestedEngine, speaker: .me)
-        let remoteConfig = ASRConfig(locale: locale, hotwords: [], engine: requestedEngine, speaker: .remote)
+        let meConfig = ASRConfig(locale: locale, hotwords: hotwordStrings, engine: requestedEngine, speaker: .me)
+        let remoteConfig = ASRConfig(locale: locale, hotwords: hotwordStrings, engine: requestedEngine, speaker: .remote)
 
         let (meTranscriber, decision) = try await ASRFactory.makeWithDecision(
             config: meConfig,
@@ -867,6 +1068,8 @@ public final class AppModel {
             options: options,
             environment: environment
         )
+        onTranscriberBuilt?(meTranscriber)
+        onTranscriberBuilt?(remoteTranscriber)
 
         let captureConfig = ScreenCaptureKitCapture.Configuration(
             microphoneDeviceID: snapshot.microphoneDeviceID
@@ -886,7 +1089,9 @@ public final class AppModel {
             remoteTranscriberFactory: {
                 remoteTranscriber
             },
-            crosstalkConfiguration: crosstalkConfig
+            machTimeProvider: machTimeProvider,
+            crosstalkConfiguration: crosstalkConfig,
+            audioTap: audioTap
         )
         return (manager, decision)
     }
@@ -911,12 +1116,12 @@ public final class AppModel {
     /// 生产环境下默认的 SettingsStore 实例（复用共享数据库与系统 Keychain）。
     public static func defaultSettingsStore() -> SettingsStore {
         let repo = DatabaseManager.shared.sharedDatabase()?.repository
-        if RuntimeEnvironment.isRunningUnitTests {
-            // KI-8:测试中不读写真实 Keychain 与 UserDefaults
+        if RuntimeEnvironment.isIsolated {
+            // KI-8 / S-3:测试与自检中不读写真实 Keychain 与 UserDefaults
             return SettingsStore(
                 repository: repo,
                 keychain: InMemoryKeychainStore(),
-                userDefaults: RuntimeEnvironment.testUserDefaults
+                userDefaults: RuntimeEnvironment.appUserDefaults
             )
         }
         return SettingsStore(repository: repo)

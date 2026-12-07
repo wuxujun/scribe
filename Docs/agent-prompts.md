@@ -1499,3 +1499,297 @@ Docs/capture-notes.md 记录 mic 回调抖动最大约 48 ms,正常连续音频�
    顺序为 SessionManager.stop() 完成 → writer.finish(updating:in:) → recorder.end(endedAt:audioPath:),有测试覆盖。
 ```
 
+## D-6c 修订 · Agent-F · 音频起点竞态(2026-11-27,Agent-0 验收不通过后追加)
+
+```
+你是 Scribe 项目的 Agent-F。任务:D-6c 修订(只修改 App/)。
+问题:AppModel 在 `try await manager.start(...)` 返回后才调用 `archiveWriter?.setSessionOrigin(origin)`;
+但 SessionManager.start 内部已启动音频转发 Task,audioTap 可能先于 setSessionOrigin 送达 buffer。
+AudioArchiveWriter 写入 Task 处理首块时若 origin 仍为 nil,会用 `resolveOrInitializeOrigin(fallbackHostTime:)`
+把首块 hostTime 当作起点(两路共享),导致 m4a 的 0 秒比转写片段的 0 秒晚「采集启动延迟」(通常 0.1–0.5 s),
+点击时间戳跳转会整体偏移。现有测试用 Mock 时序,发现不了。
+修改:在创建 writer 与 SessionManager 之前确定 origin,保证 writer 在任何 buffer 到达前已有起点:
+1. AppModel.start() 中先取 `let origin = mach_absolute_time()`(经可注入的时间提供者,便于测试);
+2. 用 AudioArchiveWriter 支持初始 origin 的构造方式创建 writer(若工厂签名不支持,扩展 audioArchiveWriterFactory 为 (UUID, UInt64));
+3. 构造 SessionManager 时传入 `machTimeProvider: { origin }`,使转写器与 writer 使用同一起点
+   (SessionManager.start 只调用一次 machTimeProvider,见源码);tapAwareSessionManagerFactory 需能透传该参数;
+4. 删除 start 之后的 setSessionOrigin 调用(或保留为断言:与 manager.sessionOrigin 相等,不等则记日志 privacy: .public)。
+验收:
+- 单元测试:writer 替身在收到第一个 audioTap 回调时 sessionOrigin 已非 nil,且等于 manager.sessionOrigin;
+- 单元测试:模拟采集在 start 返回前即送出 buffer(MockCaptureService 脚本),writer 的 origin 仍等于会话起点;
+- 既有 93 项测试通过;xcodebuild Debug / Release build 与 test 通过;依赖检查通过。
+手测(负责人):开启保存录音,开始录制后等 3 秒再说话「一二三」,停止后在详情页点击该片段时间戳,
+播放应从「一」开始(误差 < 0.3 s)。
+回复:变更文件、验证结果(Executed 汇总行)、已知限制。
+```
+
+---
+
+# 第七批任务(2026-11-27)
+
+> 只有一项:Agent-F 热词管理设置页(B-5 验收后续)。AGENTS.md 第 1 节 13–17 条必读。
+
+## H-1 · Agent-F · 热词管理设置页与接入
+
+```
+你是 Scribe 项目的 Agent-F。先阅读 AGENTS.md 第 1 节第 14 条、
+Packages/ScribeStorage/Sources/ScribeStorage/Records/HotwordRecord.swift 与 ScribeRepository 的 Hotwords 方法、
+Packages/ScribeASR/Sources/ScribeASR/WhisperHotwordPromptBuilder.swift(WeightedHotword)、
+WhisperEngineOptions(weightedHotwords / maxPromptTokens)、ASRFactoryDecision.hotwordsEffectNote。
+范围:只修改 App/。不得修改 Packages/;需要接口时提变更请求。
+
+背景(Agent-0 审查发现):
+- 现有接口:fetchHotwords / saveHotword / deleteHotword(id:) / deleteHotword(word:),均为同步 throws;
+  hotwords 表 word 为 UNIQUE(区分大小写),weight 默认 1.0。
+- AppModel.makeSessionManager 中两路 ASRConfig 的 hotwords 固定为 [];
+  customWhisperBuilder 内部新建 `WhisperEngineOptions()`,只设置了 enableInterimResults / enableScriptNormalization,
+  即使 ASRFactoryOptions 透传了 weightedHotwords / maxPromptTokens,也会在这里被丢掉。本任务必须修正。
+
+输出:
+1. 设置 → 转写 新增「热词」分组(或独立「热词」Tab,二选一并说明理由):
+   - 列表:词、权重(0.5–3.0,步长 0.5,默认 1.0)、删除;支持添加、编辑权重、批量粘贴(按换行 / 逗号 / 顿号拆分);
+   - 校验:去首尾空白、拒绝空串;与已有词按大小写不敏感比较视为重复(提示「已存在」,不写库);
+     单词长度上限 32 字符;总数上限 200(超出提示);
+   - 说明文字:「热词作为 Whisper 解码提示,最多约 64 个 token 生效,按权重优先保留」;
+     当「引擎选择」为 Apple Speech,或自动模式在 macOS 26 选用 Apple Speech 时,显示提示
+     「当前引擎为 Apple Speech,热词仅对 Whisper 生效」(以 ASRFactory.defaultEngine 判断,不要自行猜测);
+   - 录制中修改时显示「下次开始录制时生效」(沿用 D-6c 的横幅样式)。
+2. 数据:新增 HotwordStore(或并入 SettingsStore,说明理由),数据库操作放后台执行,不阻塞主线程;
+   测试宿主中使用内存数据库(AGENTS.md §1-14,已有 RuntimeEnvironment)。
+3. 接入:
+   - SessionConfigurationSnapshot 增加 hotwords: [WeightedHotword](按 weight 降序、同权重按字母序,保证稳定);
+   - makeSessionManager:ASRConfig.hotwords 填入词列表;customWhisperBuilder 中
+     `whisperOptions.weightedHotwords = snapshot.hotwords`,其余参数沿用 opts 的值(不要再丢掉 ASRFactory 透传的选项);
+   - 启动后把 lastASRDecision.hotwordsEffectNote(非 nil 时)显示在「最近一次引擎决策」处。
+4. 日志:只记录热词条数与截断条数(privacy: .public),不记录热词内容(热词可能含人名 / 公司名,按敏感信息处理)。
+
+验收:
+- 单元测试:增删改与持久化(内存库);大小写不敏感去重;长度 / 数量上限;批量粘贴拆分;
+  快照排序稳定;makeSessionManager 生成的 WhisperEngine options.weightedHotwords 与快照一致(可用替身 builder 或检查
+  options);热词为空时 ASRConfig.hotwords 为 [] 且 weightedHotwords 为空;Apple 引擎时提示可见;
+- xcodebuild Debug / Release build 与 test 通过(当前基线 95 项);依赖检查通过;
+- 手测(负责人):Whisper 引擎下添加 3 个专有名词热词,对一段含这些词的录音对比开关前后识别结果(记录在回复,
+  无素材写「未实测」);Apple 引擎下提示可见。
+回复:变更文件、方案选择理由、验证结果(Executed 汇总行)、已知限制。
+```
+
+---
+
+# 第八批任务(2026-11-27):命令行自检,替代大部分手测
+
+> 目标:负责人只跑一条命令 `Scripts/selfcheck.sh`,产出 `SelfCheck/<时间戳>/report.json`,Agent-0 直接读报告验收。
+> 顺序:S-1(A)、S-2(B)并行 → S-3(F)→ S-4(G)。AGENTS.md 第 1 节 13–17 条必读。
+> 统一约定(所有 S 任务):
+> - 报告为 JSON,UTF-8;每个检查项 `{"id": "...", "status": "pass|fail|skip", "value": ..., "threshold": ..., "detail": "..."}`;
+>   顶层 `{"tool": "...", "version": 1, "startedAt": "...", "durationSec": ..., "checks": [...]}`;
+> - 任一 `fail` 时进程退出码为 1;`skip` 必须写明原因(例如无权限、无素材),不得把未执行写成 pass;
+> - 报告与日志不得包含转写全文以外的敏感信息;转写文本只写入报告的 `transcript` 字段,且仅在 `--include-transcript` 时写;
+> - 自检不得触碰真实用户数据:数据库、音频目录、UserDefaults 一律使用 `--work-dir` 下的隔离路径(默认 `/tmp/scribe-selfcheck-<pid>`)。
+> - `SelfCheck/` 加入 .gitignore(由 Agent-G 在 S-4 中处理)。
+
+## S-1 · Agent-A · CaptureDemo 自检模式(只修改 Packages/ScribeCapture/)
+
+```
+你是 Scribe 项目的 Agent-A。先阅读 Docs/agent-prompts.md「第八批任务」顶部统一约定、Docs/capture-notes.md。
+任务:S-1 CaptureDemo 增加 `--self-check`。只修改 Packages/ScribeCapture/(CaptureDemo 为主,必要时为库加只读诊断接口)。
+参数:--self-check --duration <秒,默认 15> --out-dir <目录> [--apps <bundleID,...>] [--expect-remote] [--expect-mic]
+输出:<out-dir>/me.wav、remote.wav(16 kHz 单声道 PCM16,原样写入采集输出,不做时间轴补齐)、capture-report.json。
+检查项:
+- permission.screenRecording / permission.microphone:实际状态(未授权时其余检查 skip 并写原因);
+- stream.mic.buffers / stream.remote.buffers:buffer 数、总帧数、实际采样率;--expect-* 时为 0 判 fail;
+- timing.mic.jitter / timing.remote.jitter:相邻 buffer「hostTime 差 − 帧时长」的 p50 / p95 / max(ms)(用于校验 capture-notes 中 48 ms 的结论);
+- timing.gaps:超过 200 ms 的间隙次数与最大值;
+- levels.mic / levels.remote:RMS 的 max 与非零比例;
+- events:期间收到的 CaptureEvent 列表(含 deviceChanged、noTargetAppsRunning 及相对时间);
+- duration.wav:写出文件时长与 --duration 的差(±0.5 s 内 pass)。
+附加 `--watch-devices <秒>`:只做设备监听,打印每次 deviceChanged 与之后首个 buffer 的恢复耗时(热插拔时负责人只需拔插,结论看报告)。
+验收:单元测试覆盖报告生成与抖动统计(用合成 hostTime);既有测试通过;依赖检查通过。
+回复:变更文件、在本机运行 `swift run -c release CaptureDemo --self-check --duration 10 --out-dir /tmp/s1 --expect-mic` 的报告摘要、已知限制。
+```
+
+## S-2 · Agent-B · ASRDemo 自检模式(只修改 Packages/ScribeASR/)
+
+```
+你是 Scribe 项目的 Agent-B。先阅读 Docs/agent-prompts.md「第八批任务」顶部统一约定。
+任务:S-2 ASRDemo 增加 `--self-check`。只修改 Packages/ScribeASR/。
+参数:--self-check <wav> [--reference <txt>] [--engine apple|whisper|both] [--model <名>] [--hotwords a,b,c] --report <json>
+检查项(每个引擎一组):
+- engine.decision:ASRFactoryDecision(实际引擎、是否回退、hotwordsEffectNote);
+- output.finalCount、output.firstFinalLatencySec(按喂入音频时间计,accelerated 模式下另记墙钟);
+- timeline.monotonic:final 片段 start 非递减、start < end、不超出音频时长;
+- dedup.adjacentRepeat:相邻 final 的最长公共子串 ≥ 4 字视为重复(KI-1 回归检查),>0 判 fail;
+- script.traditional:输出中繁体字数(经 OpenCC 反查),>0 判 fail(B-4 回归);
+- volatile.idStable:同 id 的 volatile 最终被 final 替换或撤回,无孤儿;
+- accuracy.cer:有 --reference 时用 ASRBenchmark 的 CER 归一化计算,只记录数值不判 fail(阈值待 0-4);
+- hotwords.hitRate:有 --hotwords 时统计各热词在输出中出现次数,只记录。
+验收:单元测试(替身后端)覆盖各检查项判定;既有测试通过;依赖检查通过。
+回复:变更文件、对 /tmp/long.wav 运行 `--engine both` 的报告摘要、已知限制。
+```
+
+## S-3 · Agent-F · Scribe.app 无界面自检(只修改 App/,S-1/S-2 无依赖,可并行开工)
+
+```
+你是 Scribe 项目的 Agent-F。先阅读 Docs/agent-prompts.md「第八批任务」顶部统一约定、AGENTS.md 第 1 节第 14、16 条。
+任务:S-3 Scribe.app 支持启动参数 `--self-check`,走与正式录制**完全相同**的 AppModel 路径(真实 ScreenCaptureKitCapture、
+ASRFactory、SessionManager、SessionRecorder、AudioArchiveWriter),验证真实签名与 TCC 下的端到端行为。只修改 App/。
+参数:--self-check --work-dir <目录> --duration <秒,默认 20> [--save-audio] [--engine auto|apple|whisper]
+      [--apps <bundleID,...>] [--expected-text <txt>] [--include-transcript] [--crash-after <秒>]
+      --self-check-recover --work-dir <目录>(强杀后的第二阶段)
+行为:
+- 隔离:数据库、音频目录、UserDefaults suite、Keychain 全部指向 work-dir / 内存实现;不弹引导窗口、不注册全局热键、
+  不显示字幕窗(或在 work-dir 记录其状态);RuntimeEnvironment 新增 isSelfCheck,与 isRunningUnitTests 同等隔离;
+- 录制 duration 秒后走正常 stop 流程,等待落盘完成,写 work-dir/app-report.json 后退出(退出码按统一约定);
+- --crash-after N:录制 N 秒后自身 `kill(getpid(), SIGKILL)`(模拟强杀,不走任何清理);
+- --self-check-recover:启动后执行与正式启动相同的未完成会话检测(D-5),再 recover,写报告后退出。
+检查项:
+- permission.*:实际状态;未授权直接 fail 并说明(这正是需要人工授权的唯一环节);
+- engine.decision:实际引擎与回退原因;
+- segments.me.final / segments.remote.final:最终入库的 final 数;--expected-text 时 remote 侧计算 CER(只记录);
+- persist.session:sessions 表中该会话存在、ended_at 非空、片段数与内存合并流 final 数一致;
+- crosstalk.droppedCount:CrosstalkFilter 丢弃数(外放场景参考);
+- audio.files(--save-audio):me.m4a / remote.m4a 存在、可用 AVAudioFile 打开、时长与录制时长差 ≤ 0.5 s;
+- audio.alignment(--save-audio):在 remote.m4a 中用能量检测找到首个发声起点,与首个 remote final 片段 start 的差 ≤ 0.3 s;
+- recover.*(第二阶段):检测到 1 个未完成会话、片段数 ≥ 1、recover 后 ended_at 非空、(有音频时)audio.playable 记录实际结果(KI-10,只记录);
+- delete.cascade:自检末尾删除该会话,验证音频目录被删除。
+验收:单元测试覆盖参数解析、隔离路径(绝不落到 ~/Library/Application Support/Scribe)、报告生成;
+既有 102 项通过;xcodebuild Debug / Release build 通过;依赖检查通过。
+回复:变更文件、本机运行一次 `build/Build/Products/Release/Scribe.app/Contents/MacOS/Scribe --self-check --work-dir /tmp/s3 --duration 15 --save-audio`
+(期间用 afplay 播放任意中文音频)的报告摘要、已知限制。
+```
+
+## S-4 · Agent-G · 一键自检脚本(只修改 Scripts/ 与 .gitignore,S-1~S-3 验收后)
+
+```
+你是 Scribe 项目的 Agent-G。先阅读 Docs/agent-prompts.md「第八批任务」与 S-1~S-3 的参数说明。
+任务:S-4 Scripts/selfcheck.sh(本任务授权修改 .gitignore,加入 SelfCheck/)。
+流程(set -euo pipefail;每步失败继续执行后续可独立的步骤,最后汇总):
+1. 环境:sw_vers、xcodebuild -version、codesign -dv Scribe.app 的 Authority / TeamIdentifier(记录,不含证书私密信息);
+2. 构建:Release build(可用 --skip-build 跳过);pkill -x Scribe 并确认退出;
+3. 素材:用 `say -v Tingting -o` 生成约 20 秒中文 wav 与对应文本(--sample 可指定自有 wav + txt);
+4. 采集:CaptureDemo --self-check(期间后台 afplay 播放素材);
+5. 转写:ASRDemo --self-check 素材 --reference 文本 --engine both;
+6. App:Scribe --self-check --save-audio --expected-text(期间 afplay 播放素材);
+7. 强杀恢复:Scribe --self-check --crash-after 8,确认进程已被杀,再 --self-check-recover;
+8. 可选 --speaker-test:不戴耳机外放素材,记录 crosstalk.droppedCount 与 me 侧 final(供 T-16 参考);
+9. 汇总:SelfCheck/<时间戳>/ 下保存各报告与 summary.json(各检查 pass/fail/skip 计数)与 summary.txt(一屏可读),
+   终端只打印汇总表;退出码:有 fail 为 1。
+同时:--dry-run 打印将执行的命令;shellcheck(未安装注明);不在任何位置写入真实用户数据目录。
+验收:--dry-run 输出正确;在负责人机器上完整运行一次(负责人执行),summary 无 fail 或 fail 有明确原因。
+回复:变更文件、dry-run 输出、已知限制。
+```
+
+### 自检覆盖与仍需人工的项目(Agent-0 维护)
+
+| 手测项 | 自检替代 |
+|---|---|
+| T-1–T-4 权限 | 只能检查「是否已授权」;首次授权弹窗、是否需重启 App 仍需人工一次 |
+| T-5–T-8、T-13、T-23、T-37–T-39、T-41 | S-1 / S-2 / S-3 覆盖 |
+| T-24–T-26、T-28–T-30 | S-3 --crash-after / --self-check-recover 覆盖 |
+| T-16–T-18 外放串音 | S-4 --speaker-test 部分覆盖(需外放环境) |
+| T-19–T-20 热插拔 | S-1 --watch-devices 记录恢复耗时,拔插仍需人手 |
+| T-33–T-36 按应用过滤 | S-1 / S-3 --apps 部分覆盖(以 afplay 为目标进程) |
+| T-9–T-12 窗口 / Space / 全屏、T-14–T-15 会议软件、T-21–T-22 运行中撤权、T-27 长时间、T-40 声道切换、T-43–T-47 设置界面 | 仍需人工,发布前执行 |
+
+## S-1 修订 · Agent-A · 自检判定(2026-11-27,Agent-0 实跑审查后追加)
+
+```
+你是 Scribe 项目的 Agent-A。任务:S-1 修订(只修改 Packages/ScribeCapture/)。
+负责人实跑 `CaptureDemo --self-check --duration 10 --expect-mic --expect-remote` 得到 11 pass / 0 fail,但有两处判定失真:
+1. levels.remote:maxRMS=0、nonZeroRatio=0,却判 pass。--expect-mic / --expect-remote 时,该路
+   nonZeroRatio < 0.05 或 maxRMS < 0.001(阈值可配置,写入 threshold)必须 fail,detail 提示「该路全程静音」;
+   未指定 --expect-* 时保持只记录。
+2. timing.*.jitter 全为 0:统计用的是 TimedBuffer.hostTime,而 SampleBufferConversion 在重采样后按
+   「锚点 + 已产出帧数」合成 hostTime,天然连续,无法反映真实回调抖动(capture-notes 中约 48 ms 的结论无法用它校验)。
+   改为同时统计两组:
+   - timing.*.callbackJitter:SCStream / 麦克风回调收到的原始 CMSampleBuffer 呈现时间(转换前)相邻差 − 帧时长;
+   - timing.*.outputJitter:现有输出 hostTime 统计(保留,用于证明下游时间戳连续);
+   只读诊断:原始时间戳通过仅在自检时启用的诊断回调取得,不得改变生产路径行为与性能(音频回调线程只做 yield)。
+3. 文档:在 Docs/capture-notes.md 追加实测结论(原始回调抖动 p50 / p95 / max、输出时间戳连续性),只追加不改旧内容。
+验收:单元测试覆盖「expect 且静音 → fail」「未 expect 静音 → pass 仅记录」;两组抖动统计用合成数据覆盖;
+既有测试通过;依赖检查通过。负责人重跑(先 build,播放在采集开始后):
+  swift build -c release --product CaptureDemo && ((sleep 2; afplay /tmp/s2.wav) &) && swift run -c release CaptureDemo --self-check --duration 10 --out-dir /tmp/s1 --expect-mic --expect-remote
+回复:变更文件、重跑报告摘要、capture-notes 追加内容、已知限制。
+```
+
+## S-1 二次修订 · Agent-A · callbackJitter 诊断点选错(2026-11-28,Agent-0 实跑审查后追加)
+
+```
+你是 Scribe 项目的 Agent-A。任务:S-1 二次修订(只修改 Packages/ScribeCapture/)。
+负责人真机重跑 S-1 修订版,13 pass / 0 fail,但 timing.mic.callbackJitter / timing.remote.callbackJitter
+仍为 p50=0.00ms, max=0.00ms(mic)和 max=0.04ms(remote),与 capture-notes 第 4 节记录的「mic 最大约 44–48 ms」
+量级不符,本次修订的核心验收点未达成。
+
+根因(已核对源码,ScreenCaptureKitCapture.swift):
+- `feedRawSample(_:of:)` 确实由 `SCStreamOutput.stream(_:didOutputSampleBuffer:of:)` 回调队列同步调用,位置正确;
+- 但诊断回调 rawHandler 挂在 `makePumpTask` 的后台 `Task.detached` 里,在 `for await sample in raw` 消费之后才触发,
+  且取的时间戳是 `SampleBufferConversion.hostTime(of: sample.sampleBuffer)`,即 CMSampleBuffer 自带的 PTS
+  (音频驱动按采样时钟连续推算的理论时间戳)。PTS 本身天然均匀,不反映回调被系统调度器实际唤醒的时刻,
+  因此无论调度延迟多大,callbackJitter 恒趋近于 0,这正是 capture-notes 第 4 节「mic 最大约 44–48 ms」的来源
+  (当时记录的是 `mach_absolute_time() − PTS` 的墙钟到达延迟,不是 PTS 本身的相邻差)。
+
+修改:
+1. 在 `SCStreamOutput.stream(_:didOutputSampleBuffer:of:)` 回调函数体内(回调线程,早于 feedRawSample 转发到
+   AsyncStream 之前),调用 `mach_absolute_time()` 记录「回调被调用的墙钟时刻」`callbackWallClock`,
+   与该 sample 的 PTS 一并通过只读诊断回调上报(新增字段,不改变现有 `feedRawSample` 转发路径与生产性能:
+   诊断回调为 nil 时只多一次 `mach_absolute_time()` 调用,开销可忽略;仅 `--self-check` 时非 nil)。
+2. CaptureSelfCheck 的 callbackJitter 改为统计两套指标,均写入报告(不要只保留一套):
+   - `timing.*.callbackPTSJitter`:相邻 PTS 差 − 帧时长(即本次已有实现,反映驱动打时间戳的均匀性);
+   - `timing.*.callbackSchedulingDelay`:`callbackWallClock − PTS` 的相邻差的绝对值分布(p50/p95/max),
+     这才是 capture-notes 第 4 节「mic 回调抖动约 48 ms」的量级来源;另给出该值本身(非差值)的 p50/p95/max,
+     因为「回调晚于 PTS 多久」比「晚的幅度是否稳定」更直接说明调度抖动。
+3. capture-notes.md 第 8 节(S-1 修订追加的内容)不删,但在其后补一段更正说明「callbackJitter 当时统计的是 PTS
+   相邻差,未捕捉调度延迟本身;本次(S-1 二次修订)补充 callbackSchedulingDelay 字段」,写明两次结论的区别。
+4. 单元测试:合成「PTS 均匀但 wallClock 到达时刻带 48 ms 抖动」的序列,验证 callbackPTSJitter 仍为 0 而
+   callbackSchedulingDelay 的 max 能测出约 48 ms,证明两个指标确实区分开。
+验收:既有测试 + 新增测试通过;依赖检查通过。
+负责人重跑同一条命令,报告中 timing.mic.callbackSchedulingDelay 的 p95/max 应能看到非零、且量级与
+capture-notes 原记录的「约 44–48 ms」相近(不要求完全相等,给出实测区间即可;若远小于该量级,说明本机当前
+负载较轻,在回复中如实写明「本次实测偏低,原因可能是当前系统负载较低」,不得编造数字凑近 48 ms)。
+回复:变更文件、重跑报告摘要(含 callbackSchedulingDelay 实测值)、与原 capture-notes 第 4 节的对比、已知限制。
+```
+
+## S-3 排查 · Agent-F · 落盘状态异常与录音对齐超差(2026-11-28,Agent-0 实跑审查后追加)
+
+```
+你是 Scribe 项目的 Agent-F。任务:排查并修复(只修改 App/,若需改 Packages/ 先提变更请求)。
+负责人真机运行 Scribe --self-check --work-dir /tmp/s3 --duration 15 --save-audio --expected-text <合成文本>
+(afplay 延迟 2 秒播放 /tmp/s2.wav,约 3.9 秒中文语音),/tmp/s3/app-report.json 中两项 fail:
+
+1. persist.session fail:endedAtNonNil=false,storedFinalCount=1,inMemoryFinalCount=2。
+   已核对 AppSelfCheck.swift 的 runRecordMode:确认是先 `await model.stop()` 再 `await
+   model.waitForPendingPersistence()`,之后才读库对比,顺序本身没问题,所以 endedAt 仍为 null 需要查:
+   - model.stop() 是否真的等到了 SessionManager 转入 .done 且 endSessionRecording() 执行完;
+   - segments.me.final 显示 finalCount=0(本次用 appleSpeech 引擎,只放了系统声音,无麦克风人声输入),
+     若 me 侧全程无 segment,是否存在某个收尾分支以“至少一路有 final”为前提、me 侧为空时被跳过的问题;
+   - inMemoryMergedFinalCount(2)与 storedFinalCount(1)的差具体是哪一条片段(me 还是 remote)在哪个阶段丢失/未落盘,
+     不要停留在用途层面的猜测,实际加日志复现(临时诊断,确认后可保留为限频日志)。
+2. audio.alignment fail:remote.m4a 检测到的首个发声起点 1.900s,首个 remote final 的 start 却是 0.210s,
+   差 1.690s(阈值 0.30s)。先确认是否为 S-3 自检本身的测试环境问题(afplay 延迟 2s 才开始播放,而 Scribe
+   进入 .recording 状态也需要几百 ms,这两个延迟是否被正确纳入了「预期静音前导」,若自检工具没有为这段
+   启动延迟做任何容忍,可能是检测逻辑本身的问题而非对齐 bug);若排除自检环境因素后仍有偏差,按 D-6c
+   的时间轴约定(AppModel.start 中 writer 与 SessionManager 共用同一 origin)排查真实对齐问题。
+两项务必先查清是「自检工具的检测逻辑/环境时序问题」还是「App 真实的回归缺陷」,如判定为自检工具问题,
+需说明依据并提出 AppSelfCheck.swift 的修正方案(不得仅靠放宽阈值掩盖)。
+验收:单元测试覆盖判定出的根因对应场景;既有测试通过;依赖检查通过。
+回复:根因结论(自检问题 or App 回归,附证据)、变更文件、重跑报告摘要(需含 persist.session 与
+audio.alignment 的真实数值)、已知限制。
+```
+
+## 备注 · ASRBenchmark 实际支持的命令行参数(2026-11-30,Agent-0 核实)
+
+```
+ASRBenchmark 不支持 --audio-root 参数(此前误传);audio / reference 相对路径永远相对于
+--manifest 指定文件所在的目录解析(main.swift: manifestDir = resolvedManifestURL.deletingLastPathComponent())。
+实际支持的参数:--manifest --engine --models --mode --output --enable-hotwords --no-hotwords
+--hotwords --hotwords-file --max-prompt-tokens --verbose --help。
+因此正式评测与任何验证性运行都应使用仓库内 Benchmarks/manifest.json(或其副本),不要把 manifest
+放在 Benchmarks/ 之外的任意目录,否则音频/参考文本路径会按错误的基准解析为「找不到素材」。
+```
+
+## 备注 · ASRBenchmark --engine 参数纠正(2026-12-03,Agent-0 核实)
+
+```
+之前多次指令中误用 `--engine both`，实际不存在该取值。main.swift 中 --engine 的合法取值为：
+whisper / apple / all，默认值为 all(即省略该参数等价于同时跑两个引擎)。
+之后的验证命令统一改用 `--engine all` 或直接省略。
+```

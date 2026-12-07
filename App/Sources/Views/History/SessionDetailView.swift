@@ -26,6 +26,11 @@ public struct SessionDetailView: View {
                 headerBar(for: session)
                 Divider()
 
+                if viewModel.shouldShowAudioPlayerSection {
+                    audioPlayerBar
+                    Divider()
+                }
+
                 statusBanners
 
                 if let summary = session.summary, !summary.isEmpty {
@@ -118,6 +123,97 @@ public struct SessionDetailView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    // MARK: - 录音播放控件栏 (D-6c)
+
+    @ViewBuilder
+    private var audioPlayerBar: some View {
+        switch viewModel.audioAvailability {
+        case .none:
+            EmptyView()
+        case let .unavailable(reason):
+            HStack(spacing: 8) {
+                Image(systemName: "waveform.slash")
+                    .foregroundColor(.orange)
+                Text(reason)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.08))
+        case let .playable(hasMeTrack, hasRemoteTrack, warningMessage):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Button {
+                        viewModel.toggleAudioPlayPause()
+                    } label: {
+                        Image(systemName: viewModel.isAudioPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .help(viewModel.isAudioPlaying
+                          ? NSLocalizedString("暂停播放", comment: "")
+                          : NSLocalizedString("播放录音", comment: ""))
+
+                    Text(HistoryTimeFormatter.formatTimestamp(viewModel.audioCurrentTime))
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.primary)
+                        .frame(minWidth: 42, alignment: .trailing)
+
+                    Slider(
+                        value: Binding(
+                            get: { min(viewModel.audioCurrentTime, max(0.01, viewModel.audioDuration)) },
+                            set: { newTime in
+                                viewModel.seekAudio(to: newTime, autoPlay: viewModel.isAudioPlaying)
+                            }
+                        ),
+                        in: 0...max(0.01, viewModel.audioDuration)
+                    )
+                    .controlSize(.small)
+
+                    Text(HistoryTimeFormatter.formatTimestamp(viewModel.audioDuration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .frame(minWidth: 42, alignment: .leading)
+
+                    Picker(NSLocalizedString("声道", comment: ""), selection: $viewModel.audioTrackMode) {
+                        if hasMeTrack && hasRemoteTrack {
+                            Text(AudioPlaybackTrackMode.both.displayName)
+                                .tag(AudioPlaybackTrackMode.both)
+                        }
+                        if hasMeTrack {
+                            Text(AudioPlaybackTrackMode.meOnly.displayName)
+                                .tag(AudioPlaybackTrackMode.meOnly)
+                        }
+                        if hasRemoteTrack {
+                            Text(AudioPlaybackTrackMode.remoteOnly.displayName)
+                                .tag(AudioPlaybackTrackMode.remoteOnly)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(width: 175)
+                }
+
+                if let warningMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundColor(.orange)
+                            .font(.caption2)
+                        Text(warningMessage)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+        }
     }
 
     // MARK: - 进度与提示横幅
@@ -361,7 +457,9 @@ public struct SessionDetailView: View {
                         ForEach(viewModel.segments) { segment in
                             HistorySegmentRowView(
                                 segment: segment,
-                                isHighlighted: viewModel.highlightedSegmentID == segment.id,
+                                isHighlighted: viewModel.isSegmentHighlighted(segment),
+                                isPlayingSegment: viewModel.isAudioPlaying && viewModel.playingSegmentID == segment.id,
+                                isAudioPlayable: viewModel.isAudioPlayable,
                                 meColor: meColor,
                                 remoteColor: remoteColor,
                                 translatedSegment: isComparingTranslation
@@ -408,6 +506,8 @@ public struct SessionDetailView: View {
 private struct HistorySegmentRowView: View {
     let segment: Segment
     let isHighlighted: Bool
+    let isPlayingSegment: Bool
+    let isAudioPlayable: Bool
     let meColor: Color
     let remoteColor: Color
     let translatedSegment: TranslatedSegment?
@@ -445,22 +545,30 @@ private struct HistorySegmentRowView: View {
                             .foregroundColor(.primary)
                     }
 
-                    // 点击时间戳高亮该片段（D-6 前不提供播放按钮）
+                    // 点击时间戳：有音频时跳转到对应位置播放，无音频时高亮该片段（无假按钮）
                     Button(action: onTapTimestamp) {
-                        Text(HistoryTimeFormatter.formatTimestamp(segment.start))
-                            .font(.caption.monospacedDigit())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(isHighlighted
-                                          ? Color.accentColor.opacity(0.2)
-                                          : Color.secondary.opacity(0.12))
-                            )
-                            .foregroundColor(isHighlighted ? .accentColor : .secondary)
+                        HStack(spacing: 3) {
+                            if isPlayingSegment {
+                                Image(systemName: "speaker.wave.2.fill")
+                                    .font(.caption2)
+                            }
+                            Text(HistoryTimeFormatter.formatTimestamp(segment.start))
+                                .font(.caption.monospacedDigit())
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(isHighlighted
+                                      ? Color.accentColor.opacity(0.2)
+                                      : Color.secondary.opacity(0.12))
+                        )
+                        .foregroundColor(isHighlighted ? .accentColor : .secondary)
                     }
                     .buttonStyle(.plain)
-                    .help(NSLocalizedString("点击高亮此片段", comment: ""))
+                    .help(isAudioPlayable
+                          ? NSLocalizedString("点击跳转到此处播放录音", comment: "")
+                          : NSLocalizedString("点击高亮此片段", comment: ""))
 
                     Spacer()
                 }
