@@ -5,9 +5,9 @@
 // 开发期需要固定签名身份时,复制 Signing.local.xcconfig.example 为 Signing.local.xcconfig
 // 并按其中说明修改;该文件已被 .gitignore 忽略,不会提交。详见 App/README.md。
 
-CODE_SIGN_IDENTITY = Apple Development
+CODE_SIGN_IDENTITY = -
 CODE_SIGN_STYLE = Manual
-DEVELOPMENT_TEAM = 6Z39Y436K4
+DEVELOPMENT_TEAM =
 
 // 可选包含:文件不存在时不报错。
 #include? "Signing.local.xcconfig"
