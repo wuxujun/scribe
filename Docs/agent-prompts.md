@@ -1793,3 +1793,209 @@ ASRBenchmark 不支持 --audio-root 参数(此前误传);audio / reference 相�
 whisper / apple / all，默认值为 all(即省略该参数等价于同时跑两个引擎)。
 之后的验证命令统一改用 `--engine all` 或直接省略。
 ```
+
+---
+
+# 第九批任务(2026-12-07):0-4 评测数字归一化
+
+> 来源:2026-12-07 meeting-03 首条真实实测(见 ARCHITECTURE.md「0-4 首条真实素材实测」)。只有一项,Agent-B。
+
+## B-6 · Agent-B · CER 数字归一化(只修改 Packages/ScribeASR/)
+
+```
+你是 Scribe 项目的 Agent-B。先阅读 Packages/ScribeASR/Sources/ScribeASR/Benchmark/BenchmarkNormalizer.swift、
+CERCalculator.swift 与 Tests/ScribeASRTests/BenchmarkTests.swift。范围:只修改 Packages/ScribeASR/。
+
+背景(Agent-0 实测发现):meeting-03 参考文本为「本季度销售额达到328万元,同比增长15.6%…第二笔35万元」,
+AppleSpeech 输出「3280000…350000」等阿拉伯数字,数值正确,但 CER 被算成 27.9%;同时现有归一化
+因「去除所有标点符号」把「15.6%」压成「156」,小数点与百分号的识别错误无法被发现。
+现状:BenchmarkNormalizer.normalize 只做简繁、全角半角、小写、去标点、去空白,不处理数字。
+
+修改:新增「数字规范化」步骤(BenchmarkNumberNormalizer 或同等纯函数,可单元测试),在去标点之前执行,
+把参考文本与识别文本中等价的数值写法统一为同一种规范形式(建议:阿拉伯数字,不带千分位):
+1. 千分位:3,280,000 / 3280,000 -> 3280000;
+2. 中文量级单位与阿拉伯数字组合:328万 -> 3280000、95万 -> 950000、1.5亿 -> 150000000、3千 -> 3000;
+3. 纯中文数字:三十 -> 30、十一 -> 11、二零二六 -> 2026(年份逐位读法)、一百零五 -> 105;
+   「三次」「第一笔」这类序数 / 量词中的数字是否转换由你判断,但参考与识别两侧必须用同一规则,并在文档注释写明;
+4. 小数与百分号保留语义:15.6% -> 统一为一个不会被去标点步骤删掉的形式(例如「15.6百分号」或保留「.」「%」),
+   要求「15.6%」与「156」归一化后不相等;「百分之十五点六」与「15.6%」归一化后相等;
+5. 货币符号:¥35万、35万元、350000元 -> 数值部分一致(「元」「¥」的处理两侧一致即可);
+6. 不得改变非数字文本;无法确定的写法保持原样,不猜测;
+7. 是否启用由 CERCalculator / BenchmarkRunner 的参数控制,默认启用;报告 JSON 中记录 numberNormalization: true/false,
+   以便新旧报告可区分(不得静默改变历史报告的含义)。
+
+验收:
+- 单元测试至少覆盖:328万元 == 3280000、3,280,000 == 3280000、二零二六年 == 2026年、十一月三十日 == 11月30日、
+  15.6% != 156、百分之十五点六 == 15.6%、第二笔35万元 == 第二笔350000、非数字文本不变、空串;
+- 用 meeting-03 的真实三组文本做回归测试(参考与 AppleSpeech / Whisper base / tiny 的 normalizedHypothesis,
+  见 Benchmarks/results/benchmark_report_2026-12-08T05-19-47Z.json,素材不提交仓库,测试中直接内嵌这几段字符串),
+  断言 AppleSpeech 的 CER 明显下降且 Whisper tiny 丢失的后半段仍被计为删除;
+- 既有 113 项测试全部通过;依赖检查通过。
+回复:变更文件、规范化规则表、meeting-03 三个引擎新旧 CER 对比、已知限制。
+```
+
+## B-7 · Agent-B · Whisper 模型加载失败可诊断 + 离线加载(只修改 Packages/ScribeASR/,2026-12-07)
+
+```
+你是 Scribe 项目的 Agent-B。范围:只修改 Packages/ScribeASR/。
+现象(负责人实测):ASRBenchmark --engine whisper 在 meeting-03 上两次报「转写器启动失败: engineUnavailable(whisper)」,
+--verbose 无任何原因;同一台机器上:本地已缓存 ~/Documents/huggingface/models/argmaxinc/whisperkit-coreml/
+openai_whisper-base 与 -tiny,终端 curl huggingface.co 返回 200;ASRDemo --whisper-folder <本地 base 目录> 正常出字。
+结论:模型本身可用,失败发生在 WhisperKit 按 model 名联网解析/下载的路径(很可能是该进程走系统代理时网络不通)。
+根因之一:WhisperEngine.swift 约 243–246 行 `catch { throw ScribeError.engineUnavailable(.whisper) }` 丢弃了真实错误,
+违反 AGENTS.md 第 1 节第 17 条。
+
+修改:
+1. 可诊断:WhisperKit 初始化失败时用 os.Logger 记录 error 的类型与描述(privacy: .public,不含转写文本),
+   并把描述带入 ScribeError(例如 engineUnavailable 之外使用 .underlying("WhisperKit init failed: …")
+   或在 ASRFactoryDecision / Benchmark notes 中携带),让 ASRBenchmark 报告的 notes 能看到真实原因;
+   不改变 ScribeCore 接口(如需新增 case 先提变更请求)。
+2. 优先本地缓存:按 model 名加载时,若默认缓存目录
+   (~/Documents/huggingface/models/argmaxinc/whisperkit-coreml/<model>)已存在完整模型,直接以 modelFolder 加载,
+   不联网;不存在时再走原下载路径。缓存根目录可配置(WhisperEngineOptions / ASRFactoryOptions),路径解析写成可单元测试的纯函数。
+3. ASRBenchmark 新增 --whisper-model-dir <dir>(指向包含 openai_whisper-* 子目录的根目录),与 --models 组合使用;
+   帮助文本补充说明。ASRDemo 现有 --whisper-folder 行为不变。
+4. App 侧不在本任务范围,但在回复中说明 App 使用 Whisper 时是否同样受益(预期:受益于第 2 条)。
+验收:单元测试覆盖缓存路径解析(存在 / 不存在 / 自定义根目录)、初始化失败时错误描述被保留(替身后端抛错);
+既有 127 项测试通过;依赖检查通过。
+负责人复测:断网(或关闭代理)后运行
+  swift run -c release ASRBenchmark --manifest <仓库>/Benchmarks/manifest.json --engine whisper \
+    --models openai_whisper-tiny,openai_whisper-base --output <仓库>/Benchmarks/results
+meeting-03 两个模型均为 tested。
+回复:变更文件、真实错误原因(复现时日志中看到的内容)、验证结果(Executed 汇总行)、已知限制。
+```
+
+## B-8 · Agent-B · Whisper 评测结果不稳定与大段漏字排查(只修改 Packages/ScribeASR/,2026-12-08)
+
+```
+你是 Scribe 项目的 Agent-B。范围:只修改 Packages/ScribeASR/。先阅读 Docs/ARCHITECTURE.md 中
+「0-4 三条样本实测」一行、WhisperEngine.swift(滑动窗口、积压丢弃、中间推理)与 Benchmark/BenchmarkRunner.swift。
+
+现象(负责人实测,数字规范化开启,本地模型):同一音频多次运行 CER 差异大,误差以大段删除为主。
+- meeting-03(25.5 s):Whisper base 5 次 CER 15.3%–34.7%(删除 5–26 字),tiny 49.0%–58.2%;
+- meeting-01 / video-01:base 删除 43–78 字,tiny 70–82 字;同一音频 AppleSpeech 稳定在 2.4%–4.1%、删除 0–2 字。
+Agent-0 读代码的疑点(未证实,需你验证):
+1. BenchmarkRunner accelerated 模式每 0.5 s 音频块只 sleep 2 ms 就 feed 下一块,喂入速度远快于推理;
+   WhisperEngine 积压超过 backlogDropThreshold(默认 15 s)时丢弃最旧音频(约 529–536 行)。
+   82 s 素材在数秒内喂完,很可能触发积压丢弃 → 大段删除;推理快慢不同(首次加载、系统负载)→ 每次丢弃量不同 → 结果不稳定。
+   若成立,则评测测出的是「加速喂入下的丢弃」而非识别准确率,对 Whisper 不公平;
+2. 中间推理一次超过 interimInterval 后永久关闭(KI-7,约 682–688 行),是否影响定稿时机;
+3. finish() 时尾部窗口是否全部定稿。
+
+要求:
+1. 先定位:为 WhisperEngine 增加只读诊断(积压丢弃总时长、丢弃次数、窗口推理次数与耗时、中间推理是否被关闭),
+   在 BenchmarkItemResult 中记录(新增字段,旧报告解码缺省为 0 / false,与 B-6 的做法一致);
+   用 meeting-03 / video-01 在 accelerated 与 realtime 两种模式下各跑 3 次,回复中给出每次的 CER、删除数、丢弃时长,
+   用数据证实或否定疑点 1–3。素材只在本机,不提交。
+2. 修复评测(若疑点 1 成立):accelerated 模式改为背压喂入——WhisperEngine 提供可观测的待处理音频量
+   (或 BenchmarkRunner 在积压接近阈值时等待),保证评测期间不发生积压丢弃;产品路径(App 实时录制)的积压丢弃
+   行为不变。报告中记录本次是否发生丢弃,发生时该条 notes 明确标注「结果受积压丢弃影响」。
+3. 若确认 KI-7 影响定稿:按 KI-7 原定方向改为自适应间隔(按实测耗时调整 interimInterval,而非一次超时永久关闭),
+   并在 known-issues 状态说明中提供依据;若不影响,写明数据并保持现状。
+4. 不改 ScribeCore;不改 App/;不调整 B-2/B-3 的窗口、重叠、VAD 参数(参数校准在本任务之后、基于稳定结果再做)。
+验收:
+- 单元测试:背压喂入下给定慢速替身后端不发生丢弃;诊断字段正确累计并写入报告 JSON;旧报告可解码;
+- 修复后负责人复测:同一命令对 meeting-01 / meeting-03 / video-01 连跑 3 次,Whisper base 同一条目 CER 极差 ≤ 3 个百分点,
+  且报告中积压丢弃时长为 0;
+- 既有 134 项测试通过;依赖检查通过。
+回复:变更文件、诊断数据表(含修复前后)、根因结论、KI-7 结论、已知限制。
+```
+
+## B-8 修订 · Agent-B · 温度回退不得在产品路径硬关闭 + 延后内容丢失(只修改 Packages/ScribeASR/,2026-12-08)
+
+```
+你是 Scribe 项目的 Agent-B。任务:B-8 修订(只修改 Packages/ScribeASR/)。
+B-8 的诊断被采纳:积压丢弃(疑点 1)、尾窗定稿(疑点 3)、KI-7(疑点 2)均已用数据否定;不稳定的根因是
+WhisperKit 温度回退的随机采样。背压喂入与诊断字段保留。
+不通过的部分:WhisperEngine.swift 第 507 行把 `temperatureFallbackCount = 0` 硬写进了所有路径,App 实时录制也受影响。
+结果变得确定,但 CER 从「随机、最佳 15–23%」变成「确定地 33–41%」(meeting-01 删除 126 字),
+这是产品识别质量的回退,且超出了「只修评测」的范围(第 4 条要求不改解码相关行为,应先单独评估)。
+
+修改:
+1. 温度回退可配置:WhisperEngineOptions 新增 temperatureFallbackCount(默认保持 WhisperKit 默认值,即修改前的行为),
+   App / ASRFactory 默认路径行为与 B-8 之前完全一致;ASRBenchmark 新增 --deterministic(设为 0)用于需要可复现的场合。
+2. 评测给出稳定的统计量,而不是只靠关闭随机性:ASRBenchmark 新增 --repeat N(默认 1),同一条目同一引擎跑 N 次,
+   报告每条目的 CER 均值、最小、最大与每次结果;sceneSummaries 使用均值。
+3. 延后内容丢失(新问题,记为 KI-11):你的日志显示第 5 窗按 finalCutoff 把重叠区的词延后给第 6 窗,
+   第 6 窗返回空串时这段内容就丢了。这是产品路径的真实漏字风险,与温度无关。修复:
+   延后给下一窗的候选内容,若下一窗在对应时间区间没有产出任何覆盖它的词,则按原候选定稿输出(保持 B-3 id 稳定、
+   不与 KI-1 的重叠去重冲突);写单元测试复现「下一窗为空」场景。
+4. 不调整窗口长度、重叠、VAD、noSpeechThreshold / logProbThreshold(参数校准在本任务之后)。
+验收:
+- 单元测试:默认 options 下 temperatureFallbackCount 与修改前一致;--deterministic 生效;--repeat 统计正确;
+  「下一窗为空」时延后内容被定稿输出;既有 136 项通过;依赖检查通过;
+- 负责人复测(你在回复里给出实测数据,素材只在本机):
+  ① 默认(回退开启)--repeat 5:meeting-01 / meeting-03 / video-01 的 Whisper base CER 均值、最小、最大;
+  ② --deterministic:三条各 1 次;
+  对比 B-8 修复前后,说明 KI-11 修复带来的删除数变化。
+回复:变更文件、数据表、已知限制。
+```
+
+## B-9 · Agent-B · Whisper 默认模型 tiny -> base(只修改 Packages/ScribeASR/,另授权 README.md 与 Release/FAQ.md,2026-12-08)
+
+```
+你是 Scribe 项目的 Agent-B。范围:Packages/ScribeASR/;本任务另授权修改仓库根 README.md 与 Release/FAQ.md 中关于默认模型的描述。
+依据(0-4 实测,见 Docs/ARCHITECTURE.md「B-8 修订验收」):Whisper base 在 meeting-01 / meeting-03 / video-01 上
+--repeat 5 均值 25.4% / 28.8% / 18.9%,tiny 为 38.0% / 49.0–58.2% / 41.2–42.2% 且大段漏识;base 首个 final 与 RTF 与 tiny 同量级
+(0.4–0.5 s,RTF 0.04–0.07)。结论:Whisper 回退路径的默认模型改为 openai_whisper-base;small / large 未实测,本次不考虑。
+
+现状(Agent-0 已核对):默认值由 ScribeASR 决定。App 的「Whisper 模型名」留空时 SettingsStore 传 nil
+(App/Sources/Models/SettingsStore.swift defaultWhisperModelName = ""),最终落到 WhisperEngine.swift 约 341 行
+`resolvedModelName = "openai_whisper-tiny"`。
+
+修改:
+1. 新增一个公开常量作为唯一默认值来源(例如 WhisperEngine.defaultModelName = "openai_whisper-base"),
+   WhisperEngine 模型解析、ASRSelfCheck(约 229、1091 行)、ASRDemo(约 32、169、259 行)全部引用该常量,
+   不再在多处硬编码字符串;相关文档注释中的「默认 tiny」同步改正。
+2. ASRBenchmark 的 --models 默认列表保持 tiny,base(用于对比),不改。
+3. 不改 App/(App 留空即走新默认;用户已显式选择 tiny 的设置保持不变,这是预期行为)。
+4. 文档:README.md「引擎说明」与 Release/FAQ.md 第 4 节中「留空使用默认轻量模型 openai_whisper-tiny」改为 base,
+   并说明首次使用会下载约 140 MB 模型(以实际文件大小为准,自行核实,不要编造);FAQ 的「出字慢时切到 tiny」建议保留,
+   但注明 tiny 中文准确率明显较低。
+验收:单元测试断言 modelName 为 nil 时解析到 openai_whisper-base(含本地缓存命中与未命中两种路径);
+既有 142 项通过;依赖检查通过;grep 确认 Sources/ 下除 ASRBenchmark 默认对比列表外不再出现硬编码的 "openai_whisper-tiny" 默认值。
+回复:变更文件、base 模型实际大小、验证结果(Executed 汇总行)、已知限制。
+```
+
+## F-7 · Agent-F · Whisper 默认模型文案同步(只修改 App/,2026-12-08)
+
+```
+你是 Scribe 项目的 Agent-F。范围:只修改 App/。
+背景:B-9 已把 Whisper 默认模型由 openai_whisper-tiny 改为 openai_whisper-base,唯一来源是
+ScribeASR 的公开常量 WhisperEngine.defaultModelName;README.md 与 Release/FAQ.md 已改为「默认模型」。
+App 内仍写着「轻量」,与实际不符(Agent-0 已 grep 确认,共 4 处):
+- App/Sources/Views/Settings/TranscriptionSettingsTab.swift 第 63 行 prompt「留空使用默认轻量模型」;
+- 同文件第 66 行预设菜单项「默认轻量模型」;
+- App/Sources/Models/SettingsStore.swift 第 142 行、App/Sources/Models/SettingsTypes.swift 第 169 行文档注释。
+修改:
+1. 两处界面文案改为显示实际默认模型名,模型名取自 WhisperEngine.defaultModelName(不要再硬编码字符串),例如
+   prompt「留空使用默认模型(openai_whisper-base)」、菜单项「默认模型(openai_whisper-base)」;
+   NSLocalizedString 用带占位符的格式串,不要把模型名拼进本地化 key。
+2. 两处注释改为「使用默认模型(WhisperEngine.defaultModelName)」。
+3. 行为不变:选择该菜单项仍把 whisperModelName 置为空字符串;已显式保存 tiny 的用户设置保持不变。
+验收:xcodebuild Debug / Release build 与 test 通过(当前基线 109 项,无需新增测试,若加一项断言文案包含默认模型名更好);
+依赖检查通过;grep App/ 不再出现「轻量模型」。
+回复:变更文件、验证结果(Executed 汇总行)、截图或文案说明。
+```
+
+
+---
+
+## B-10 · Agent-B · AppleSpeech 热词实测开关(KI-9)
+
+```
+你是 Scribe 项目 Agent-B。只改 Packages/ScribeASR/。先读 AGENTS.md、Docs/known-issues.md 的 KI-9。
+
+背景:AppleSpeechTranscriber.supportsHotwords = false 是按 SDK 文档推断的,代码直接忽略 config.hotwords,无法实测。0-4 评测 bgm-01 的 Apple 错误集中在术语(提示词→提诗词、元标签→原标签、人声提取→人生题曲、Suno/Udio),正好用于验证。
+
+要做:
+1. AppleSpeechTranscriber 加实验开关(如 experimentalContextualStrings: Bool,默认 false)。开启且 config.hotwords 非空时,在 SpeechAnalyzer 开始分析前通过 AnalysisContext 设置 contextualStrings(按 SDK 真实 API;按权重排序、去空去重,上限 100 条)。设置抛错时记日志并继续,不得中断转写。
+2. 默认行为完全不变:开关关闭时仍忽略热词并打日志;supportsHotwords 仍为 false(实测出结论前不改)。
+3. ASRBenchmark 新增 --apple-contextual-strings,开启后对 appleSpeech 打开该开关;报告每条结果加字段 appleContextualStrings: Bool(旧报告缺省 false);启动概览打印该开关状态。
+4. 单测:开关默认关;构造 contextualStrings 列表的逻辑抽成纯函数,测排序、去空、截断。
+
+验收:swift build、swift test(ScribeASR,现 144 个)全过。负责人会执行以下两条对照命令:
+swift run -c release ASRBenchmark --manifest <Benchmarks/manifest.json> --engine apple --hotwords 提示词,元标签,人声提取,Suno,Udio,进阶篇,基础篇,零基础 --output <Benchmarks/results>
+swift run -c release ASRBenchmark --manifest <Benchmarks/manifest.json> --engine apple --hotwords 提示词,元标签,人声提取,Suno,Udio,进阶篇,基础篇,零基础 --apple-contextual-strings --output <Benchmarks/results>
+回复:改动文件与行号、所用 SDK API 原名、测试数、是否出现设置失败日志。不要改 AGENTS.md / App/。
+```

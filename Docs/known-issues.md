@@ -12,8 +12,9 @@
 | KI-6 | 2026-11-25 | App(F-2)+ ScribeStorage(D-2) | 第二次及之后的录制,final 片段全部不落盘:日志反复出现「Attempted to record segment after session has ended. Ignored.」 | 同一次启动 App 内录制两次以上;第二次起的片段在数据库中缺失 | 已修复(2026-11-25 手测:同一次启动连续 3 次录制,片段数 12 / 11 / 6,日志无异常) | Agent-0 |
 | KI-7 | 2026-11-25 | ScribeASR(WhisperEngine) | Whisper 中间推理单次耗时 1.0–2.1 s,超过 1.0 s 间隔后被自动关闭,之后只在整窗结束时出字(用户感受:又慢又少) | Release 构建,Whisper 引擎,App 内录制 | 待 0-4 评测时统一处理:按实测耗时自适应间隔,而非一次超时就永久关闭 | Agent-B |
 | KI-8 | 2026-11-25 | App(测试隔离) | App 单元测试在真实进程中写入真实数据库(产生空会话)、注册真实全局快捷键(OSStatus -9878 冲突) | 运行 xcodebuild test 后数据库出现 0 片段会话 | 已修复(Agent-0 代修;2026-11-25 验证:75 测试全过,测试前后真实库会话数均为 22):新增 RuntimeEnvironment 检测 XCTest 宿主;测试中共享数据库改为内存库、热键后端改为 MockHotKeyBackend、SettingsStore 使用 InMemoryKeychainStore 与隔离的 UserDefaults suite、字幕窗状态写入隔离 suite、App 入口不自动弹权限引导与注册热键;新增 RuntimeIsolationTests 3 项 | Agent-0 |
-| KI-9 | 2026-11-26 | ScribeASR(B-5) | AppleSpeech 引擎不支持热词的结论来自 SDK 文档推断(contextualStrings 仅在 DictationTranscriber 文档声明),未实测 SpeechTranscriber 下是否生效 | 0-4 评测时用含专有名词素材对照:SpeechAnalyzer 设置 AnalysisContext.contextualStrings 前后 CER | 待实测(0-4) | Agent-B |
+| KI-9 | 2026-11-26 | ScribeASR(B-5) | AppleSpeech 引擎不支持热词的结论来自 SDK 文档推断(contextualStrings 仅在 DictationTranscriber 文档声明),未实测 SpeechTranscriber 下是否生效 | 0-4 评测时用含专有名词素材对照:SpeechAnalyzer 设置 AnalysisContext.contextualStrings 前后 CER | 已实测(2026-12-08,B-10):SpeechTranscriber 下设置 contextualStrings(8 个术语)后 4 条素材转写逐字完全相同,bgm-01 的 提诗词/原标签/人生题曲/片 均未纠正,判定无效;supportsHotwords 维持 false,实验开关保留默认关闭。待确认 setContext 是否报错 | Agent-B |
 | KI-10 | 2026-11-27 | ScribeStorage(D-6b)/ App(D-6c) | 录制中进程被强杀时 m4a 未写入 moov,D-5 恢复的会话录音无法播放(详情页提示不可用,转写不受影响) | 开启保存录音录制 1 分钟后 pkill -9 Scribe,重启恢复会话后打开详情 | 待评估(M2 后:改写 CAF 或分段 m4a,结束 / 恢复时转封装;非阻塞) | Agent-D |
+| KI-11 | 2026-12-08 | ScribeASR(WhisperEngine,B-2 / KI-1) | 窗口按 finalCutoff 把尾部重叠区的词延后给下一窗;下一窗解码返回空串(如触发 noSpeech / logProb 回退)时,延后内容丢失,表现为中段整句漏字 | B-8 日志:meeting-03 第 5 窗(12.58–17.58 s,cutoff 16.58 s)延后内容在第 6 窗空输出时丢失约 19 字 | 已修复(2026-12-08,B-8 修订:延后候选在下一窗未覆盖时定稿输出;deterministic 下 meeting-01 删除 126 -> 109) | Agent-B |
 ## 待实测项(AGENTS.md 第 8 / 9 节)
 
 | 项 | 结论 | 来源 |

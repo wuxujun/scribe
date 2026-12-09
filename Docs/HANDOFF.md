@@ -36,11 +36,11 @@
 |---|---|
 | ScribeCore | 14 |
 | ScribeCapture | 43 |
-| ScribeASR | 113(2 个 live 测试按设计跳过) |
+| ScribeASR | 144(2 个 live 测试按设计跳过,2026-12-08) |
 | ScribeSession | 43 |
 | ScribeStorage | 90 |
 | ScribeAI | 86 |
-| App(xcodebuild test) | 102(2026-11-27,Agent 自报) |
+| App(xcodebuild test) | 110(2026-12-08,Agent 自报) |
 依赖检查 `python3 .github/scripts/check_testing_deps.py .` 通过。
 
 ### 进行中:第六批(见 agent-prompts.md「第六批任务」)
@@ -66,6 +66,15 @@
 | S-4 Scripts/selfcheck.sh 一键串联 + SelfCheck/ 汇总报告 | G | 已交付,未正式运行;疑需改用 open -n -W 启动 Scribe(TCC 责任进程) |
 覆盖关系见 agent-prompts.md「第八批任务」末尾表格;首次授权、窗口 / 全屏、会议软件、长时间运行仍需人工。
 
+### 第九批(待派发)
+| 任务 | Agent | 状态 |
+|---|---|---|
+| B-6 ASRBenchmark CER 数字归一化(万/千分位/中文数字/小数与百分号) | B | ✅ 2026-12-07 验收通过;原始音频重跑 AppleSpeech CER 4.1%(15.6% 已保留) |
+| B-7 Whisper 加载失败记录真实错误 + 优先本地缓存 + ASRBenchmark --whisper-model-dir | B | ✅ 2026-12-08 验收通过(真实错误为联网下载被拒;本地缓存优先加载;ScribeASR 134 测试) |
+| B-8 Whisper 评测结果不稳定与大段漏字排查(疑似 accelerated 喂入触发积压丢弃;KI-7) | B | ✅ 2026-12-08 修订后验收通过(回退可配置且默认不变;--repeat / --deterministic;KI-11 已修) |
+| B-9 Whisper 默认模型 tiny -> base(ScribeASR 单一常量 + README / FAQ) | B | ✅ 2026-12-08 验收通过(默认 base,单一常量;README / FAQ 已同步) |
+| F-7 设置页 Whisper 默认模型文案同步(「默认轻量模型」-> 引用 WhisperEngine.defaultModelName) | F | ✅ 2026-12-08 验收通过(文案取自 WhisperEngine.defaultModelName;App 110 测试) |
+
 ### 未关闭的已知问题
 - KI-7:Whisper 中间推理 1–2 s 超过 1 s 间隔后被永久关闭 → 放到 0-4 处理(改为自适应间隔)
 
@@ -80,4 +89,7 @@
 - **测试隔离**:App 测试以 Scribe.app 为宿主;`RuntimeEnvironment.isRunningUnitTests` 下用内存库、Mock 热键、内存 Keychain、隔离 UserDefaults(KI-8)。
 - **区分日志来源**:`debug.dylib` 或进程 `xctest` 的日志来自测试;手测看 Release 构建并 `grep -v debug.dylib`。
 - **手测前**:`pkill -x Scribe` 并确认已退出,否则会跑旧进程。
-- 引擎:macOS 26 默认 AppleSpeech(主力);Whisper(默认 tiny)较慢,准确率差,仅作 macOS 15 备用。
+- 引擎:macOS 26 默认 AppleSpeech(主力,0-4 三条样本 CER 2.4–4.1%);Whisper 默认 base(2026-12-08 由 tiny 改为 base,CER 均值 18.9–28.8%),仅作 macOS 15 备用。
+
+- 2026-12-08 B-10(Agent-B,AppleSpeech contextualStrings 实验开关,验证 KI-9):✅ 验收通过(ScribeASR 148 测试);真机对照:开关开/关 4 条素材转写逐字相同,KI-9 结论为 contextualStrings 对 SpeechTranscriber 无效。
+- 2026-12-08 0-4 评测阶段小结写入 Docs/asr-benchmark.md 第 7 节(4 条素材;macOS 26 默认 AppleSpeech、Whisper 默认 base、KI-9 实测无效)。

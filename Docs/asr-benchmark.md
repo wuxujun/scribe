@@ -1,5 +1,7 @@
 # Scribe 中文 ASR 识别准确率评测报告 (0-4)
 
+> **2026-12-08 更新**:第 3–5 节为 2026-11 的初版说明;首批真实素材的实测结果与结论以第 7 节为准。
+
 > **任务标识**：0-4 · Agent-B · 中文准确率对比  
 > **评测范围**：`Packages/ScribeASR/` (评测工具 `ASRBenchmark`) 与 `Docs/asr-benchmark.md` (报告)  
 > **当前状态**：评测工具、归一化算法、CER 评估指标与素材清单模板均已就绪。由于实际评测音频素材与参考文本尚未放置于 `Benchmarks/audio/`，按照「若素材尚未提供，只交付评测框架与素材清单模板，不得编造结果」之工程规范，本报告所有待测素材结果严格标明「未实测」，并在结论部分基于架构设计与模型特性给出工程校准建议。
@@ -183,3 +185,37 @@ swift run ASRBenchmark --engine apple
 
 ### 6.2 结果文件格式
 评测工具运行完毕后，会自动在 `Benchmarks/results/` 下生成标准 JSON 报告文件（如 `benchmark_report_2026-11-25T...json`），包含每个样本的 CER 明细、RTF、延迟以及场景聚合结果，便于自动化分析。
+
+
+---
+
+## 7. 实测结果小结(2026-12-08)
+
+### 7.1 环境与口径
+- 机器:负责人 MacBook,macOS 26;喂入模式 accelerated;数字规范化开启(B-6);热词关闭(7.4 除外)。
+- Whisper 模型从本地缓存加载(B-7);默认温度回退,每条 `--repeat 3` 取均值;AppleSpeech 结果确定,3 次相同。
+- 报告:`Benchmarks/results/benchmark_report_2026-12-09T01-44-36Z.json`(三引擎)、`…02-58-58Z.json` / `…02-59-01Z.json`(KI-9 对照)。
+- 参考文本由 Agent-0 依转写整理、负责人听音确认存疑处;音频不入库。
+
+### 7.2 结果(CER,Whisper 为 3 次均值,括号为 min–max)
+
+| 素材 | 场景 | 时长 | AppleSpeech | Whisper base | Whisper tiny |
+|---|---|---|---|---|---|
+| meeting-01 | 会议 remote | 91.5 s | **2.40%** | 25.96%(23.80–30.05) | 35.10%(32.69–36.54) |
+| meeting-03 | 会议 me(麦克风) | 25.5 s | **4.08%** | 23.81%(18.37–33.67) | 53.40%(45.92–59.18) |
+| video-01 | 新闻视频 | 82.5 s | **3.36%** | 20.18%(17.43–23.85) | 57.39%(37.31–67.58) |
+| bgm-01 | 解说 + 持续背景音乐 | 76.2 s | **5.23%** | 30.57%(27.45–34.20) | 59.55%(57.08–62.75) |
+
+- AppleSpeech 首句延迟 0.15–0.26 s,RTF ≈ 0.008;Whisper base RTF ≈ 0.06。
+- bgm-01 错误构成:Apple S17 / D4 / I3,几乎全为同音近音(提诗词、片、原标签、人生题曲);Whisper base D71、tiny D176,以整段漏识为主,背景音乐下劣化最明显。
+
+### 7.3 结论
+1. **macOS 26 默认 AppleSpeech**:4 条覆盖会议双侧、新闻、背景音乐,CER 均 ≤ 5.3%,约为 Whisper base 的 1/5–1/8,且结果确定、延迟更低。
+2. **Whisper 默认 base**(B-9 已落地):tiny 在 3/4 条上 CER > 50%,不可用;base 仅作为 macOS 15–25 的回退。
+3. **Whisper 运行间波动大**(最大 15 个百分点),根因为温度回退随机采样(B-8);`--deterministic` 可复现,参数校准列为后续。
+4. **AppleSpeech 热词无效(KI-9 已实测)**:SpeechTranscriber 下设置 `AnalysisContext.contextualStrings`(8 个术语)后 4 条转写逐字相同;`supportsHotwords` 维持 false,实验开关 `--apple-contextual-strings` 保留默认关闭。
+
+### 7.4 局限与后续
+- 样本少(4 条、约 4.6 分钟)、单人录制;meeting-02、mixed-01 待补参考文本;bgm-02 / names-01 / accent-01 / long-01 未录制。
+- Whisper 热词效果、realtime 模式、长音频稳定性尚未测。
+- Apple 剩余错误集中在术语同音字,热词不可用;后处理纠错表因误改风险暂不做(B-5 决定)。

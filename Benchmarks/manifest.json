@@ -7,8 +7,8 @@
       "audio": "audio/meeting-01.wav",
       "reference": "audio/meeting-01.txt",
       "scene": "meeting",
-      "notes": "会议:2–3 人讨论,有人打断、语速快",
-      "duration_sec": null,
+      "notes": "访谈/讨论片段(remote 系统声音，原录音 199s 起截取 91.5s，移民话题)；参考文本由 Agent-0 依转写整理，「里根」「一床」「叠」按上下文推断，「达不正功了」「就就就就就」保留转写原文，均未经逐字听写确认，接受少量误差",
+      "duration_sec": 91.5,
       "speakers": null
     },
     {
@@ -25,18 +25,18 @@
       "audio": "audio/meeting-03.wav",
       "reference": "audio/meeting-03.txt",
       "scene": "meeting",
-      "notes": "会议:单人汇报,含数字、日期、金额",
-      "duration_sec": null,
-      "speakers": null
+      "notes": "单人汇报，含数字、日期、金额(负责人照示例稿朗读，me 侧麦克风，25.5s；参考文本为朗读原稿)",
+      "duration_sec": 25.5,
+      "speakers": 1
     },
     {
       "id": "video-01",
       "audio": "audio/video-01.wav",
       "reference": "audio/video-01.txt",
       "scene": "video",
-      "notes": "视频:新闻播报,标准普通话",
-      "duration_sec": null,
-      "speakers": null
+      "notes": "新闻联播片段(remote 系统声音，82.5s)；参考文本由 Agent-0 依转写整理并修正明显同音错误，「县域」「长期是」「以下」三处已由负责人 2026-12-08 听音频确认",
+      "duration_sec": 82.5,
+      "speakers": 1
     },
     {
       "id": "video-02",
@@ -52,9 +52,9 @@
       "audio": "audio/bgm-01.wav",
       "reference": "audio/bgm-01.txt",
       "scene": "bgm",
-      "notes": "背景音乐:有背景音乐的视频解说",
-      "duration_sec": null,
-      "speakers": null
+      "notes": "AI 音乐教程解说，持续背景音乐(remote 系统声音，76.2s)；参考文本由 Agent-0 依转写整理并修正同音错误，「Suno、Udio」「人声提取」两处已由负责人 2026-12-08 听音频确认",
+      "duration_sec": 76.2,
+      "speakers": 1
     },
     {
       "id": "bgm-02",
