@@ -164,4 +164,51 @@ final class UpdaterControllerTests: XCTestCase {
         mockBackend.canCheckForUpdates = false
         XCTAssertFalse(controller.canCheckForUpdates)
     }
+
+    func testUnconfiguredStatusReasonCoversUnconfiguredStartupFailureAndNormal() {
+        // 1. 未配置更新源
+        let unconfigured = UpdaterController(
+            configuration: UpdaterConfiguration(feedURL: "", publicEDKey: ""),
+            isRunningUnitTests: false,
+            backendFactory: { MockSparkleUpdaterBackend() }
+        )
+        XCTAssertFalse(unconfigured.isConfigured)
+        XCTAssertFalse(unconfigured.isUpdaterStarted)
+        XCTAssertEqual(unconfigured.unconfiguredStatusReason, "未配置更新源")
+        XCTAssertTrue(unconfigured.menuDisplayTitle.contains("未配置更新源"))
+
+        // 2. 已配置但启动失败
+        let validConfig = UpdaterConfiguration(
+            feedURL: "https://example.com/scribe/appcast.xml",
+            publicEDKey: "MCowBQYDK2VwAyEA1234567890abcdef="
+        )
+        let failingBackend = MockSparkleUpdaterBackend()
+        failingBackend.startError = NSError(
+            domain: "UpdaterControllerTests",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "mock start failure"]
+        )
+        let failed = UpdaterController(
+            configuration: validConfig,
+            isRunningUnitTests: false,
+            backendFactory: { failingBackend }
+        )
+        XCTAssertTrue(failed.isConfigured)
+        XCTAssertFalse(failed.isUpdaterStarted)
+        XCTAssertFalse(failed.canCheckForUpdates)
+        XCTAssertNotNil(failed.startupErrorDescription)
+        XCTAssertEqual(failed.unconfiguredStatusReason, "更新组件启动失败")
+        XCTAssertTrue(failed.menuDisplayTitle.contains("更新组件启动失败"))
+
+        // 3. 正常启动
+        let started = UpdaterController(
+            configuration: validConfig,
+            isRunningUnitTests: false,
+            backendFactory: { MockSparkleUpdaterBackend() }
+        )
+        XCTAssertTrue(started.isConfigured)
+        XCTAssertTrue(started.isUpdaterStarted)
+        XCTAssertNil(started.unconfiguredStatusReason)
+        XCTAssertEqual(started.menuDisplayTitle, "检查更新…")
+    }
 }

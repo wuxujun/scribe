@@ -1999,3 +1999,32 @@ swift run -c release ASRBenchmark --manifest <Benchmarks/manifest.json> --engine
 swift run -c release ASRBenchmark --manifest <Benchmarks/manifest.json> --engine apple --hotwords 提示词,元标签,人声提取,Suno,Udio,进阶篇,基础篇,零基础 --apple-contextual-strings --output <Benchmarks/results>
 回复:改动文件与行号、所用 SDK API 原名、测试数、是否出现设置失败日志。不要改 AGENTS.md / App/。
 ```
+
+
+---
+
+## F-8 · Agent-F · App 小改(Sparkle 文案 / 重复删除录音 / 旧工厂丢 audioTap)
+
+```
+你是 Scribe 项目 Agent-F。只改 App/。先读 AGENTS.md。
+
+1. UpdaterController.unconfiguredStatusReason:已配置但 updater 启动失败(!isUpdaterStarted)时现在也返回「未配置更新源」,改为「更新组件启动失败」(NSLocalizedString,同步 Localizable.xcstrings)。未配置时仍为「未配置更新源」。补单测覆盖三种状态(未配置 / 启动失败 / 正常 nil)。
+2. HistoryViewModel 删除会话(约 L443、L540):deleteSessionAsync 内部已调用 deleteAudio,外层又调一次。确认 discard(sessionId:) 是否也删除录音:若两条路径都已在仓库层删除,去掉外层重复调用;若 discard 不删,只在 discard 分支保留。删除行为必须不变(会话删除后录音文件不存在),补/改单测断言。
+3. AppModel.init 的 configuredSessionManagerFactory / sessionManagerFactory 两个旧注入路径忽略 audioTap(约 L190-L197),走这两条路径时「保存录音」静默失效。查清它们的调用方:若仅测试/自检使用,在注释写明「不支持录音存档」并在开启保存录音时记一条 warning 日志;若有生产路径使用,改为透传 audioTap。不要重构工厂体系。
+
+验收:xcodebuild Debug build 与 test 通过(基线 110);依赖检查通过。回复:每项的结论(含第 2、3 项的调查结果)、改动文件与行号、Executed 汇总行。
+```
+
+---
+
+## B-11 · Agent-B · maxPromptTokens 上限
+
+```
+你是 Scribe 项目 Agent-B。只改 Packages/ScribeASR/。
+
+WhisperEngineOptions / ASRFactoryOptions 的 maxPromptTokens 目前只做 max(0, x),无上限。Whisper 解码提示上限为 n_text_ctx/2 - 1(= 223)且 WhisperKit 实际可用值更小;B-5 审查时确认合理上限为 111。
+1. 在 WhisperHotwordPromptBuilder(或 WhisperEngineOptions)定义单一常量 maxAllowedPromptTokens = 111(先查 WhisperKit 源码确认真实上限,若不同以源码为准并在回复说明依据),两处 init 改为 clamp 到 0...该常量。
+2. ASRBenchmark --max-prompt-tokens 超上限时打印提示并按上限执行。
+3. 单测:负数→0、超上限→上限、默认 64 不变。
+验收:swift build、swift test 全过(基线 148)。回复:上限取值依据、改动文件与行号、测试数。
+```

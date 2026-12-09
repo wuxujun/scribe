@@ -1801,5 +1801,17 @@ final class WhisperEngineTests: XCTestCase {
         XCTAssertLessThanOrEqual(finals[0].end, finals[1].start + 1e-4)
         XCTAssertLessThanOrEqual(finals[1].end, finals[2].start + 1e-4)
     }
+
+    func testMaxPromptTokensClampingAndDefault() {
+        XCTAssertEqual(WhisperHotwordPromptBuilder.maxAllowedPromptTokens, 111)
+        XCTAssertEqual(WhisperEngineOptions().maxPromptTokens, 64)
+        XCTAssertEqual(WhisperEngineOptions(maxPromptTokens: -10).maxPromptTokens, 0)
+        XCTAssertEqual(WhisperEngineOptions(maxPromptTokens: 0).maxPromptTokens, 0)
+        XCTAssertEqual(WhisperEngineOptions(maxPromptTokens: 111).maxPromptTokens, 111)
+        XCTAssertEqual(
+            WhisperEngineOptions(maxPromptTokens: 200).maxPromptTokens,
+            WhisperHotwordPromptBuilder.maxAllowedPromptTokens
+        )
+    }
 }
 

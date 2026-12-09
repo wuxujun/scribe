@@ -94,7 +94,7 @@ public struct WhisperEngineOptions: Sendable, Equatable {
 
     /// 热词解码提示（`DecodingOptions.promptTokens`）的最大 token 数上限（任务 B-5）。
     ///
-    /// 默认 64（待实测；同时受 WhisperKit 底层 `(Constants.maxTokenContext / 2) - 1 = 111` 约束）。
+    /// 默认 64（合法范围 `0...WhisperHotwordPromptBuilder.maxAllowedPromptTokens`，即 `0...111`，受 WhisperKit 底层 `(Constants.maxTokenContext / 2) - 1 = 111` 约束）。
     /// 理由：Whisper 解码器总上下文窗口为 224 tokens，控制在 64 tokens 以内既可容纳约 15~30 个常见中英文专业术语/人名，
     /// 又能为当前窗口的正文采样保留充裕的 token 空间，并降低过长提示引发模型幻觉或复读的概率。
     public var maxPromptTokens: Int
@@ -139,7 +139,7 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     ///   - fuzzyOverlapMaxTailLength: 模糊重叠比对的尾部最大字符数（默认 30，待实测）。
     ///   - fuzzyOverlapMinMatchLength: 模糊重叠触发裁剪的最小对齐长度（默认 2，待实测）。
     ///   - fuzzyOverlapMaxEditDistanceRatio: 模糊重叠允许的最大归一化编辑距离比例（默认 0.25，待实测）。
-    ///   - maxPromptTokens: 热词解码提示的最大 token 数上限（默认 64，待实测）。
+    ///   - maxPromptTokens: 热词解码提示的最大 token 数上限（默认 64，自动钳位至 `0...WhisperHotwordPromptBuilder.maxAllowedPromptTokens`）。
     ///   - weightedHotwords: 可选的带权重热词列表（默认空，使用 `ASRConfig.hotwords` 默认权重 1.0）。
     ///   - promptRepetitionSimilarityThreshold: 提示复读检测的相似度阈值（默认 0.75，待实测）。
     ///   - modelCacheDirectory: 可选的本地 Whisper 模型缓存根目录（默认 nil，使用 ~/Documents/huggingface/models/argmaxinc/whisperkit-coreml）。
@@ -181,7 +181,7 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         self.fuzzyOverlapMaxTailLength = max(2, fuzzyOverlapMaxTailLength)
         self.fuzzyOverlapMinMatchLength = max(1, fuzzyOverlapMinMatchLength)
         self.fuzzyOverlapMaxEditDistanceRatio = max(0.0, min(1.0, fuzzyOverlapMaxEditDistanceRatio))
-        self.maxPromptTokens = max(0, maxPromptTokens)
+        self.maxPromptTokens = min(max(0, maxPromptTokens), WhisperHotwordPromptBuilder.maxAllowedPromptTokens)
         self.weightedHotwords = weightedHotwords
         self.promptRepetitionSimilarityThreshold = max(0.5, min(1.0, promptRepetitionSimilarityThreshold))
         self.modelCacheDirectory = modelCacheDirectory

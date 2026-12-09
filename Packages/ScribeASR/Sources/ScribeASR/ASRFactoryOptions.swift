@@ -44,7 +44,7 @@ public struct ASRFactoryOptions: Sendable {
     /// 测试或定制注入：简繁文字规范化器。
     public var scriptNormalizer: (any ChineseScriptNormalizing)?
 
-    /// Whisper 热词解码提示的最大 token 数上限（默认 64，任务 B-5）。
+    /// Whisper 热词解码提示的最大 token 数上限（默认 64，合法范围 `0...WhisperHotwordPromptBuilder.maxAllowedPromptTokens`，即 `0...111`，任务 B-5）。
     public var maxPromptTokens: Int
 
     /// 带权重的热词列表（可选，与 `ScribeStorage` 的 `hotwords` 表 `word` / `weight` 对应，任务 B-5）。
@@ -72,7 +72,7 @@ public struct ASRFactoryOptions: Sendable {
     ///   - customAppleSpeechBuilder: 可选注入的 AppleSpeech 构建闭包（测试用）。
     ///   - enableScriptNormalization: 是否启用简繁归一化至简体（nil 自动，true 开启，false 关闭）。
     ///   - scriptNormalizer: 可选注入的简繁规范化器（测试用）。
-    ///   - maxPromptTokens: Whisper 热词解码提示的最大 token 数上限，默认 64。
+    ///   - maxPromptTokens: Whisper 热词解码提示的最大 token 数上限，默认 64（自动钳位至 `0...WhisperHotwordPromptBuilder.maxAllowedPromptTokens`）。
     ///   - weightedHotwords: 可选的带权重热词列表，默认为空。
     ///   - promptRepetitionSimilarityThreshold: Whisper 提示复读检测的相似度阈值，默认 0.75。
     ///   - modelCacheDirectory: 可选的本地 Whisper 模型缓存根目录，默认 nil。
@@ -109,7 +109,7 @@ public struct ASRFactoryOptions: Sendable {
         self.customAppleSpeechBuilder = customAppleSpeechBuilder
         self.enableScriptNormalization = enableScriptNormalization
         self.scriptNormalizer = scriptNormalizer
-        self.maxPromptTokens = max(0, maxPromptTokens)
+        self.maxPromptTokens = min(max(0, maxPromptTokens), WhisperHotwordPromptBuilder.maxAllowedPromptTokens)
         self.weightedHotwords = weightedHotwords
         self.promptRepetitionSimilarityThreshold = max(0.5, min(1.0, promptRepetitionSimilarityThreshold))
         self.whisperTemperatureFallbackCount = whisperTemperatureFallbackCount.map { max(0, $0) }

@@ -424,4 +424,15 @@ final class ASRFactoryTests: XCTestCase {
         let whisperEngine = try XCTUnwrap(transcriber as? WhisperEngine)
         XCTAssertEqual(whisperEngine.options.modelCacheDirectory, "/tmp/custom-whisper-cache")
     }
+
+    func testASRFactoryOptionsMaxPromptTokensClampingAndDefault() {
+        XCTAssertEqual(ASRFactoryOptions().maxPromptTokens, 64)
+        XCTAssertEqual(ASRFactoryOptions(maxPromptTokens: -5).maxPromptTokens, 0)
+        XCTAssertEqual(ASRFactoryOptions(maxPromptTokens: 0).maxPromptTokens, 0)
+        XCTAssertEqual(ASRFactoryOptions(maxPromptTokens: 111).maxPromptTokens, 111)
+        XCTAssertEqual(
+            ASRFactoryOptions(maxPromptTokens: 999).maxPromptTokens,
+            WhisperHotwordPromptBuilder.maxAllowedPromptTokens
+        )
+    }
 }

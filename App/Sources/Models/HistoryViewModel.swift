@@ -440,7 +440,6 @@ public final class HistoryViewModel {
             } else {
                 try await repository.deleteSessionAsync(id: id)
             }
-            _ = repository.deleteAudio(sessionId: id)
             unfinishedSessions.removeAll { $0.id == id }
             allSessions.removeAll { $0.id == id }
         } catch {
@@ -537,7 +536,6 @@ public final class HistoryViewModel {
         do {
             for item in targets {
                 try await repository.discard(sessionId: item.id)
-                _ = repository.deleteAudio(sessionId: item.id)
                 unfinishedSessions.removeAll { $0.id == item.id }
                 allSessions.removeAll { $0.id == item.id }
                 if selectedSessionID == item.id {

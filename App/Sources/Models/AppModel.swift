@@ -145,8 +145,8 @@ public final class AppModel {
 
     /// 使用指定的依赖初始化模型。
     /// - Parameters:
-    ///   - sessionManagerFactory: 简化会话管理器工厂（兼容旧测试；若为 nil 则按 `configuredSessionManagerFactory` 与 `settingsStore` 构建）。
-    ///   - configuredSessionManagerFactory: 接收 `SessionConfigurationSnapshot` 的会话管理器工厂，默认使用 `AppModel.makeSessionManager(using:)`。
+    ///   - sessionManagerFactory: 简化会话管理器工厂（仅测试/Preview 使用，不支持录音存档；若为 nil 则按 `configuredSessionManagerFactory` 与 `settingsStore` 构建）。
+    ///   - configuredSessionManagerFactory: 接收 `SessionConfigurationSnapshot` 的会话管理器工厂（仅测试使用，不支持录音存档；默认使用 `AppModel.makeSessionManager(using:)`）。
     ///   - tapAwareSessionManagerFactory: 接收 `(SessionConfigurationSnapshot, SessionManager.AudioTap?, SessionManager.MachTimeProvider)` 的工厂（D-6c 优先使用）。
     ///   - audioArchiveWriterFactory: 创建 `AudioArchiveWriting` 的工厂，默认创建带初始 `sessionOrigin` 的 `AudioArchiveWriter(sessionId:sessionOrigin:)`。
     ///   - machTimeProvider: 会话起点（mach ticks）提供者，默认调用 `mach_absolute_time()`，在创建 writer 与 SessionManager 前确定统一起点。
@@ -187,12 +187,22 @@ public final class AppModel {
         if let tapAwareSessionManagerFactory {
             self.tapAwareSessionManagerFactory = tapAwareSessionManagerFactory
         } else if let configuredSessionManagerFactory {
-            self.tapAwareSessionManagerFactory = { snapshot, _, _ in
-                try await configuredSessionManagerFactory(snapshot)
+            // 仅测试使用，不支持录音存档
+            let logger = self.logger
+            self.tapAwareSessionManagerFactory = { snapshot, audioTap, _ in
+                if snapshot.saveAudioRecording || audioTap != nil {
+                    logger.warning("configuredSessionManagerFactory ignores audioTap; audio recording archive is not supported on this injection path")
+                }
+                return try await configuredSessionManagerFactory(snapshot)
             }
         } else if let sessionManagerFactory {
-            self.tapAwareSessionManagerFactory = { _, _, _ in
-                (try await sessionManagerFactory(), nil)
+            // 仅测试/Preview 使用，不支持录音存档
+            let logger = self.logger
+            self.tapAwareSessionManagerFactory = { snapshot, audioTap, _ in
+                if snapshot.saveAudioRecording || audioTap != nil {
+                    logger.warning("sessionManagerFactory ignores audioTap; audio recording archive is not supported on this injection path")
+                }
+                return (try await sessionManagerFactory(), nil)
             }
         } else {
             self.tapAwareSessionManagerFactory = { snapshot, audioTap, machTimeProvider in

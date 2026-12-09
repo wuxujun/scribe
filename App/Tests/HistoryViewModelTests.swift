@@ -1030,6 +1030,110 @@ final class HistoryViewModelTests: XCTestCase {
         XCTAssertFalse(vm.hasUnfinishedSessions)
     }
 
+    func testDeletingCompletedAndUnfinishedSessionsRemovesAudioFiles() async throws {
+        let tempBaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HistoryViewModelAudioDelete-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBaseDir) }
+
+        let db = try ScribeDatabase(
+            writer: try ScribeDatabase.makeInMemory(),
+            audioBaseDirectoryURL: tempBaseDir
+        )
+        let store = makeSettingsStore()
+
+        let completed = SessionRecord(
+            id: UUID(),
+            title: "已完成带录音会话",
+            startedAt: Date().addingTimeInterval(-300),
+            endedAt: Date().addingTimeInterval(-200),
+            engine: .whisper
+        )
+        let unfinishedSingle = SessionRecord(
+            id: UUID(),
+            title: "未完成单删会话",
+            startedAt: Date().addingTimeInterval(-150),
+            endedAt: nil,
+            engine: .whisper
+        )
+        let unfinishedBatch = SessionRecord(
+            id: UUID(),
+            title: "未完成批量丢弃会话",
+            startedAt: Date().addingTimeInterval(-60),
+            endedAt: nil,
+            engine: .whisper
+        )
+
+        for session in [completed, unfinishedSingle, unfinishedBatch] {
+            try await db.repository.insertSessionAsync(session)
+            let audioDir = AudioArchiveWriter.sessionDirectoryURL(
+                for: session.id,
+                baseDirectoryURL: tempBaseDir
+            )
+            try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+            let audioFile = audioDir.appendingPathComponent("recording.m4a")
+            try Data("mock-m4a".utf8).write(to: audioFile)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audioFile.path))
+        }
+
+        // 未完成会话需有片段，避免 checkUnfinishedSessions 将其作为空会话清理
+        for id in [unfinishedSingle.id, unfinishedBatch.id] {
+            try await db.repository.saveSegmentAsync(
+                Segment(speaker: .me, start: 0, end: 2, text: "片段", isFinal: true),
+                forSession: id
+            )
+        }
+
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store
+        )
+        defer { vm.stopObserving() }
+
+        await waitUntil { vm.visibleSessions.count == 1 }
+        await vm.checkUnfinishedSessions()
+        XCTAssertEqual(vm.visibleUnfinishedSessions.count, 2)
+
+        // 1. 删除已完成会话（走 deleteSessionAsync）-> 录音目录一并删除
+        vm.requestDeleteSession(completed)
+        await vm.commitPendingDeletionImmediately()
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: AudioArchiveWriter.sessionDirectoryURL(
+                    for: completed.id,
+                    baseDirectoryURL: tempBaseDir
+                ).path
+            ),
+            "删除已完成会话后录音目录应不存在"
+        )
+
+        // 2. 删除单个未完成会话（走 discard(sessionId:)）-> 录音目录一并删除
+        vm.requestDeleteSession(unfinishedSingle)
+        await vm.commitPendingDeletionImmediately()
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: AudioArchiveWriter.sessionDirectoryURL(
+                    for: unfinishedSingle.id,
+                    baseDirectoryURL: tempBaseDir
+                ).path
+            ),
+            "丢弃单个未完成会话后录音目录应不存在"
+        )
+
+        // 3. 批量丢弃剩余未完成会话（走 discard(sessionId:)）-> 录音目录一并删除
+        await vm.discardAllUnfinishedSessions()
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: AudioArchiveWriter.sessionDirectoryURL(
+                    for: unfinishedBatch.id,
+                    baseDirectoryURL: tempBaseDir
+                ).path
+            ),
+            "批量丢弃未完成会话后录音目录应不存在"
+        )
+    }
+
     func testCrashRecoveryExcludesActiveRecordingSession() async throws {
         let db = try ScribeDatabase.inMemory()
         let spy = SpyCrashRecoveryRepository(underlying: db.repository)

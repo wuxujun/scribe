@@ -71,7 +71,12 @@ struct ASRBenchmarkMain {
             } else if arg == "--max-prompt-tokens", i + 1 < args.count {
                 i += 1
                 if let val = Int(args[i]), val >= 0 {
-                    maxPromptTokens = val
+                    if val > WhisperHotwordPromptBuilder.maxAllowedPromptTokens {
+                        print("⚠️ --max-prompt-tokens=\(val) 超过上限 \(WhisperHotwordPromptBuilder.maxAllowedPromptTokens)，将按上限 \(WhisperHotwordPromptBuilder.maxAllowedPromptTokens) 执行")
+                        maxPromptTokens = WhisperHotwordPromptBuilder.maxAllowedPromptTokens
+                    } else {
+                        maxPromptTokens = val
+                    }
                 }
             } else if arg == "--number-normalization" {
                 numberNormalization = true
@@ -241,7 +246,7 @@ struct ASRBenchmarkMain {
           --no-hotwords              关闭热词注入 (默认)
           --hotwords <w1,w2,...>     指定评测热词列表 (逗号分隔，自动开启热词开关)
           --hotwords-file <path>     从文件加载评测热词列表 (按行或逗号分隔，自动开启热词开关)
-          --max-prompt-tokens <n>    Whisper 热词提示的最大 token 数上限 (默认 64)
+          --max-prompt-tokens <n>    Whisper 热词提示的最大 token 数上限 (默认 64，范围 0...\(WhisperHotwordPromptBuilder.maxAllowedPromptTokens))
           --number-normalization     开启数字规范化 (默认开启)
           --no-number-normalization  关闭数字规范化，保持历史去标点口径
           --repeat <n>               每条素材同一引擎重复评测次数 (默认 1，输出均值/最小/最大)

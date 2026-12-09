@@ -150,7 +150,7 @@ public final class UpdaterController {
             return NSLocalizedString("未配置更新源", comment: "")
         }
         if !isUpdaterStarted {
-            return NSLocalizedString("未配置更新源", comment: "")
+            return NSLocalizedString("更新组件启动失败", comment: "")
         }
         return nil
     }

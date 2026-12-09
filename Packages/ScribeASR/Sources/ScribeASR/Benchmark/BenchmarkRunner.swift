@@ -81,7 +81,7 @@ public final class BenchmarkRunner: @unchecked Sendable {
         self.enableHotwords = enableHotwords
         self.hotwords = hotwords
         self.weightedHotwords = weightedHotwords
-        self.maxPromptTokens = max(0, maxPromptTokens)
+        self.maxPromptTokens = min(max(0, maxPromptTokens), WhisperHotwordPromptBuilder.maxAllowedPromptTokens)
         self.numberNormalization = numberNormalization
         self.whisperModelDir = whisperModelDir
         self.repeatCount = max(1, repeatCount)

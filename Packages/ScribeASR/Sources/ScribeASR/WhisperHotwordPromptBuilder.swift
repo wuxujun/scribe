@@ -28,6 +28,12 @@ public struct WeightedHotword: Codable, Sendable, Equatable {
 ///    并在 `maxPromptTokens` 上限内按热词粒度截断；
 /// 3. 检测并拦截 Whisper 因解码提示引发的「复读提示内容」幻觉片段。
 public enum WhisperHotwordPromptBuilder {
+    /// WhisperKit 解码提示（`DecodingOptions.promptTokens`）允许的最大 token 数上限。
+    ///
+    /// 取值依据 WhisperKit `Models.swift`（`Constants.maxTokenContext = Int(448 / 2) = 224`）
+    /// 与 `TextDecoder.swift`（`maxPromptLen = (Constants.maxTokenContext / 2) - 1 = 111`）。
+    public static let maxAllowedPromptTokens: Int = (Constants.maxTokenContext / 2) - 1
+
     /// 构建结果，包含注入 `DecodingOptions.promptTokens` 的 token 列表及实际保留的热词。
     public struct BuildResult: Sendable, Equatable {
         /// 编码后的解码提示 token ID 列表（无有效热词时为 `nil`，与空热词行为完全一致）。
@@ -136,8 +142,7 @@ public enum WhisperHotwordPromptBuilder {
             configHotwords: configHotwords,
             weightedHotwords: weightedHotwords
         )
-        let whisperMaxLimit = (Constants.maxTokenContext / 2) - 1
-        let effectiveLimit = min(max(0, maxPromptTokens), whisperMaxLimit)
+        let effectiveLimit = min(max(0, maxPromptTokens), maxAllowedPromptTokens)
 
         guard !ordered.isEmpty, effectiveLimit > 0, let tokenizer else {
             return BuildResult(

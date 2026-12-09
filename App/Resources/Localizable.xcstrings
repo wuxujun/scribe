@@ -1855,6 +1855,17 @@
         }
       }
     },
+    "更新组件启动失败": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新组件启动失败"
+          }
+        }
+      }
+    },
     "本次录制未能保存到历史": {},
     "转写不受影响；请查看日志或重新开始录制。": {}
   },

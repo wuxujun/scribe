@@ -40,7 +40,7 @@
 | ScribeSession | 43 |
 | ScribeStorage | 90 |
 | ScribeAI | 86 |
-| App(xcodebuild test) | 110(2026-12-08,Agent 自报) |
+| App(xcodebuild test) | 112(2026-12-08,Agent 自报) |
 依赖检查 `python3 .github/scripts/check_testing_deps.py .` 通过。
 
 ### 进行中:第六批(见 agent-prompts.md「第六批任务」)
@@ -93,3 +93,4 @@
 
 - 2026-12-08 B-10(Agent-B,AppleSpeech contextualStrings 实验开关,验证 KI-9):✅ 验收通过(ScribeASR 148 测试);真机对照:开关开/关 4 条素材转写逐字相同,KI-9 结论为 contextualStrings 对 SpeechTranscriber 无效。
 - 2026-12-08 0-4 评测阶段小结写入 Docs/asr-benchmark.md 第 7 节(4 条素材;macOS 26 默认 AppleSpeech、Whisper 默认 base、KI-9 实测无效)。
+- 2026-12-08 第十批小改:F-8(Agent-F)✅ 已验收(App 112 测试);B-11(Agent-B)✅ 已验收(上限 111 取自 WhisperKit 常量;ScribeASR 150 测试)。第十批关闭。
