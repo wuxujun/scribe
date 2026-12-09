@@ -2028,3 +2028,51 @@ WhisperEngineOptions / ASRFactoryOptions 的 maxPromptTokens 目前只做 max(0,
 3. 单测:负数→0、超上限→上限、默认 64 不变。
 验收:swift build、swift test 全过(基线 148)。回复:上限取值依据、改动文件与行号、测试数。
 ```
+
+
+---
+
+## A-6 · Agent-A · CaptureDemo --self-check 结束时栈溢出崩溃(Bus error 138)
+
+```
+你是 Scribe 项目 Agent-A。只改 Packages/ScribeCapture/。先读 AGENTS.md。
+
+现象(2026-12-08 真机 macOS 26.6.2,稳定复现 2/2):
+CaptureDemo --self-check --duration 15 --out-dir /tmp/cap-test --expect-remote 录完后崩溃,退出码 138(Bus error);me.wav / remote.wav 已写出,capture-report.json 未生成。S-1 验收时(11 月)正常。
+崩溃报告 ~/Library/Logs/DiagnosticReports/CaptureDemo-2026-12-08-194711.ips:
+- 触发线程:CaptureDemo.swift:258 capture.setRawSampleTimingHandler(nil) → ScreenCaptureKitCapture.swift:199 OSAllocatedUnfairLock.withLock → _swift_release_dealloc / doDecrementSlow 递归,recursionInfo depth=3348;异常 Data Abort byte write Translation fault,far 紧贴 sp 下方 = 栈溢出。
+- 递归帧中本模块偏移 imageOffset 205768(0x323C8),请用 Debug 构建或 atos 定位是哪个类型的 deinit。
+即:释放旧 handler 闭包时,其捕获对象引发几千层链式释放(典型:节点逐个强持有下一个)。
+
+要做:
+1. 定位递归释放的类型与持有链,说明旧 handler 为何持有它,以及 11 月为何不崩(哪次改动引入)。
+2. 修复:链式结构改为迭代释放(deinit 循环断链)或消除不必要的捕获;不要在锁内释放大对象(先取出旧值,出锁后再释放)。
+3. 回归单测:构造 >= 100000 个样本 / 节点后置 nil 不崩。
+4. 检查 App 正式录制路径是否存在同一结构(长时间录制同样会栈溢出),在回复中给结论。
+
+验收:swift build、swift test(ScribeCapture)全过;负责人重跑上面命令 exit=0 且生成报告。回复:根因(类型、持有链、引入提交)、改动文件与行号、测试数、第 4 点结论。
+```
+
+
+---
+
+## F-9 · Agent-F · 自检 --crash-after 在首个 final 落盘前强杀(7.recover 误报)
+
+```
+你是 Scribe 项目 Agent-F。只改 App/(必要时 Scripts/selfcheck.sh 的注释)。先读 AGENTS.md。
+
+现象(2026-12-08 真机,复现 2/2):Scripts/selfcheck.sh 第 7 步 4 项 fail:recover.unfinishedDetected=0、segmentCount=0、endedAt 空、delete.cascade。
+排查结论(Agent-0):
+- 强杀前会话已入库:单独运行 `Scribe --self-check --work-dir /tmp/sc-crash --duration 20 --save-audio --crash-after 8` 后,库中 sessions=1、segments=0;真实库未被写入。
+- 片段为 0 的原因:say 合成素材约 20 s 无明显停顿,AppleSpeech 只在 19.9 s 输出唯一 final(asr-report:apple.output.finalCount=1,firstFinalLatency=19.922s),8 s 时还没有任何 final。
+- --self-check-recover 走正式 checkUnfinishedSessions,先 cleanupEmptyUnfinishedSessions 删除无片段的未完成会话(正确的产品行为),所以检测到 0 个。
+即:产品逻辑正确,是自检时序设计问题(S-3 时素材 / 引擎行为不同才碰巧通过)。
+
+要做:
+1. --crash-after N 语义改为:录制至少 N 秒,且等到至少 1 条 final 已落盘(查询隔离库 segments 数 >= 1)再强杀;等待上限 = N + 30 s,超时仍无 final 时不强杀,报告记 fail「强杀前无 final 片段,无法验证恢复」并正常退出(不要伪装 pass)。
+2. 报告新增记录:强杀时刻(秒)与当时已落盘片段数。
+3. 不得改 cleanupEmptyUnfinishedSessions 及恢复逻辑本身。
+4. 单测:注入 sleeper / 片段计数,覆盖「N 秒内已有 final」「N 秒后才有 final」「超时无 final」三种。
+
+验收:xcodebuild Debug build 与 test 通过(基线 112);负责人重跑 Scripts/selfcheck.sh,第 7 步 pass。回复:改动文件与行号、测试数。
+```

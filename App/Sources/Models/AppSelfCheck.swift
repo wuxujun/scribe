@@ -63,7 +63,7 @@ public struct AppSelfCheckConfiguration: Sendable, Equatable {
     public var expectedText: String?
     /// 是否在报告的顶层 `transcript` 字段中写入转写文本（`--include-transcript`，默认 `false`）。
     public var includeTranscript: Bool
-    /// 模拟强杀的录制秒数（`--crash-after <秒>`，录制 N 秒后调用 `kill(getpid(), SIGKILL)`）。
+    /// 模拟强杀的最小录制秒数（`--crash-after <秒>`，录制至少 N 秒且隔离库至少落盘 1 条 final 片段后调用 `kill(getpid(), SIGKILL)`；等待上限 N + 30 秒）。
     public var crashAfterSeconds: TimeInterval?
 
     public init(
@@ -1109,6 +1109,60 @@ public enum AppSelfCheckEvaluator {
         return items
     }
 
+    /// 10. 评估 `--crash-after` 强杀触发条件：录制至少 N 秒，且在 N + 30 秒上限内检测到至少 1 条已落盘 final 片段。
+    public static func evaluateCrashTrigger(
+        triggered: Bool,
+        crashAtSec: Double,
+        persistedSegmentCount: Int,
+        minWaitSec: Double,
+        maxWaitSec: Double
+    ) -> SelfCheckItem {
+        let roundedCrashAt = roundMillis(crashAtSec)
+        let roundedMin = roundMillis(minWaitSec)
+        let roundedMax = roundMillis(maxWaitSec)
+
+        let value: SelfCheckJSONValue = .object([
+            "triggered": .bool(triggered),
+            "crashAtSec": .double(roundedCrashAt),
+            "persistedSegmentCount": .int(persistedSegmentCount),
+            "minWaitSec": .double(roundedMin),
+            "maxWaitSec": .double(roundedMax)
+        ])
+        let threshold: SelfCheckJSONValue = .object([
+            "minWaitSec": .double(roundedMin),
+            "maxWaitSec": .double(roundedMax),
+            "minPersistedSegments": .int(1)
+        ])
+
+        if triggered {
+            return SelfCheckItem(
+                id: "crash.trigger",
+                status: .pass,
+                value: value,
+                threshold: threshold,
+                detail: String(
+                    format: "录制 %.3fs 后触发强杀（>= %.1fs 且已落盘 final 片段数=%d >= 1）",
+                    roundedCrashAt,
+                    roundedMin,
+                    persistedSegmentCount
+                )
+            )
+        } else {
+            return SelfCheckItem(
+                id: "crash.trigger",
+                status: .fail,
+                value: value,
+                threshold: threshold,
+                detail: String(
+                    format: "强杀前无 final 片段,无法验证恢复 (等待 %.3fs / 上限 %.1fs 后已落盘片段数=%d)",
+                    roundedCrashAt,
+                    roundedMax,
+                    persistedSegmentCount
+                )
+            )
+        }
+    }
+
     private static func roundMillis(_ v: Double) -> Double {
         (v * 1000.0).rounded() / 1000.0
     }
@@ -1232,11 +1286,20 @@ public final class AppSelfCheckIsolatedContext {
 public final class AppSelfCheckRunner {
     public typealias SleepFunction = @Sendable (TimeInterval) async -> Void
     public typealias CrashHandler = @Sendable () -> Void
+    public typealias NowProvider = @Sendable () -> Date
+    public typealias PersistedSegmentCountProvider = @Sendable (UUID) async -> Int
+
+    /// `--crash-after N` 在 N 秒之后继续等待至少 1 条 final 落盘的额外超时上限（秒）。
+    public static let crashAfterExtraWaitSeconds: TimeInterval = 30.0
+    /// 等待 final 落盘期间的轮询间隔（秒）。
+    public static let crashAfterPollIntervalSeconds: TimeInterval = 0.5
 
     public let configuration: AppSelfCheckConfiguration
     public let context: AppSelfCheckIsolatedContext
     private let sleeper: SleepFunction
     private let crashHandler: CrashHandler
+    private let nowProvider: NowProvider
+    private let persistedSegmentCountProvider: PersistedSegmentCountProvider?
     private let logger = Logger(subsystem: "com.scribe.app", category: "AppSelfCheckRunner")
 
     public init(
@@ -1248,12 +1311,16 @@ public final class AppSelfCheckRunner {
         },
         crashHandler: @escaping CrashHandler = {
             kill(getpid(), SIGKILL)
-        }
+        },
+        nowProvider: @escaping NowProvider = { Date() },
+        persistedSegmentCountProvider: PersistedSegmentCountProvider? = nil
     ) {
         self.configuration = configuration
         self.context = context
         self.sleeper = sleeper
         self.crashHandler = crashHandler
+        self.nowProvider = nowProvider
+        self.persistedSegmentCountProvider = persistedSegmentCountProvider
     }
 
     /// 执行自检（根据 `configuration.mode` 分派第一阶段录制或第二阶段崩溃恢复），并将报告写入 `<work-dir>/app-report.json`。
@@ -1358,22 +1425,75 @@ public final class AppSelfCheckRunner {
             )
         }
 
-        // 4. 若设置了 --crash-after N，录制 N 秒后冲刷当前已产出片段并立即 SIGKILL 自身（不走任何 stop/end 清理）
+        // 4. 若设置了 --crash-after N，录制至少 N 秒且等到至少 1 条 final 片段已落盘（上限 N + 30s）后再强杀
         if let crashAfter = configuration.crashAfterSeconds {
-            logger.info("Self-check recording will simulate SIGKILL after \(crashAfter, privacy: .public)s")
+            let maxWaitSec = crashAfter + Self.crashAfterExtraWaitSeconds
+            let waitStart = nowProvider()
+            logger.info(
+                "Self-check recording will wait at least \(crashAfter, privacy: .public)s (max \(maxWaitSec, privacy: .public)s) until >= 1 final segment is persisted before SIGKILL"
+            )
+
             await sleeper(crashAfter)
-            // 确保强杀前已排入 AppModel 落盘队列的 record 操作执行完毕并冲刷入 WAL，模拟运行中强杀
             await model.waitForPendingPersistence()
             await context.sessionRecorder.flush()
-            crashHandler()
-            // 若在单元测试中注入了非退出的替身 crashHandler，则直接返回当前快照报告
-            let elapsed = Date().timeIntervalSince(startedAtDate)
-            return AppSelfCheckReport(
-                startedAt: startedAtString,
-                durationSec: elapsed,
-                checks: checks,
-                transcript: nil
-            )
+            var persistedCount = await queryPersistedFinalCount(forSession: sessionID)
+
+            while persistedCount < 1 {
+                let elapsedSinceWaitStart = nowProvider().timeIntervalSince(waitStart)
+                if elapsedSinceWaitStart >= maxWaitSec {
+                    break
+                }
+                let remaining = maxWaitSec - elapsedSinceWaitStart
+                let pollStep = min(Self.crashAfterPollIntervalSeconds, remaining)
+                await sleeper(pollStep)
+                await model.waitForPendingPersistence()
+                await context.sessionRecorder.flush()
+                persistedCount = await queryPersistedFinalCount(forSession: sessionID)
+            }
+
+            let crashAtSec = nowProvider().timeIntervalSince(waitStart)
+            if persistedCount >= 1 {
+                logger.info(
+                    "Self-check triggering SIGKILL at \(crashAtSec, privacy: .public)s with persistedFinalSegments=\(persistedCount, privacy: .public)"
+                )
+                checks.append(AppSelfCheckEvaluator.evaluateCrashTrigger(
+                    triggered: true,
+                    crashAtSec: crashAtSec,
+                    persistedSegmentCount: persistedCount,
+                    minWaitSec: crashAfter,
+                    maxWaitSec: maxWaitSec
+                ))
+                let report = AppSelfCheckReport(
+                    startedAt: startedAtString,
+                    durationSec: max(crashAtSec, Date().timeIntervalSince(startedAtDate)),
+                    checks: checks,
+                    transcript: nil
+                )
+                // SIGKILL 会立即终止进程，先将第一阶段报告落盘以便第二阶段 --self-check-recover 读取强杀时刻与片段数
+                try? report.write(to: configuration.reportFileURL)
+                crashHandler()
+                // 若在单元测试中注入了非退出的替身 crashHandler，则直接返回当前快照报告
+                return report
+            } else {
+                logger.error(
+                    "Self-check --crash-after timed out after \(crashAtSec, privacy: .public)s (limit \(maxWaitSec, privacy: .public)s) with 0 persisted final segments; skipping SIGKILL"
+                )
+                checks.append(AppSelfCheckEvaluator.evaluateCrashTrigger(
+                    triggered: false,
+                    crashAtSec: crashAtSec,
+                    persistedSegmentCount: persistedCount,
+                    minWaitSec: crashAfter,
+                    maxWaitSec: maxWaitSec
+                ))
+                await model.stop()
+                await model.waitForPendingPersistence()
+                return AppSelfCheckReport(
+                    startedAt: startedAtString,
+                    durationSec: max(crashAtSec, Date().timeIntervalSince(startedAtDate)),
+                    checks: checks,
+                    transcript: nil
+                )
+            }
         }
 
         // 5. 录制 duration 秒
@@ -1586,7 +1706,7 @@ public final class AppSelfCheckRunner {
             cascadeAudioExistsAfter = FileManager.default.fileExists(atPath: sessionAudioDir.path)
         }
 
-        let checks = AppSelfCheckEvaluator.evaluateRecoveryChecks(
+        var checks = AppSelfCheckEvaluator.evaluateRecoveryChecks(
             unfinishedCount: unfinishedCount,
             segmentCount: segmentCount,
             recoveredSession: recoveredSession,
@@ -1595,6 +1715,9 @@ public final class AppSelfCheckRunner {
             cascadeSessionDeletedFromDB: cascadeDeletedFromDB,
             cascadeAudioDirectoryExistsAfterDelete: cascadeAudioExistsAfter
         )
+        if let phase1CrashItem = loadPhase1CrashTriggerItem() {
+            checks.insert(phase1CrashItem, at: 0)
+        }
 
         let totalElapsed = Date().timeIntervalSince(startedAtDate)
         return AppSelfCheckReport(
@@ -1603,6 +1726,22 @@ public final class AppSelfCheckRunner {
             checks: checks,
             transcript: transcriptPayload
         )
+    }
+
+    private func queryPersistedFinalCount(forSession sessionID: UUID) async -> Int {
+        if let provider = persistedSegmentCountProvider {
+            return await provider(sessionID)
+        }
+        let segments = (try? await context.database.repository.fetchSegmentsAsync(forSession: sessionID)) ?? []
+        return segments.filter(\.isFinal).count
+    }
+
+    private func loadPhase1CrashTriggerItem() -> SelfCheckItem? {
+        guard let data = try? Data(contentsOf: configuration.reportFileURL),
+              let priorReport = try? JSONDecoder().decode(AppSelfCheckReport.self, from: data) else {
+            return nil
+        }
+        return priorReport.checks.first { $0.id == "crash.trigger" }
     }
 }
 

@@ -167,7 +167,11 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let paused = OSAllocatedUnfairLock(initialState: false)
     private let nativeFormatsLock = OSAllocatedUnfairLock(initialState: NativeFormats())
-    private let rawSampleTimingHandlerLock = OSAllocatedUnfairLock<RawSampleTimingHandler?>(initialState: nil)
+    private struct RawSampleTimingHandlerBox: Sendable {
+        var handler: RawSampleTimingHandler?
+    }
+
+    private let rawSampleTimingHandlerLock = OSAllocatedUnfairLock(initialState: RawSampleTimingHandlerBox())
     private let normalizerResetFlags = OSAllocatedUnfairLock(initialState: (remote: false, mic: false))
     private let droppedEventsCount = OSAllocatedUnfairLock(initialState: 0)
     private let meter = LevelMeter()
@@ -196,7 +200,13 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     /// - Note: `callbackWallClock` 在 `SCStreamOutput.stream(_:didOutputSampleBuffer:of:)` 回调线程内（早于 `feedRawSample` 转发到 `AsyncStream` 之前）
     ///   通过 `mach_absolute_time()` 记录；诊断回调为 `nil` 时仅多一次 `mach_absolute_time()` 调用，开销可忽略。
     public func setRawSampleTimingHandler(_ handler: RawSampleTimingHandler?) {
-        rawSampleTimingHandlerLock.withLock { $0 = handler }
+        // 先在锁内交换出旧 handler，出锁后再释放，避免在持有 unfair lock 期间触发外部捕获对象的析构。
+        let previous = rawSampleTimingHandlerLock.withLock { box in
+            let old = box.handler
+            box.handler = handler
+            return old
+        }
+        _ = previous
     }
 
     /// 内置常见会议软件预设（任务 A-4）。
@@ -785,7 +795,7 @@ extension ScreenCaptureKitCapture: SCStreamOutput {
     /// 仅当 `--self-check` 设置了只读诊断回调时上报 `(PTS, callbackWallClock)`，随后只做包装与 `yield`。
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         let callbackWallClock = mach_absolute_time()
-        if let rawHandler = rawSampleTimingHandlerLock.withLock({ $0 }) {
+        if let rawHandler = rawSampleTimingHandlerLock.withLock({ $0.handler }) {
             Self.emitRawTimingSample(
                 sampleBuffer,
                 of: type,
@@ -803,7 +813,7 @@ extension ScreenCaptureKitCapture: SCStreamOutput {
         callbackWallClock: UInt64 = mach_absolute_time(),
         reportTiming: Bool = true
     ) {
-        if reportTiming, let rawHandler = rawSampleTimingHandlerLock.withLock({ $0 }) {
+        if reportTiming, let rawHandler = rawSampleTimingHandlerLock.withLock({ $0.handler }) {
             Self.emitRawTimingSample(
                 sampleBuffer,
                 of: type,

@@ -7,7 +7,7 @@
 #   4. 采集: CaptureDemo --self-check (期间后台 afplay 播放素材)
 #   5. 转写: ASRDemo --self-check 素材 --reference 文本 --engine both
 #   6. App: Scribe --self-check --save-audio --expected-text (期间 afplay 播放素材)
-#   7. 强杀恢复: Scribe --self-check --crash-after 8, 确认进程已被杀, 再 --self-check-recover
+#   7. 强杀恢复: Scribe --self-check --crash-after 8 (至少 8s 且 >= 1 条 final 落盘后再强杀, 上限 38s), 确认进程已被杀, 再 --self-check-recover
 #   8. 可选 --speaker-test: 不戴耳机外放素材, 记录 crosstalk.droppedCount 与 me 侧 final (供 T-16 参考)
 #   9. 汇总: SelfCheck/<时间戳>/ 下保存各报告与 summary.json 与 summary.txt, 终端只打印汇总表; 有 fail 退出码为 1
 # 约束:
@@ -547,7 +547,7 @@ else
 fi
 
 # ==============================================================================
-# 7. 强杀恢复: Scribe --self-check --crash-after 8, 确认进程被杀, 再 --self-check-recover
+# 7. 强杀恢复: Scribe --self-check --crash-after 8 (至少 8s 且 >= 1 条 final 落盘后再强杀, 上限 38s), 确认进程被杀, 再 --self-check-recover
 # ==============================================================================
 RECOVER_LOG="${LOG_DIR}/07-recover.log"
 : > "${RECOVER_LOG}"

@@ -662,4 +662,220 @@ final class AppSelfCheckTests: XCTestCase {
         )
         XCTAssertEqual(unanchoredFailedItem.status, SelfCheckStatus.fail)
     }
+
+    // MARK: - 8. --crash-after N 语义测试（N 秒内已有 final / N 秒后才有 final / 超时无 final）
+
+    private func makeCrashTimingTestContext(workDir: URL, originTicks: UInt64 = 4_000_000_000) throws -> AppSelfCheckIsolatedContext {
+        try AppSelfCheckIsolatedContext(
+            workDirectoryURL: workDir,
+            permissionChecker: MockPermissionChecker(screenRecording: .granted, microphone: .granted),
+            tapAwareSessionManagerFactory: { _, audioTap, _ in
+                let capture = MockCaptureService(script: [
+                    .remote(.silence(frames: 4800, hostTime: originTicks)),
+                    .mic(.silence(frames: 4800, hostTime: originTicks))
+                ])
+                let me = MockTranscriber(
+                    config: ASRConfig(engine: .whisper, speaker: .me),
+                    script: []
+                )
+                let remote = MockTranscriber(
+                    config: ASRConfig(engine: .whisper, speaker: .remote),
+                    script: []
+                )
+                let manager = SessionManager(
+                    captureService: capture,
+                    meTranscriber: me,
+                    remoteTranscriber: remote,
+                    machTimeProvider: { originTicks },
+                    audioTap: audioTap
+                )
+                return (manager, nil)
+            }
+        )
+    }
+
+    func testCrashAfterWhenFinalPersistedWithinMinWait() async throws {
+        let workDir = self.tempWorkDir!
+        let context = try makeCrashTimingTestContext(workDir: workDir)
+        defer { context.shutdown() }
+
+        let clock = FakeCrashClock()
+        var didTriggerCrash = false
+
+        let config = AppSelfCheckConfiguration(
+            mode: .record,
+            workDirectoryURL: workDir,
+            durationSeconds: 20.0,
+            saveAudio: false,
+            crashAfterSeconds: 8.0
+        )
+
+        let runner = AppSelfCheckRunner(
+            configuration: config,
+            context: context,
+            sleeper: { seconds in
+                clock.advance(by: seconds)
+            },
+            crashHandler: {
+                didTriggerCrash = true
+            },
+            nowProvider: {
+                clock.now
+            },
+            persistedSegmentCountProvider: { _ in
+                // 模拟第 3 秒时已有 2 条 final 落盘（早于 N=8s）
+                clock.elapsed >= 3.0 ? 2 : 0
+            }
+        )
+
+        let report = try await runner.run()
+        XCTAssertTrue(didTriggerCrash, "N 秒内已有 final 落盘时应在满 N 秒后触发强杀")
+        XCTAssertFalse(report.hasFailures)
+        XCTAssertEqual(report.exitCode, 0)
+        XCTAssertEqual(clock.recordedSleeps, [8.0], "应先睡满 N=8s 再检查并强杀，不提前强杀")
+
+        let byID = Dictionary(uniqueKeysWithValues: report.checks.map { ($0.id, $0) })
+        let crashItem = try XCTUnwrap(byID["crash.trigger"])
+        XCTAssertEqual(crashItem.status, .pass)
+        let crashObj = try XCTUnwrap(crashItem.value.objectValue)
+        XCTAssertEqual(crashObj["crashAtSec"]?.doubleValue ?? -1, 8.0, accuracy: 0.001)
+        XCTAssertEqual(crashObj["persistedSegmentCount"]?.intValue, 2)
+    }
+
+    func testCrashAfterWaitsUntilFinalPersistedAfterMinWait() async throws {
+        let workDir = self.tempWorkDir!
+        let context = try makeCrashTimingTestContext(workDir: workDir)
+        defer { context.shutdown() }
+
+        let clock = FakeCrashClock()
+        var didTriggerCrash = false
+
+        let config = AppSelfCheckConfiguration(
+            mode: .record,
+            workDirectoryURL: workDir,
+            durationSeconds: 20.0,
+            saveAudio: false,
+            crashAfterSeconds: 8.0
+        )
+
+        let runner = AppSelfCheckRunner(
+            configuration: config,
+            context: context,
+            sleeper: { seconds in
+                clock.advance(by: seconds)
+            },
+            crashHandler: {
+                didTriggerCrash = true
+            },
+            nowProvider: {
+                clock.now
+            },
+            persistedSegmentCountProvider: { _ in
+                // 模拟 AppleSpeech 长句到 19.9s 才输出并落盘第 1 条 final
+                clock.elapsed >= 19.9 ? 1 : 0
+            }
+        )
+
+        let report = try await runner.run()
+        XCTAssertTrue(didTriggerCrash, "N 秒后且上限 (N+30s) 内等到 final 落盘时应触发强杀")
+        XCTAssertFalse(report.hasFailures)
+        XCTAssertEqual(report.exitCode, 0)
+        XCTAssertEqual(clock.recordedSleeps.first, 8.0)
+        XCTAssertGreaterThan(clock.recordedSleeps.count, 1, "8s 时无 final，应继续轮询等待")
+
+        let byID = Dictionary(uniqueKeysWithValues: report.checks.map { ($0.id, $0) })
+        let crashItem = try XCTUnwrap(byID["crash.trigger"])
+        XCTAssertEqual(crashItem.status, .pass)
+        let crashObj = try XCTUnwrap(crashItem.value.objectValue)
+        XCTAssertEqual(crashObj["crashAtSec"]?.doubleValue ?? -1, 20.0, accuracy: 0.001)
+        XCTAssertEqual(crashObj["persistedSegmentCount"]?.intValue, 1)
+    }
+
+    func testCrashAfterTimeoutWithoutFinalMarksFailAndDoesNotCrash() async throws {
+        let workDir = self.tempWorkDir!
+        let context = try makeCrashTimingTestContext(workDir: workDir)
+        defer { context.shutdown() }
+
+        let clock = FakeCrashClock()
+        var didTriggerCrash = false
+
+        let config = AppSelfCheckConfiguration(
+            mode: .record,
+            workDirectoryURL: workDir,
+            durationSeconds: 20.0,
+            saveAudio: false,
+            crashAfterSeconds: 8.0
+        )
+
+        let runner = AppSelfCheckRunner(
+            configuration: config,
+            context: context,
+            sleeper: { seconds in
+                clock.advance(by: seconds)
+            },
+            crashHandler: {
+                didTriggerCrash = true
+            },
+            nowProvider: {
+                clock.now
+            },
+            persistedSegmentCountProvider: { _ in
+                // 模拟全程无 final 落盘
+                0
+            }
+        )
+
+        let report = try await runner.run()
+        XCTAssertFalse(didTriggerCrash, "等待 N+30s 超时仍无 final 时不得调用 crashHandler 强杀")
+        XCTAssertTrue(report.hasFailures, "超时无 final 必须记 fail，不得伪装 pass")
+        XCTAssertEqual(report.exitCode, 1)
+        XCTAssertEqual(clock.elapsed, 38.0, accuracy: 0.001)
+
+        let byID = Dictionary(uniqueKeysWithValues: report.checks.map { ($0.id, $0) })
+        let crashItem = try XCTUnwrap(byID["crash.trigger"])
+        XCTAssertEqual(crashItem.status, .fail)
+        let crashObj = try XCTUnwrap(crashItem.value.objectValue)
+        XCTAssertEqual(crashObj["crashAtSec"]?.doubleValue ?? -1, 38.0, accuracy: 0.001)
+        XCTAssertEqual(crashObj["persistedSegmentCount"]?.intValue, 0)
+        XCTAssertTrue(
+            crashItem.detail.contains("强杀前无 final 片段,无法验证恢复"),
+            "fail detail 应包含明确原因，实际: \(crashItem.detail)"
+        )
+    }
+}
+
+private final class FakeCrashClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private let startDate = Date(timeIntervalSince1970: 1_700_000_000)
+    private var currentDate: Date
+    private var sleeps: [TimeInterval] = []
+
+    init() {
+        self.currentDate = startDate
+    }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentDate
+    }
+
+    var elapsed: TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentDate.timeIntervalSince(startDate)
+    }
+
+    var recordedSleeps: [TimeInterval] {
+        lock.lock()
+        defer { lock.unlock() }
+        return sleeps
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        sleeps.append(seconds)
+        currentDate = currentDate.addingTimeInterval(seconds)
+    }
 }

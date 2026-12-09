@@ -40,7 +40,7 @@
 | ScribeSession | 43 |
 | ScribeStorage | 90 |
 | ScribeAI | 86 |
-| App(xcodebuild test) | 112(2026-12-08,Agent 自报) |
+| App(xcodebuild test) | 115(2026-12-08,Agent 自报) |
 依赖检查 `python3 .github/scripts/check_testing_deps.py .` 通过。
 
 ### 进行中:第六批(见 agent-prompts.md「第六批任务」)
@@ -96,3 +96,4 @@
 - 2026-12-08 第十批小改:F-8(Agent-F)✅ 已验收(App 112 测试);B-11(Agent-B)✅ 已验收(上限 111 取自 WhisperKit 常量;ScribeASR 150 测试)。第十批关闭。
 - 2026-12-08 m1-manual-test.md 第二版:47 项拆为 A 人工必测 33 项 / B 自检已覆盖 14 项(ID 不变);准备节签名说明按是否有 Signing.local.xcconfig 区分(KI-3)。
 - 2026-12-08 known-issues:KI-3 改为已修复(本机固定签名,ad-hoc 为无本地配置时的预期行为),补 KI-4(Hardened Runtime 麦克风 entitlement,已修复)。
+- 2026-12-08 自检 SelfCheck/20261208-194552:29 pass / 5 fail。A-6(Agent-A)✅ 已验收(实机不再崩溃,报告生成;ScribeCapture 54 测试);7.recover 失败已查明为自检时序问题(8 s 时 Apple 尚无 final,空会话被正常清理;真实库未受影响),F-9(Agent-F)✅ 已验收。2026-12-08 21:01 重跑 Scripts/selfcheck.sh 全绿:50 pass / 0 fail / 3 skip(热词命中 2 项、外放串音按默认跳过)。

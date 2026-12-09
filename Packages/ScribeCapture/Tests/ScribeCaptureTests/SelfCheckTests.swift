@@ -579,4 +579,37 @@ final class SelfCheckTests: XCTestCase {
         XCTAssertEqual(tracker.records.count, 1)
         XCTAssertEqual(tracker.records[0].firstAnyBufferRecoveryMs ?? 0, 65.0, accuracy: 0.2)
     }
+
+    func testRawSampleTimingHandlerDoesNotOverflowStackAfter100kSamples() async throws {
+        let capture = ScreenCaptureKitCapture(
+            permissions: ScreenCaptureKitCaptureTests.FakePermissions(screen: .granted, mic: .granted),
+            deviceMonitor: MockDeviceMonitor(),
+            applicationProvider: MockShareableApplicationProvider(),
+            appLifecycleMonitor: MockAppLifecycleMonitor(),
+            streamFactory: { _, _ in MockSCStream() }
+        )
+
+        let countLock = OSAllocatedUnfairLock(initialState: 0)
+        capture.setRawSampleTimingHandler { _, _ in
+            countLock.withLock { $0 += 1 }
+        }
+
+        try await capture.start(filter: .allSystemAudio)
+
+        let sampleBuffer = try make48kFloatSampleBuffer(frameCount: 480, hostTime: 12_000_000_000)
+        let totalSamples = 100_000
+        for i in 0..<totalSamples {
+            capture.feedRawSample(
+                sampleBuffer,
+                of: i.isMultiple(of: 2) ? .microphone : .audio,
+                callbackWallClock: 12_000_000_000 &+ UInt64(i)
+            )
+        }
+
+        // 置 nil 释放旧 handler：修复前此处会因 withLock({ $0 }) 产生 10 万层 reabstraction thunk 链导致栈溢出
+        capture.setRawSampleTimingHandler(nil)
+        await capture.stop()
+
+        XCTAssertEqual(countLock.withLock { $0 }, totalSamples)
+    }
 }
