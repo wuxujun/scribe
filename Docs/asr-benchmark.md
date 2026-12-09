@@ -194,7 +194,7 @@ swift run ASRBenchmark --engine apple
 ### 7.1 环境与口径
 - 机器:负责人 MacBook,macOS 26;喂入模式 accelerated;数字规范化开启(B-6);热词关闭(7.4 除外)。
 - Whisper 模型从本地缓存加载(B-7);默认温度回退,每条 `--repeat 3` 取均值;AppleSpeech 结果确定,3 次相同。
-- 报告:`Benchmarks/results/benchmark_report_2026-12-09T01-44-36Z.json`(三引擎)、`…02-58-58Z.json` / `…02-59-01Z.json`(KI-9 对照)。
+- 报告:`Benchmarks/results/benchmark_report_2026-12-09T01-44-36Z.json`(三引擎)、`…02-58-58Z.json` / `…02-59-01Z.json`(KI-9 对照)。报告与参考文本按 .gitignore 约定只保存在负责人本机,不入库。
 - 参考文本由 Agent-0 依转写整理、负责人听音确认存疑处;音频不入库。
 
 ### 7.2 结果(CER,Whisper 为 3 次均值,括号为 min–max)
