@@ -204,7 +204,7 @@ public struct ASRSelfCheckConfiguration: Sendable {
     public var referenceTextOverride: String?
     /// 目标引擎（`apple` | `whisper` | `both`，默认 `both`）。
     public var engineSelection: ASRSelfCheckEngineSelection
-    /// Whisper 模型名（默认 `"openai_whisper-tiny"`）。
+    /// Whisper 模型名（默认 `WhisperEngine.defaultModelName`）。
     public var modelName: String?
     /// 本地已有 CoreML Whisper 模型目录（可选）。
     public var modelFolder: String?
@@ -226,7 +226,7 @@ public struct ASRSelfCheckConfiguration: Sendable {
         referencePath: String? = nil,
         referenceTextOverride: String? = nil,
         engineSelection: ASRSelfCheckEngineSelection = .both,
-        modelName: String? = "openai_whisper-tiny",
+        modelName: String? = WhisperEngine.defaultModelName,
         modelFolder: String? = nil,
         hotwords: [String] = [],
         reportPath: String? = nil,
@@ -1088,7 +1088,7 @@ public final class ASRSelfCheckRunner: @unchecked Sendable {
         )
 
         var factoryOptions = factoryOptionsTemplate
-        factoryOptions.modelName = configuration.modelName ?? factoryOptionsTemplate.modelName ?? "openai_whisper-tiny"
+        factoryOptions.modelName = configuration.modelName ?? factoryOptionsTemplate.modelName ?? WhisperEngine.defaultModelName
         factoryOptions.modelFolder = configuration.modelFolder ?? factoryOptionsTemplate.modelFolder
         factoryOptions.allowFallback = false
         factoryOptions.useDefaultEngine = false

@@ -680,5 +680,67 @@ final class AppleSpeechTranscriberTests: XCTestCase {
         print(String(format: "[Perf] 16k Float32->Int16 + AnalyzerTimeline: %.0f buffers/sec, RTF=%.6f (%.3fs for %.0fs audio)", buffersPerSec, rtf, elapsed, audioSeconds))
         XCTAssertLessThan(rtf, 0.1, "单路音频转换与时间轴计算 RTF 应远小于 0.1")
     }
+
+    func testExperimentalContextualStringsDefaultOffAndSupportsHotwordsRemainsFalse() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        XCTAssertFalse(AppleSpeechTranscriber.supportsHotwords)
+        XCTAssertFalse(ASRFactoryOptions().appleExperimentalContextualStrings)
+        XCTAssertFalse(DefaultAppleSpeechRunner().experimentalContextualStrings)
+
+        let config = ASRConfig(
+            locale: Locale(identifier: "zh-CN"),
+            hotwords: ["提示词", "Suno"],
+            engine: .appleSpeech,
+            speaker: .remote
+        )
+        let transcriber = AppleSpeechTranscriber(config: config, runner: MockAppleSpeechRunner())
+        XCTAssertFalse(transcriber.experimentalContextualStrings)
+    }
+
+    func testBuildContextualStringsSortingDeduplicationEmptyRemovalAndTruncation() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        // 1. 去空、去空白、大小写不敏感去重与按权重降序排序
+        let rawHotwords = ["", "   ", "\n\t", "Suno", "suno", "  提示词  ", "人声提取"]
+        let weighted = [
+            WeightedHotword(word: "元标签", weight: 2.5),
+            WeightedHotword(word: "suno", weight: 3.0),
+            WeightedHotword(word: "Udio", weight: 2.5),
+            WeightedHotword(word: "   ", weight: 9.0)
+        ]
+
+        let resolved = AppleSpeechTranscriber.buildContextualStrings(
+            hotwords: rawHotwords,
+            weightedHotwords: weighted
+        )
+        // suno(3.0) > 元标签(2.5) > Udio(2.5) > 提示词(1.0) > 人声提取(1.0)
+        XCTAssertEqual(resolved, ["suno", "元标签", "Udio", "提示词", "人声提取"])
+
+        // 2. 超过 100 条时按排序截断至上限 100 条
+        var manyHotwords: [String] = []
+        for idx in 1...120 {
+            manyHotwords.append("词条\(idx)")
+        }
+        let highWeight = [WeightedHotword(word: "高优热词", weight: 5.0)]
+        let truncated = AppleSpeechTranscriber.buildContextualStrings(
+            hotwords: manyHotwords,
+            weightedHotwords: highWeight
+        )
+        XCTAssertEqual(truncated.count, 100)
+        XCTAssertEqual(truncated.first, "高优热词")
+        XCTAssertEqual(truncated.last, "词条99")
+        XCTAssertFalse(truncated.contains("词条100"))
+
+        // 3. maxCount <= 0 返回空
+        XCTAssertEqual(
+            AppleSpeechTranscriber.buildContextualStrings(hotwords: ["Suno"], maxCount: 0),
+            []
+        )
+    }
 }
 #endif

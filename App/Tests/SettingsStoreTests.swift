@@ -576,6 +576,44 @@ final class SettingsStoreTests: XCTestCase {
         )
     }
 
+    func testWhisperDefaultModelCopyIncludesDefaultModelNameAndPreservesTiny() async throws {
+        let prompt = TranscriptionSettingsTab.defaultWhisperModelPrompt
+        let menuTitle = TranscriptionSettingsTab.defaultWhisperModelMenuTitle
+        XCTAssertTrue(prompt.contains(WhisperEngine.defaultModelName))
+        XCTAssertTrue(menuTitle.contains(WhisperEngine.defaultModelName))
+
+        let db = try ScribeDatabase.inMemory()
+        let keychain = InMemoryKeychainStore()
+        let defaults = makeIsolatedUserDefaults()
+        let store = SettingsStore(
+            repository: db.repository,
+            keychain: keychain,
+            microphoneProvider: MockMicrophoneDeviceProvider(devices: []),
+            runningApplicationProvider: MockRunningApplicationProvider(),
+            userDefaults: defaults,
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        XCTAssertEqual(store.whisperModelName, "")
+        XCTAssertNil(store.makeSessionConfiguration().whisperModelName)
+
+        store.whisperModelName = "openai_whisper-tiny"
+        await store.flushPendingWrites()
+
+        let reloaded = SettingsStore(
+            repository: db.repository,
+            keychain: keychain,
+            microphoneProvider: MockMicrophoneDeviceProvider(devices: []),
+            runningApplicationProvider: MockRunningApplicationProvider(),
+            userDefaults: defaults,
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        await reloaded.reload()
+        XCTAssertEqual(reloaded.whisperModelName, "openai_whisper-tiny")
+        XCTAssertEqual(reloaded.makeSessionConfiguration().whisperModelName, "openai_whisper-tiny")
+    }
+
     // MARK: - 辅助方法
 
     private func makeIsolatedUserDefaults() -> UserDefaults {

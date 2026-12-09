@@ -74,9 +74,28 @@ public final class WhisperKitBackend: WhisperTranscribing, @unchecked Sendable {
 ///    - 静音时：整窗不调用模型，无 final 输出；
 ///    - **C-2 校准建议**：C-2 的 `silenceTimeout` 判定单路沉默时，建议设置为不低于 5.0 秒（推荐 5.0 ~ 5.5 秒），以避免连续说话时在 4.0 秒滑动窗口推理结果返回前被误判为沉默。
 public final class WhisperEngine: Transcriber, @unchecked Sendable {
+    /// 模型加载配置解析结果（决定传给 WhisperKit 的 model 名称或本地 modelFolder）。
+    public struct ResolvedModelConfiguration: Sendable, Equatable {
+        /// 需从远端解析下载的模型名（若已命中本地缓存或显式指定 `modelFolder`，则为 `nil`）。
+        public let modelName: String?
+        /// 本地已有 CoreML 模型目录路径（命中本地缓存或显式指定时非 `nil`）。
+        public let modelFolder: String?
+
+        public init(modelName: String?, modelFolder: String?) {
+            self.modelName = modelName
+            self.modelFolder = modelFolder
+        }
+    }
+
+    /// 未显式指定模型名时使用的默认 Whisper 模型名称。
+    public static let defaultModelName = "openai_whisper-base"
+
+    /// 后端创建闭包类型（主要用于单元测试注入初始化失败或验证解析后的模型参数）。
+    public typealias BackendFactory = @Sendable (_ model: String?, _ modelFolder: String?) async throws -> any WhisperTranscribing
+
     /// ASR 配置（包含语言、热词、引擎种类、说话方）。
     public let config: ASRConfig
-    /// 指定加载的 Whisper 模型名称（如 "openai_whisper-tiny"）。为 nil 时使用默认模型。
+    /// 指定加载的 Whisper 模型名称（如 "openai_whisper-base"）。为 nil 时使用默认模型 `WhisperEngine.defaultModelName`。
     public let modelName: String?
     /// 本地已有 CoreML 模型目录路径。为 nil 时根据 modelName 自动查找或下载。
     public let modelFolder: String?
@@ -115,6 +134,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
     private var bufferStreamContinuation: AsyncStream<TimedBuffer>.Continuation?
     private var processingTask: Task<Void, Never>?
     private var backend: (any WhisperTranscribing)?
+    private let backendFactory: BackendFactory?
     private let audioConverter = AudioConverter(targetFormat: AudioConverter.standard16kMonoFloat32)
     private let deduplicator: TextOverlapDeduplicator
     private let idTracker = SegmentIdTracker()
@@ -127,21 +147,42 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
     public private(set) var lastInferenceDurationSec: TimeInterval = 0.0
     /// 是否因推理过慢（> interimInterval）而临时跳过中间推理。
     public private(set) var isInterimDegradedDueToSlowInference: Bool = false
+    /// 本次会话是否曾因推理过慢而触发中间推理降级（用于诊断）。
+    public private(set) var wasInterimDegradedDueToSlowInference: Bool = false
+    /// 积压丢弃总时长（秒，仅在积压超过 `backlogDropThreshold` 时累计）。
+    public private(set) var backlogDroppedDurationSec: TimeInterval = 0.0
+    /// 积压丢弃次数（仅在积压超过 `backlogDropThreshold` 时累计）。
+    public private(set) var backlogDropCount: Int = 0
+    /// 窗口推理调用总次数（含 final 与 interim）。
+    public private(set) var inferenceCallCount: Int = 0
+    /// 窗口推理累计耗时（秒，含 final 与 interim）。
+    public private(set) var totalInferenceDurationSec: TimeInterval = 0.0
     /// 因输出与热词解码提示高度重合（复读提示幻觉）而被丢弃的片段计数（任务 B-5）。
     public private(set) var droppedPromptRepetitionCount: Int = 0
     /// 当前会话实际生效的热词解码提示构建结果（用于诊断与测试验证）。
     public private(set) var activePromptBuildResult: WhisperHotwordPromptBuilder.BuildResult?
 
+    private var queuedInStreamDurationSec: TimeInterval = 0.0
+    private var accumulatedDurationSec: TimeInterval = 0.0
+
+    /// 当前待处理音频总时长（秒，含已入队待消费的 buffer 与已累积待切窗的采样）。
+    public var pendingAudioDurationSec: TimeInterval {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return queuedInStreamDurationSec + accumulatedDurationSec
+    }
+
     /// 创建 Whisper 引擎实例。
     /// - Parameters:
     ///   - config: ASR 配置（包含语言、热词、引擎种类、说话方）。
-    ///   - modelName: Whisper 模型名（如 "openai_whisper-tiny"），为 nil 时使用默认轻量模型。
+    ///   - modelName: Whisper 模型名（如 "openai_whisper-base"），为 nil 时使用默认模型 `WhisperEngine.defaultModelName`。
     ///   - modelFolder: 本地已有 CoreML 模型目录路径（为 nil 时从 Hub 下载）。
     ///   - backend: 可选的转写后端，主要用于单元测试注入 Mock。
     ///   - timeConverter: 时间戳转换器。
     ///   - bufferLimit: 内部音频缓冲容量上限，默认为 1000（约 30 秒音频）。
     ///   - options: 运行参数配置（窗口时长、重叠、VAD 等）。
     ///   - scriptNormalizer: 可选的简繁规范化器（nil 时根据 options 或 config.locale 自动配置）。
+    ///   - backendFactory: 可选的异步后端构造闭包，主要用于单元测试注入初始化异常或校验解析路径。
     public init(
         config: ASRConfig,
         modelName: String? = nil,
@@ -150,12 +191,14 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         timeConverter: TimeConverter = TimeConverter(),
         bufferLimit: Int = 1000,
         options: WhisperEngineOptions = WhisperEngineOptions(),
-        scriptNormalizer: (any ChineseScriptNormalizing)? = nil
+        scriptNormalizer: (any ChineseScriptNormalizing)? = nil,
+        backendFactory: BackendFactory? = nil
     ) {
         self.config = config
         self.modelName = modelName
         self.modelFolder = modelFolder
         self.backend = backend
+        self.backendFactory = backendFactory
         self.timeConverter = timeConverter
         self.bufferLimit = max(1, bufferLimit)
         self.options = options
@@ -209,6 +252,18 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         return (continuation, task)
     }
 
+    private func syncConsumeQueuedBuffer(durationSec: TimeInterval) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        queuedInStreamDurationSec = max(0.0, queuedInStreamDurationSec - durationSec)
+    }
+
+    private func syncUpdateAccumulatedDuration(samplesCount: Int) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        accumulatedDurationSec = Double(samplesCount) / 16000.0
+    }
+
     private func syncHandleFailureAndTerminate() -> AsyncStream<TimedBuffer>.Continuation? {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -216,6 +271,94 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         let continuation = self.bufferStreamContinuation
         self.bufferStreamContinuation = nil
         return continuation
+    }
+
+    // MARK: - 本地模型缓存解析（纯函数）
+
+    /// 默认的 WhisperKit 本地模型缓存根目录。
+    ///
+    /// - Parameter homeDirectory: 用户主目录（默认 `FileManager.default.homeDirectoryForCurrentUser`）。
+    /// - Returns: `~/Documents/huggingface/models/argmaxinc/whisperkit-coreml` URL。
+    public static func defaultModelCacheDirectory(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent("huggingface", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent("argmaxinc", isDirectory: true)
+            .appendingPathComponent("whisperkit-coreml", isDirectory: true)
+    }
+
+    /// 校验指定目录是否包含完整的 WhisperKit CoreML 模型文件。
+    ///
+    /// WhisperKit `loadModels` 要求 `MelSpectrogram`、`AudioEncoder`、`TextDecoder` 三个模型均存在
+    /// （已编译 `.mlmodelc` 需含 `coremldata.bin`，或 `.mlpackage` 含 `Data/com.apple.CoreML/model.mlmodel`）。
+    public static func isCompleteWhisperModelFolder(
+        at folderURL: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let requiredComponents = ["MelSpectrogram", "AudioEncoder", "TextDecoder"]
+        for component in requiredComponents {
+            let compiledBin = folderURL
+                .appendingPathComponent("\(component).mlmodelc", isDirectory: true)
+                .appendingPathComponent("coremldata.bin", isDirectory: false)
+            let packageModel = folderURL
+                .appendingPathComponent("\(component).mlpackage", isDirectory: true)
+                .appendingPathComponent("Data/com.apple.CoreML/model.mlmodel", isDirectory: false)
+
+            let hasCompiled = fileManager.fileExists(atPath: compiledBin.path)
+            let hasPackage = fileManager.fileExists(atPath: packageModel.path)
+            if !hasCompiled && !hasPackage {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 解析最终传给 WhisperKit 的 `model` 与 `modelFolder` 参数。
+    ///
+    /// 优先级：
+    /// 1. 若显式指定了非空 `modelFolder`，直接按该目录加载（`modelName = nil`）；
+    /// 2. 否则按 `modelName`（默认 `WhisperEngine.defaultModelName`）检查缓存根目录下的 `<modelName>` 子目录，
+    ///    若存在完整模型，直接返回该 `modelFolder`（不联网）；
+    /// 3. 若本地缓存不存在或不完整，返回 `(modelName, nil)` 走原下载路径。
+    public static func resolveModelConfiguration(
+        modelName: String?,
+        modelFolder: String?,
+        cacheRootDirectory: String?,
+        defaultCacheDirectory: URL = defaultModelCacheDirectory(),
+        fileManager: FileManager = .default
+    ) -> ResolvedModelConfiguration {
+        if let explicitFolder = modelFolder?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitFolder.isEmpty {
+            let expanded = (explicitFolder as NSString).expandingTildeInPath
+            return ResolvedModelConfiguration(modelName: nil, modelFolder: expanded)
+        }
+
+        let resolvedModelName: String
+        if let trimmedName = modelName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedName.isEmpty {
+            resolvedModelName = trimmedName
+        } else {
+            resolvedModelName = Self.defaultModelName
+        }
+
+        let cacheRootURL: URL
+        if let customRoot = cacheRootDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customRoot.isEmpty {
+            let expandedRoot = (customRoot as NSString).expandingTildeInPath
+            cacheRootURL = URL(fileURLWithPath: expandedRoot, isDirectory: true)
+        } else {
+            cacheRootURL = defaultCacheDirectory
+        }
+
+        let candidateURL = cacheRootURL.appendingPathComponent(resolvedModelName, isDirectory: true)
+        if isCompleteWhisperModelFolder(at: candidateURL, fileManager: fileManager) {
+            return ResolvedModelConfiguration(modelName: nil, modelFolder: candidateURL.path)
+        }
+
+        return ResolvedModelConfiguration(modelName: resolvedModelName, modelFolder: nil)
     }
 
     // MARK: - Transcriber 接口
@@ -232,18 +375,29 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
             }
 
             if self.backend == nil {
+                let resolved = Self.resolveModelConfiguration(
+                    modelName: modelName,
+                    modelFolder: modelFolder,
+                    cacheRootDirectory: options.modelCacheDirectory
+                )
                 do {
-                    let resolvedModel = modelFolder != nil ? nil : (modelName ?? "openai_whisper-tiny")
-                    let wkConfig = WhisperKitConfig(
-                        model: resolvedModel,
-                        modelFolder: modelFolder,
-                        verbose: false,
-                        logLevel: .error
-                    )
-                    let wk = try await WhisperKit(wkConfig)
-                    self.backend = WhisperKitBackend(whisperKit: wk)
+                    if let factory = backendFactory {
+                        self.backend = try await factory(resolved.modelName, resolved.modelFolder)
+                    } else {
+                        let wkConfig = WhisperKitConfig(
+                            model: resolved.modelName,
+                            modelFolder: resolved.modelFolder,
+                            verbose: false,
+                            logLevel: .error
+                        )
+                        let wk = try await WhisperKit(wkConfig)
+                        self.backend = WhisperKitBackend(whisperKit: wk)
+                    }
                 } catch {
-                    throw ScribeError.engineUnavailable(.whisper)
+                    let errorType = String(describing: type(of: error))
+                    let errorDescription = String(describing: error)
+                    logger.error("WhisperKit init failed (type=\(errorType, privacy: .public)): \(errorDescription, privacy: .public)")
+                    throw ScribeError.underlying("WhisperKit init failed (\(errorType)): \(errorDescription)")
                 }
             }
 
@@ -281,6 +435,9 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         switch result {
         case .enqueued:
             enqueuedBufferCount += 1
+            if input.buffer.format.sampleRate > 0 {
+                queuedInStreamDurationSec += Double(input.buffer.frameLength) / input.buffer.format.sampleRate
+            }
         case .dropped:
             droppedBufferCount += 1
             logDropRateLimited(droppedCount: droppedBufferCount)
@@ -337,6 +494,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         var windowStartRelSec: TimeInterval = 0.0
         var hasInitializedWindowTime = false
         var lastInterimSampleCount = 0
+        var pendingDeferredCandidates: [Segment] = []
 
         let windowSamples = Int(options.windowDuration * 16000.0)
         let overlapSamples = Int(options.overlapDuration * 16000.0)
@@ -350,6 +508,9 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         decodeOptions.language = lang
         decodeOptions.task = .transcribe
         decodeOptions.temperature = 0.0
+        if let fallbackCount = options.temperatureFallbackCount {
+            decodeOptions.temperatureFallbackCount = fallbackCount
+        }
         decodeOptions.suppressBlank = true
         decodeOptions.skipSpecialTokens = true
         decodeOptions.wordTimestamps = options.enableWordTimestamps
@@ -372,6 +533,11 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
 
         do {
             for await timedBuffer in stream {
+                let rawBufferSec = timedBuffer.buffer.format.sampleRate > 0
+                    ? Double(timedBuffer.buffer.frameLength) / timedBuffer.buffer.format.sampleRate
+                    : 0.0
+                syncConsumeQueuedBuffer(durationSec: rawBufferSec)
+
                 let converted = try audioConverter.convert(buffer: timedBuffer.buffer)
                 let samples = AudioConverter.extractFloatChannel(from: converted)
                 guard !samples.isEmpty else { continue }
@@ -396,10 +562,14 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                                 chunkStartRelSec: windowStartRelSec,
                                 backend: backend,
                                 decodeOptions: decodeOptions,
-                                isFinal: true
+                                isFinal: true,
+                                pendingDeferredCandidates: &pendingDeferredCandidates
                             )
+                        } else {
+                            flushPendingDeferredCandidates(&pendingDeferredCandidates)
                         }
                         accumulatedSamples.removeAll(keepingCapacity: true)
+                        syncUpdateAccumulatedDuration(samplesCount: 0)
                         windowStartRelSec = bufferRelSec
                         lastInterimSampleCount = 0
                     }
@@ -414,8 +584,11 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                     let droppedSec = Double(excess) / 16000.0
                     windowStartRelSec += droppedSec
                     lastInterimSampleCount = max(0, lastInterimSampleCount - excess)
+                    backlogDroppedDurationSec += droppedSec
+                    backlogDropCount += 1
                     logBacklogDropRateLimited(droppedDuration: droppedSec)
                 }
+                syncUpdateAccumulatedDuration(samplesCount: accumulatedSamples.count)
 
                 // 滑动窗口与 VAD 切割循环
                 while true {
@@ -433,6 +606,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                             let chunkStart = windowStartRelSec
 
                             accumulatedSamples.removeFirst(cutIndex)
+                            syncUpdateAccumulatedDuration(samplesCount: accumulatedSamples.count)
                             windowStartRelSec += Double(cutIndex) / 16000.0
                             lastInterimSampleCount = max(0, lastInterimSampleCount - cutIndex)
 
@@ -441,7 +615,8 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                                 chunkStartRelSec: chunkStart,
                                 backend: backend,
                                 decodeOptions: decodeOptions,
-                                isFinal: true
+                                isFinal: true,
+                                pendingDeferredCandidates: &pendingDeferredCandidates
                             )
                             continue
                         }
@@ -460,6 +635,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
 
                         // 步进移动滑动窗口（保留重叠部分）
                         accumulatedSamples.removeFirst(stepSamples)
+                        syncUpdateAccumulatedDuration(samplesCount: accumulatedSamples.count)
                         windowStartRelSec += Double(stepSamples) / 16000.0
                         lastInterimSampleCount = max(0, lastInterimSampleCount - stepSamples)
 
@@ -475,8 +651,12 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                                 backend: backend,
                                 decodeOptions: decodeOptions,
                                 isFinal: true,
-                                finalCutoffSec: finalCutoff
+                                finalCutoffSec: finalCutoff,
+                                pendingDeferredCandidates: &pendingDeferredCandidates
                             )
+                        } else {
+                            // KI-11：下一窗整窗静音被跳过时，把上一窗延后的候选按原样定稿输出，避免漏字
+                            flushPendingDeferredCandidates(&pendingDeferredCandidates)
                         }
                         continue
                     }
@@ -504,12 +684,14 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                         )
                         if !isSilent {
                             lastInterimSampleCount = accumulatedSamples.count
+                            var unusedPending: [Segment] = []
                             try await transcribeAndDeduplicate(
                                 samples: accumulatedSamples,
                                 chunkStartRelSec: windowStartRelSec,
                                 backend: backend,
                                 decodeOptions: decodeOptions,
-                                isFinal: false
+                                isFinal: false,
+                                pendingDeferredCandidates: &unusedPending
                             )
                         }
                     }
@@ -529,12 +711,17 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                         chunkStartRelSec: windowStartRelSec,
                         backend: backend,
                         decodeOptions: decodeOptions,
-                        isFinal: true
+                        isFinal: true,
+                        pendingDeferredCandidates: &pendingDeferredCandidates
                     )
                 }
                 accumulatedSamples.removeAll(keepingCapacity: false)
+                syncUpdateAccumulatedDuration(samplesCount: 0)
             }
+            // KI-11：若流结束时仍有未解决的延后候选（如尾窗为空或静音），在此定稿输出
+            flushPendingDeferredCandidates(&pendingDeferredCandidates)
         } catch {
+            syncUpdateAccumulatedDuration(samplesCount: 0)
             let scribeError = (error as? ScribeError) ?? ScribeError.underlying("Whisper transcription failed: \(error.localizedDescription)")
             let bContinuation = syncHandleFailureAndTerminate()
             bContinuation?.finish()
@@ -548,7 +735,8 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         backend: any WhisperTranscribing,
         decodeOptions: DecodingOptions,
         isFinal: Bool,
-        finalCutoffSec: TimeInterval? = nil
+        finalCutoffSec: TimeInterval? = nil,
+        pendingDeferredCandidates: inout [Segment]
     ) async throws {
         let startTicks = mach_absolute_time()
         let results = try await backend.transcribe(
@@ -558,10 +746,13 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         let endTicks = mach_absolute_time()
         let durationSec = timeConverter.ticksToSeconds(endTicks >= startTicks ? endTicks - startTicks : 0)
         lastInferenceDurationSec = durationSec
+        inferenceCallCount += 1
+        totalInferenceDurationSec += durationSec
 
         if !isFinal {
             if durationSec > options.interimInterval {
                 isInterimDegradedDueToSlowInference = true
+                wasInterimDegradedDueToSlowInference = true
                 logger.warning("Whisper interim inference took \(durationSec, format: .fixed(precision: 2), privacy: .public)s > interimInterval \(self.options.interimInterval, format: .fixed(precision: 2), privacy: .public)s. Skipping subsequent interim inferences.")
             }
         } else {
@@ -666,8 +857,28 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         }
 
         if isFinal {
+            // KI-11：检查上一窗延后到本窗的候选内容。
+            // 若本窗在对应时间区间没有产出任何覆盖它的候选（例如本窗返回空串或只产出更晚时间段的词），
+            // 则将原延后候选按定稿输出，避免重叠区漏字；同时经过 deduplicator 与 idTracker 保持 KI-1 与 B-3 约束。
+            let currentWindowCandidates = primaryCandidates + deferredCandidates
+            let uncoveredDeferred = pendingDeferredCandidates.filter { deferred in
+                !Self.isDeferredSegment(deferred, coveredBy: currentWindowCandidates)
+            }
+            let finalizedDeferred = uncoveredDeferred.map { seg in
+                Segment(
+                    id: seg.id,
+                    speaker: seg.speaker,
+                    start: seg.start,
+                    end: seg.end,
+                    text: seg.text,
+                    isFinal: true,
+                    confidence: seg.confidence
+                )
+            }
+            let combinedFinals = (finalizedDeferred + primaryCandidates).sorted { $0.start < $1.start }
+
             // 3. 重叠去重与时间戳单调性维护（仅 final 更新跨窗去重记录）
-            let deduplicatedFinals = deduplicator.deduplicate(segments: primaryCandidates, isFinal: true)
+            let deduplicatedFinals = deduplicator.deduplicate(segments: combinedFinals, isFinal: true)
 
             // 4. 稳定 ID 分配与延续（确保同一句话从 volatile 到 final 共享相同 ID）
             let stableFinals = idTracker.assignStableIds(
@@ -679,6 +890,8 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
             for seg in stableFinals {
                 _segmentsContinuation.yield(seg)
             }
+
+            pendingDeferredCandidates = deferredCandidates
 
             // 落在尾部重叠区的未定稿内容：在开启中间推理时沿用同一 id 输出 volatile，留给下一窗口定稿
             if !deferredCandidates.isEmpty && options.enableInterimResults {
@@ -706,6 +919,40 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                     _segmentsContinuation.yield(seg)
                 }
             }
+        }
+    }
+
+    private func flushPendingDeferredCandidates(_ pendingDeferredCandidates: inout [Segment]) {
+        guard !pendingDeferredCandidates.isEmpty else { return }
+        let finalizedDeferred = pendingDeferredCandidates.map { seg in
+            Segment(
+                id: seg.id,
+                speaker: seg.speaker,
+                start: seg.start,
+                end: seg.end,
+                text: seg.text,
+                isFinal: true,
+                confidence: seg.confidence
+            )
+        }
+        pendingDeferredCandidates.removeAll()
+
+        let deduplicatedFinals = deduplicator.deduplicate(segments: finalizedDeferred, isFinal: true)
+        let stableFinals = idTracker.assignStableIds(
+            to: deduplicatedFinals,
+            isFinal: true,
+            lastFinalEnd: deduplicator.lastFinalEnd
+        )
+        for seg in stableFinals {
+            _segmentsContinuation.yield(seg)
+        }
+    }
+
+    /// 判断延后给下一窗的候选片段是否在对应时间区间被下一窗的候选产出所覆盖。
+    private static func isDeferredSegment(_ deferred: Segment, coveredBy candidates: [Segment]) -> Bool {
+        let tolerance: TimeInterval = (deferred.end - deferred.start) < 1e-4 ? 0.05 : 1e-4
+        return candidates.contains { cand in
+            cand.end > deferred.start + tolerance && cand.start < deferred.end - tolerance
         }
     }
 

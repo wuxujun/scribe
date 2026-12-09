@@ -1368,7 +1368,17 @@
         }
       }
     },
-    "留空使用默认轻量模型": {},
+    "留空使用默认模型（%@）": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "留空使用默认模型（%@）"
+          }
+        }
+      }
+    },
     "目标服务": {
       "extractionState": "manual",
       "localizations": {
@@ -1834,7 +1844,17 @@
       }
     },
     "麦克风输入": {},
-    "默认轻量模型": {},
+    "默认模型（%@）": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认模型（%@）"
+          }
+        }
+      }
+    },
     "本次录制未能保存到历史": {},
     "转写不受影响；请查看日志或重新开始录制。": {}
   },

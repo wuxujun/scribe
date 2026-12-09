@@ -46,6 +46,19 @@ public final class BenchmarkRunner: @unchecked Sendable {
     public let weightedHotwords: [WeightedHotword]
     /// Whisper 热词提示的最大 token 数上限（默认 64）。
     public let maxPromptTokens: Int
+    /// 计算 CER 前是否启用数字规范化（默认开启）。
+    public let numberNormalization: Bool
+    /// 可选的本地 Whisper 模型缓存根目录（包含 `openai_whisper-*` 子目录）。
+    public let whisperModelDir: String?
+    /// 每条素材的重复评测次数（默认 1）。
+    public let repeatCount: Int
+    /// 是否启用确定性模式（为 true 时将 Whisper temperatureFallbackCount 设为 0）。
+    public let deterministic: Bool
+    /// 是否对 AppleSpeech 启用实验性 `AnalysisContext.contextualStrings`（默认 false）。
+    public let appleContextualStrings: Bool
+    /// 可选的转写器工厂（默认 nil 时使用 `ASRFactory.make`，主要用于单元测试注入慢速替身后端）。
+    public typealias TranscriberFactory = @Sendable (ASRConfig, ASRFactoryOptions) async throws -> any Transcriber
+    private let transcriberFactory: TranscriberFactory?
 
     public init(
         manifest: BenchmarkManifest,
@@ -54,7 +67,13 @@ public final class BenchmarkRunner: @unchecked Sendable {
         enableHotwords: Bool = false,
         hotwords: [String] = [],
         weightedHotwords: [WeightedHotword] = [],
-        maxPromptTokens: Int = 64
+        maxPromptTokens: Int = 64,
+        numberNormalization: Bool = true,
+        whisperModelDir: String? = nil,
+        repeatCount: Int = 1,
+        deterministic: Bool = false,
+        appleContextualStrings: Bool = false,
+        transcriberFactory: TranscriberFactory? = nil
     ) {
         self.manifest = manifest
         self.manifestDir = manifestDir
@@ -63,6 +82,12 @@ public final class BenchmarkRunner: @unchecked Sendable {
         self.hotwords = hotwords
         self.weightedHotwords = weightedHotwords
         self.maxPromptTokens = max(0, maxPromptTokens)
+        self.numberNormalization = numberNormalization
+        self.whisperModelDir = whisperModelDir
+        self.repeatCount = max(1, repeatCount)
+        self.deterministic = deterministic
+        self.appleContextualStrings = appleContextualStrings
+        self.transcriberFactory = transcriberFactory
     }
 
     /// 解析单个评测条目实际应当注入的热词列表。
@@ -113,13 +138,23 @@ public final class BenchmarkRunner: @unchecked Sendable {
             if !audioExists || !refExists {
                 onProgress?("[未实测] 条目 \(item.id) 缺少音频或校对文件 (audio: \(audioExists), ref: \(refExists))")
                 for target in targets {
+                    let isApple = target.engine == .appleSpeech
+                    let applied: [String]
+                    if target.engine == .whisper {
+                        applied = itemHotwords
+                    } else if isApple && appleContextualStrings {
+                        applied = Array(itemHotwords.prefix(100))
+                    } else {
+                        applied = []
+                    }
                     itemResults.append(BenchmarkItemResult(
                         id: item.id,
                         scene: item.scene,
                         engine: target.engine == .whisper ? "whisper" : "appleSpeech",
                         model: target.whisperModel,
                         hotwordsEnabled: enableHotwords,
-                        appliedHotwords: target.engine == .whisper ? itemHotwords : [],
+                        appliedHotwords: applied,
+                        appleContextualStrings: isApple && appleContextualStrings,
                         status: "untested",
                         notes: "素材尚未提供，未实测"
                     ))
@@ -134,13 +169,23 @@ public final class BenchmarkRunner: @unchecked Sendable {
             guard let (pcmBuffer, duration) = loadAudioBuffer(from: audioURL) else {
                 onProgress?("[错误] 条目 \(item.id) 音频文件无法解码: \(audioURL.path)")
                 for target in targets {
+                    let isApple = target.engine == .appleSpeech
+                    let applied: [String]
+                    if target.engine == .whisper {
+                        applied = itemHotwords
+                    } else if isApple && appleContextualStrings {
+                        applied = Array(itemHotwords.prefix(100))
+                    } else {
+                        applied = []
+                    }
                     itemResults.append(BenchmarkItemResult(
                         id: item.id,
                         scene: item.scene,
                         engine: target.engine == .whisper ? "whisper" : "appleSpeech",
                         model: target.whisperModel,
                         hotwordsEnabled: enableHotwords,
-                        appliedHotwords: target.engine == .whisper ? itemHotwords : [],
+                        appliedHotwords: applied,
+                        appleContextualStrings: isApple && appleContextualStrings,
                         status: "untested",
                         notes: "音频文件无法解码"
                     ))
@@ -181,6 +226,9 @@ public final class BenchmarkRunner: @unchecked Sendable {
             whisperKitVersion: "1.1.1 (argmax-oss-swift)",
             hotwordsEnabled: enableHotwords,
             configuredHotwords: globalHotwords,
+            numberNormalization: numberNormalization,
+            repeatCount: repeatCount,
+            deterministic: deterministic,
             items: itemResults,
             sceneSummaries: sceneSummaries,
             isDryRunOrUntested: !anyItemTested,
@@ -199,7 +247,15 @@ public final class BenchmarkRunner: @unchecked Sendable {
         let engineKind = target.engine
         let whisperModel = target.whisperModel
         let itemHotwords = resolveHotwords(for: item)
-        let appliedHotwords = engineKind == .whisper ? itemHotwords : []
+        let isAppleContextual = engineKind == .appleSpeech && appleContextualStrings
+        let appliedHotwords: [String]
+        if engineKind == .whisper {
+            appliedHotwords = itemHotwords
+        } else if isAppleContextual {
+            appliedHotwords = Array(itemHotwords.prefix(100))
+        } else {
+            appliedHotwords = []
+        }
 
         // 构造 ASRConfig 与 ASRFactoryOptions
         let config = ASRConfig(
@@ -211,14 +267,17 @@ public final class BenchmarkRunner: @unchecked Sendable {
 
         let factoryOptions = ASRFactoryOptions(
             modelName: whisperModel,
+            modelCacheDirectory: whisperModelDir,
             allowFallback: false,
             enableScriptNormalization: true,
             maxPromptTokens: maxPromptTokens,
-            weightedHotwords: enableHotwords ? weightedHotwords : []
+            weightedHotwords: enableHotwords ? weightedHotwords : [],
+            whisperTemperatureFallbackCount: deterministic ? 0 : nil,
+            appleExperimentalContextualStrings: isAppleContextual
         )
 
-        // 检查 AppleSpeech 兼容性
-        if engineKind == .appleSpeech {
+        // 检查 AppleSpeech 兼容性（测试注入自定义 transcriberFactory 时跳过系统可用性检查）
+        if engineKind == .appleSpeech, transcriberFactory == nil {
             if #available(macOS 26.0, *) {
                 guard AppleSpeechTranscriber.isAvailable else {
                     return BenchmarkItemResult(
@@ -228,6 +287,7 @@ public final class BenchmarkRunner: @unchecked Sendable {
                         audioDurationSec: audioDuration,
                         hotwordsEnabled: enableHotwords,
                         appliedHotwords: appliedHotwords,
+                        appleContextualStrings: isAppleContextual,
                         status: "untested",
                         notes: "AppleSpeech 在当前机器上不可用"
                     )
@@ -240,15 +300,139 @@ public final class BenchmarkRunner: @unchecked Sendable {
                     audioDurationSec: audioDuration,
                     hotwordsEnabled: enableHotwords,
                     appliedHotwords: appliedHotwords,
+                    appleContextualStrings: isAppleContextual,
                     status: "untested",
                     notes: "AppleSpeech 需要 macOS 26.0+，已跳过"
                 )
             }
         }
 
+        var runResults: [BenchmarkItemResult] = []
+        for _ in 0..<repeatCount {
+            let single = await evaluateSingleRun(
+                item: item,
+                pcmBuffer: pcmBuffer,
+                audioDuration: audioDuration,
+                referenceText: referenceText,
+                target: target,
+                config: config,
+                factoryOptions: factoryOptions,
+                appliedHotwords: appliedHotwords
+            )
+            if single.status != "tested" {
+                return single
+            }
+            runResults.append(single)
+        }
+
+        guard repeatCount > 1, let first = runResults.first else {
+            return runResults[0]
+        }
+
+        let cers = runResults.compactMap { $0.cerResult?.cer }
+        let cerMean = cers.isEmpty ? nil : cers.reduce(0, +) / Double(cers.count)
+        let cerMin = cers.min()
+        let cerMax = cers.max()
+
+        let avgProcessing = runResults.map(\.processingDurationSec).reduce(0, +) / Double(runResults.count)
+        let avgRTF = runResults.map(\.rtf).reduce(0, +) / Double(runResults.count)
+        let volLatencies = runResults.compactMap(\.firstVolatileLatencySec)
+        let avgVol = volLatencies.isEmpty ? nil : volLatencies.reduce(0, +) / Double(volLatencies.count)
+        let finLatencies = runResults.compactMap(\.firstFinalLatencySec)
+        let avgFin = finLatencies.isEmpty ? nil : finLatencies.reduce(0, +) / Double(finLatencies.count)
+        let meanIntervals = runResults.compactMap(\.meanFinalIntervalSec)
+        let avgMeanInterval = meanIntervals.isEmpty ? nil : meanIntervals.reduce(0, +) / Double(meanIntervals.count)
+        let p50Intervals = runResults.compactMap(\.p50FinalIntervalSec)
+        let avgP50 = p50Intervals.isEmpty ? nil : p50Intervals.reduce(0, +) / Double(p50Intervals.count)
+        let p95Intervals = runResults.compactMap(\.p95FinalIntervalSec)
+        let avgP95 = p95Intervals.isEmpty ? nil : p95Intervals.reduce(0, +) / Double(p95Intervals.count)
+        let peakMemories = runResults.compactMap(\.peakMemoryMB)
+        let maxMemory = peakMemories.max()
+
+        let avgFinalsCount = Int((Double(runResults.map(\.finalSegmentsCount).reduce(0, +)) / Double(runResults.count)).rounded())
+        let totalDroppedSec = runResults.map(\.backlogDroppedDurationSec).reduce(0, +)
+        let totalDropCount = runResults.map(\.backlogDropCount).reduce(0, +)
+        let avgInferenceCalls = Int((Double(runResults.map(\.inferenceCallCount).reduce(0, +)) / Double(runResults.count)).rounded())
+        let avgInferenceDuration = runResults.map(\.totalInferenceDurationSec).reduce(0, +) / Double(runResults.count)
+        let anyInterimDegraded = runResults.contains(where: \.interimDegraded)
+
+        let repeatRunDetails = runResults.enumerated().map { idx, run in
+            BenchmarkRunResult(
+                runIndex: idx + 1,
+                processingDurationSec: run.processingDurationSec,
+                rtf: run.rtf,
+                firstVolatileLatencySec: run.firstVolatileLatencySec,
+                firstFinalLatencySec: run.firstFinalLatencySec,
+                cerResult: run.cerResult,
+                finalSegmentsCount: run.finalSegmentsCount,
+                backlogDroppedDurationSec: run.backlogDroppedDurationSec,
+                backlogDropCount: run.backlogDropCount,
+                inferenceCallCount: run.inferenceCallCount,
+                totalInferenceDurationSec: run.totalInferenceDurationSec,
+                interimDegraded: run.interimDegraded
+            )
+        }
+
+        let itemNotes: String? = (totalDropCount > 0 || totalDroppedSec > 0)
+            ? "部分运行受积压丢弃影响（累计丢弃 \(totalDropCount) 次，共 \(String(format: "%.2f", totalDroppedSec)) s）"
+            : nil
+
+        return BenchmarkItemResult(
+            id: first.id,
+            scene: first.scene,
+            engine: first.engine,
+            model: first.model,
+            audioDurationSec: first.audioDurationSec,
+            processingDurationSec: avgProcessing,
+            rtf: avgRTF,
+            firstVolatileLatencySec: avgVol,
+            firstFinalLatencySec: avgFin,
+            cerResult: first.cerResult,
+            finalSegmentsCount: avgFinalsCount,
+            meanFinalIntervalSec: avgMeanInterval,
+            p50FinalIntervalSec: avgP50,
+            p95FinalIntervalSec: avgP95,
+            peakMemoryMB: maxMemory,
+            hotwordsEnabled: first.hotwordsEnabled,
+            appliedHotwords: first.appliedHotwords,
+            appleContextualStrings: first.appleContextualStrings,
+            backlogDroppedDurationSec: totalDroppedSec / Double(runResults.count),
+            backlogDropCount: totalDropCount,
+            inferenceCallCount: avgInferenceCalls,
+            totalInferenceDurationSec: avgInferenceDuration,
+            interimDegraded: anyInterimDegraded,
+            repeatCount: repeatCount,
+            cerMean: cerMean,
+            cerMin: cerMin,
+            cerMax: cerMax,
+            repeatRuns: repeatRunDetails,
+            status: "tested",
+            notes: itemNotes
+        )
+    }
+
+    /// 执行单次评测运行。
+    private func evaluateSingleRun(
+        item: BenchmarkItem,
+        pcmBuffer: AVAudioPCMBuffer,
+        audioDuration: Double,
+        referenceText: String,
+        target: BenchmarkEngineTarget,
+        config: ASRConfig,
+        factoryOptions: ASRFactoryOptions,
+        appliedHotwords: [String]
+    ) async -> BenchmarkItemResult {
+        let engineKind = target.engine
+        let whisperModel = target.whisperModel
+        let isAppleContextual = engineKind == .appleSpeech && appleContextualStrings
+
         let transcriber: any Transcriber
         do {
-            transcriber = try await ASRFactory.make(config: config, options: factoryOptions)
+            if let factory = transcriberFactory {
+                transcriber = try await factory(config, factoryOptions)
+            } else {
+                transcriber = try await ASRFactory.make(config: config, options: factoryOptions)
+            }
         } catch {
             return BenchmarkItemResult(
                 id: item.id,
@@ -258,6 +442,7 @@ public final class BenchmarkRunner: @unchecked Sendable {
                 audioDurationSec: audioDuration,
                 hotwordsEnabled: enableHotwords,
                 appliedHotwords: appliedHotwords,
+                appleContextualStrings: isAppleContextual,
                 status: "untested",
                 notes: "工厂创建失败: \(error)"
             )
@@ -284,6 +469,7 @@ public final class BenchmarkRunner: @unchecked Sendable {
                 audioDurationSec: audioDuration,
                 hotwordsEnabled: enableHotwords,
                 appliedHotwords: appliedHotwords,
+                appleContextualStrings: isAppleContextual,
                 status: "untested",
                 notes: "转写器启动失败: \(error)"
             )
@@ -329,6 +515,20 @@ public final class BenchmarkRunner: @unchecked Sendable {
                 if feedMode == .realtime {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                 } else {
+                    if let whisperEngine = transcriber as? WhisperEngine {
+                        let dropLimit = whisperEngine.options.backlogDropThreshold
+                        let windowMin = whisperEngine.options.windowDuration + 0.5
+                        let highWatermark: TimeInterval
+                        if dropLimit > windowMin + 0.5 {
+                            highWatermark = min(dropLimit - 0.5, max(windowMin, dropLimit * 0.75))
+                        } else {
+                            highWatermark = max(0.5, dropLimit * 0.8)
+                        }
+                        while whisperEngine.pendingAudioDurationSec >= highWatermark {
+                            if Task.isCancelled { break }
+                            try? await Task.sleep(nanoseconds: 10_000_000)
+                        }
+                    }
                     try? await Task.sleep(nanoseconds: 2_000_000) // 极短让出，避免完全占死调度器
                 }
             }
@@ -350,7 +550,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
         let cerResult = CERCalculator.compute(
             reference: referenceText,
             hypothesis: concatenatedFinal,
-            normalize: true
+            normalize: true,
+            numberNormalization: numberNormalization
         )
 
         // 计算 final 间隔统计
@@ -366,6 +567,16 @@ public final class BenchmarkRunner: @unchecked Sendable {
         let p50Interval = intervals.isEmpty ? nil : intervals[intervals.count / 2]
         let p95Idx = intervals.isEmpty ? 0 : min(intervals.count - 1, Int(Double(intervals.count) * 0.95))
         let p95Interval = intervals.isEmpty ? nil : intervals[p95Idx]
+
+        let whisperEngine = transcriber as? WhisperEngine
+        let backlogDroppedSec = whisperEngine?.backlogDroppedDurationSec ?? 0.0
+        let backlogDropCount = whisperEngine?.backlogDropCount ?? 0
+        let inferenceCallCount = whisperEngine?.inferenceCallCount ?? 0
+        let totalInferenceSec = whisperEngine?.totalInferenceDurationSec ?? 0.0
+        let interimDegraded = whisperEngine?.wasInterimDegradedDueToSlowInference ?? false
+        let itemNotes: String? = (backlogDropCount > 0 || backlogDroppedSec > 0)
+            ? "结果受积压丢弃影响（丢弃 \(backlogDropCount) 次，共 \(String(format: "%.2f", backlogDroppedSec)) s）"
+            : nil
 
         return BenchmarkItemResult(
             id: item.id,
@@ -385,8 +596,14 @@ public final class BenchmarkRunner: @unchecked Sendable {
             peakMemoryMB: getResidentMemoryMB(),
             hotwordsEnabled: enableHotwords,
             appliedHotwords: appliedHotwords,
+            appleContextualStrings: isAppleContextual,
+            backlogDroppedDurationSec: backlogDroppedSec,
+            backlogDropCount: backlogDropCount,
+            inferenceCallCount: inferenceCallCount,
+            totalInferenceDurationSec: totalInferenceSec,
+            interimDegraded: interimDegraded,
             status: "tested",
-            notes: nil
+            notes: itemNotes
         )
     }
 
@@ -433,7 +650,8 @@ public final class BenchmarkRunner: @unchecked Sendable {
                         testedCount: 0
                     ))
                 } else {
-                    let avgCER = tested.compactMap { $0.cerResult?.cer }.reduce(0, +) / Double(tested.count)
+                    let cers = tested.compactMap { $0.cerMean ?? $0.cerResult?.cer }
+                    let avgCER = cers.isEmpty ? nil : cers.reduce(0, +) / Double(cers.count)
                     let avgRTF = tested.map(\.rtf).reduce(0, +) / Double(tested.count)
                     let volLatencies = tested.compactMap(\.firstVolatileLatencySec)
                     let avgVol = volLatencies.isEmpty ? nil : volLatencies.reduce(0, +) / Double(volLatencies.count)

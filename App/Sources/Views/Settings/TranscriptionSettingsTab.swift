@@ -60,10 +60,10 @@ public struct TranscriptionSettingsTab: View {
                     TextField(
                         NSLocalizedString("Whisper 模型名", comment: ""),
                         text: $store.whisperModelName,
-                        prompt: Text(NSLocalizedString("留空使用默认轻量模型", comment: ""))
+                        prompt: Text(Self.defaultWhisperModelPrompt)
                     )
                     Menu(NSLocalizedString("预设", comment: "")) {
-                        Button(NSLocalizedString("默认轻量模型", comment: "")) {
+                        Button(Self.defaultWhisperModelMenuTitle) {
                             store.whisperModelName = ""
                         }
                         Divider()
@@ -367,6 +367,22 @@ public struct TranscriptionSettingsTab: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    /// 默认模型输入框提示文案。
+    static var defaultWhisperModelPrompt: String {
+        String(
+            format: NSLocalizedString("留空使用默认模型（%@）", comment: ""),
+            WhisperEngine.defaultModelName
+        )
+    }
+
+    /// 默认模型预设菜单项文案。
+    static var defaultWhisperModelMenuTitle: String {
+        String(
+            format: NSLocalizedString("默认模型（%@）", comment: ""),
+            WhisperEngine.defaultModelName
+        )
     }
 
     private func engineDisplayName(_ engine: ASREngineKind) -> String {

@@ -29,7 +29,7 @@ struct ASRDemoMain {
         var wavPath: String? = nil
         var referencePath: String? = nil
         var engineSelection: ASRSelfCheckEngineSelection = .both
-        var modelName: String? = "openai_whisper-tiny"
+        var modelName: String? = WhisperEngine.defaultModelName
         var modelFolder: String? = nil
         var hotwords: [String] = []
         var reportPath: String? = nil
@@ -166,7 +166,7 @@ struct ASRDemoMain {
         var wavPath = "/tmp/chinese_test.wav"
         var runWhisper = true
         var runApple = true
-        var whisperModel: String? = "openai_whisper-tiny"
+        var whisperModel: String? = WhisperEngine.defaultModelName
         var whisperFolder: String? = nil
 
         var i = 1
@@ -256,7 +256,7 @@ struct ASRDemoMain {
         // 2. 测试 WhisperEngine
         if runWhisper {
             print("\n--- 2. Testing WhisperEngine ---")
-            let modelToUse = whisperFolder != nil ? (whisperFolder!) : (whisperModel ?? "openai_whisper-tiny")
+            let modelToUse = whisperFolder != nil ? (whisperFolder!) : (whisperModel ?? WhisperEngine.defaultModelName)
             print("Loading WhisperEngine model: \(modelToUse)...")
             let whisperConfig = ASRConfig(
                 locale: Locale(identifier: "zh-CN"),

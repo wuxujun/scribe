@@ -112,6 +112,17 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     /// 0.75 可有效拦截整段复读或多热词罗列，同时保留包含单个热词的正常发言。
     public var promptRepetitionSimilarityThreshold: Double
 
+    /// 本地 Whisper 模型缓存根目录（包含 `openai_whisper-*` 子目录）。
+    ///
+    /// 为 `nil` 时默认使用 `~/Documents/huggingface/models/argmaxinc/whisperkit-coreml`。
+    public var modelCacheDirectory: String?
+
+    /// WhisperKit 解码温度回退次数上限（`DecodingOptions.temperatureFallbackCount`）。
+    ///
+    /// 默认 `nil`，即保持 WhisperKit `DecodingOptions()` 默认值（5 次回退），与 B-8 修改前及 App 默认行为完全一致；
+    /// 设为 `0` 时关闭温度回退采样，用于需要确定性复现结果的场景（如评测 `--deterministic`）。
+    public var temperatureFallbackCount: Int?
+
     /// 初始化 Whisper 引擎配置。
     /// - Parameters:
     ///   - windowDuration: 滑动窗口总时长（秒），默认 5.0 秒。
@@ -131,6 +142,8 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     ///   - maxPromptTokens: 热词解码提示的最大 token 数上限（默认 64，待实测）。
     ///   - weightedHotwords: 可选的带权重热词列表（默认空，使用 `ASRConfig.hotwords` 默认权重 1.0）。
     ///   - promptRepetitionSimilarityThreshold: 提示复读检测的相似度阈值（默认 0.75，待实测）。
+    ///   - modelCacheDirectory: 可选的本地 Whisper 模型缓存根目录（默认 nil，使用 ~/Documents/huggingface/models/argmaxinc/whisperkit-coreml）。
+    ///   - temperatureFallbackCount: 可选的温度回退次数上限（默认 nil，保持 WhisperKit 默认值）。
     public init(
         windowDuration: TimeInterval = 5.0,
         overlapDuration: TimeInterval = 1.0,
@@ -148,7 +161,9 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         fuzzyOverlapMaxEditDistanceRatio: Double = 0.25,
         maxPromptTokens: Int = 64,
         weightedHotwords: [WeightedHotword] = [],
-        promptRepetitionSimilarityThreshold: Double = 0.75
+        promptRepetitionSimilarityThreshold: Double = 0.75,
+        modelCacheDirectory: String? = nil,
+        temperatureFallbackCount: Int? = nil
     ) {
         let validWindow = max(0.5, windowDuration)
         let validOverlap = max(0.0, min(overlapDuration, validWindow * 0.8))
@@ -169,6 +184,8 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         self.maxPromptTokens = max(0, maxPromptTokens)
         self.weightedHotwords = weightedHotwords
         self.promptRepetitionSimilarityThreshold = max(0.5, min(1.0, promptRepetitionSimilarityThreshold))
+        self.modelCacheDirectory = modelCacheDirectory
+        self.temperatureFallbackCount = temperatureFallbackCount.map { max(0, $0) }
     }
 
     /// 滑动窗口步长（秒）= 窗口总时长 - 重叠时长。

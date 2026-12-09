@@ -59,7 +59,7 @@ macOS 菜单栏实时语音转文字应用。同时采集并转写「系统声�
   - 基于 macOS 26 原生 `SpeechAnalyzer`，无需额外下载模型权重，首字草稿延迟低、内存占用小。
 - **Whisper**（macOS 15+ 均可用）：
   - 基于本地 WhisperKit (CoreML) 离线推理。
-  - 在「Whisper 参数」中可配置「Whisper 模型名」（留空使用默认轻量模型 `openai_whisper-tiny`；也可从「预设」菜单选择 `openai_whisper-tiny`、`openai_whisper-base`、`openai_whisper-small`、`openai_whisper-large-v3-turbo`）。
+  - 在「Whisper 参数」中可配置「Whisper 模型名」（留空使用默认模型 `openai_whisper-base`，首次使用会自动下载约 140 MB 模型；也可从「预设」菜单选择 `openai_whisper-tiny`、`openai_whisper-base`、`openai_whisper-small`、`openai_whisper-large-v3-turbo`）。
   - 可选开启「启用中间推理（实时草稿）」（在说话过程中刷新草稿字幕，会增加 CPU/GPU 负载）。
 - **语言与文字**：
   - 「识别语言」当前支持 `简体中文 (zh-CN)`。

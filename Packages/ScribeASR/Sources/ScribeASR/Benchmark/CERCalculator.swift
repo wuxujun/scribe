@@ -32,17 +32,23 @@ public enum CERCalculator: Sendable {
     /// - Parameters:
     ///   - reference: 人工校对参考文本。
     ///   - hypothesis: ASR 引擎识别出的文本。
-    ///   - normalize: 是否先执行标准归一化（简繁统一、去标点空白、小写、半角化）。默认为 true。
+    ///   - normalize: 是否先执行标准归一化（简繁统一、数字规范化、去标点空白、小写、半角化）。默认为 true。
+    ///   - numberNormalization: 归一化时是否启用数字规范化（默认 true）。
     ///   - scriptNormalizer: 简繁转换器。
     /// - Returns: `CERResult` 结构。
     public static func compute(
         reference: String,
         hypothesis: String,
         normalize: Bool = true,
+        numberNormalization: Bool = true,
         scriptNormalizer: any ChineseScriptNormalizing = ChineseScriptNormalizer.shared
     ) -> CERResult {
-        let normRef = normalize ? BenchmarkNormalizer.normalize(reference, scriptNormalizer: scriptNormalizer) : reference
-        let normHyp = normalize ? BenchmarkNormalizer.normalize(hypothesis, scriptNormalizer: scriptNormalizer) : hypothesis
+        let normRef = normalize
+            ? BenchmarkNormalizer.normalize(reference, numberNormalization: numberNormalization, scriptNormalizer: scriptNormalizer)
+            : reference
+        let normHyp = normalize
+            ? BenchmarkNormalizer.normalize(hypothesis, numberNormalization: numberNormalization, scriptNormalizer: scriptNormalizer)
+            : hypothesis
 
         let refChars = Array(normRef)
         let hypChars = Array(normHyp)

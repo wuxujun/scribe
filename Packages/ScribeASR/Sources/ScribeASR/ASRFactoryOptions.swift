@@ -6,11 +6,15 @@ import ScribeCore
 /// 包含 Whisper 模型选择、回退开关、内部音频队列容量以及单元测试注入钩子。
 /// 线程约束：值类型，`Sendable`。
 public struct ASRFactoryOptions: Sendable {
-    /// Whisper 模型名称（如 "openai_whisper-tiny"），为 nil 时使用默认轻量模型。
+    /// Whisper 模型名称（如 "openai_whisper-base"），为 nil 时使用默认模型 `WhisperEngine.defaultModelName`。
     public var modelName: String?
 
     /// 本地已有 CoreML Whisper 模型目录路径。
     public var modelFolder: String?
+
+    /// 本地 Whisper 模型缓存根目录（包含 `openai_whisper-*` 子目录）。
+    /// 为 `nil` 时默认使用 `~/Documents/huggingface/models/argmaxinc/whisperkit-coreml`。
+    public var modelCacheDirectory: String?
 
     /// 当请求的引擎不可用时，是否允许自动回退至备用引擎（Whisper）。默认为 true。
     /// 若设置为 false，当引擎不可用时将直接抛出 `ScribeError`（如 `engineUnavailable` 或 `unsupportedLocale`）。
@@ -49,9 +53,15 @@ public struct ASRFactoryOptions: Sendable {
     /// 判定 Whisper 输出为「复读解码提示内容」的相似度阈值（默认 0.75，任务 B-5）。
     public var promptRepetitionSimilarityThreshold: Double
 
+    /// Whisper 解码温度回退次数上限（默认 nil，保持 WhisperKit 默认值；设为 0 可关闭温度回退以获得确定性结果）。
+    public var whisperTemperatureFallbackCount: Int?
+
+    /// 实验性开关：是否在 AppleSpeech `SpeechAnalyzer` 开始分析前注入 `AnalysisContext.contextualStrings`（默认 false）。
+    public var appleExperimentalContextualStrings: Bool
+
     /// 初始化 ASRFactoryOptions。
     /// - Parameters:
-    ///   - modelName: Whisper 模型名（如 "openai_whisper-tiny"）。
+    ///   - modelName: Whisper 模型名（如 "openai_whisper-base"），为 nil 时使用默认模型 `WhisperEngine.defaultModelName`。
     ///   - modelFolder: 本地已有 Whisper 模型目录路径。
     ///   - allowFallback: 是否允许不可用时回退至备用引擎，默认为 true。
     ///   - useDefaultEngine: 是否强制采用系统默认引擎策略，默认为 false。
@@ -65,9 +75,13 @@ public struct ASRFactoryOptions: Sendable {
     ///   - maxPromptTokens: Whisper 热词解码提示的最大 token 数上限，默认 64。
     ///   - weightedHotwords: 可选的带权重热词列表，默认为空。
     ///   - promptRepetitionSimilarityThreshold: Whisper 提示复读检测的相似度阈值，默认 0.75。
+    ///   - modelCacheDirectory: 可选的本地 Whisper 模型缓存根目录，默认 nil。
+    ///   - whisperTemperatureFallbackCount: 可选的 Whisper 温度回退次数上限，默认 nil（保持 WhisperKit 默认值）。
+    ///   - appleExperimentalContextualStrings: 实验性开关，是否在 AppleSpeech 分析前注入 `AnalysisContext.contextualStrings`（默认 false）。
     public init(
         modelName: String? = nil,
         modelFolder: String? = nil,
+        modelCacheDirectory: String? = nil,
         allowFallback: Bool = true,
         useDefaultEngine: Bool = false,
         whisperBufferLimit: Int = 1000,
@@ -79,10 +93,13 @@ public struct ASRFactoryOptions: Sendable {
         scriptNormalizer: (any ChineseScriptNormalizing)? = nil,
         maxPromptTokens: Int = 64,
         weightedHotwords: [WeightedHotword] = [],
-        promptRepetitionSimilarityThreshold: Double = 0.75
+        promptRepetitionSimilarityThreshold: Double = 0.75,
+        whisperTemperatureFallbackCount: Int? = nil,
+        appleExperimentalContextualStrings: Bool = false
     ) {
         self.modelName = modelName
         self.modelFolder = modelFolder
+        self.modelCacheDirectory = modelCacheDirectory
         self.allowFallback = allowFallback
         self.useDefaultEngine = useDefaultEngine
         self.whisperBufferLimit = whisperBufferLimit
@@ -95,5 +112,7 @@ public struct ASRFactoryOptions: Sendable {
         self.maxPromptTokens = max(0, maxPromptTokens)
         self.weightedHotwords = weightedHotwords
         self.promptRepetitionSimilarityThreshold = max(0.5, min(1.0, promptRepetitionSimilarityThreshold))
+        self.whisperTemperatureFallbackCount = whisperTemperatureFallbackCount.map { max(0, $0) }
+        self.appleExperimentalContextualStrings = appleExperimentalContextualStrings
     }
 }

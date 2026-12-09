@@ -139,7 +139,7 @@ public final class SettingsStore {
         }
     }
 
-    /// Whisper 模型名（空字符串表示使用默认轻量模型）。
+    /// Whisper 模型名（空字符串表示使用默认模型 `WhisperEngine.defaultModelName`）。
     public var whisperModelName: String = defaultWhisperModelName {
         didSet {
             guard !isApplyingLoadedValues else { return }

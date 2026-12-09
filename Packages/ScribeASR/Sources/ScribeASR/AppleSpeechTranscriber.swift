@@ -155,6 +155,10 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
     public let bufferLimit: Int
     /// `AnalyzerTimeline` 触发重新定位的正向间隙阈值（秒）。
     public let reanchorThreshold: TimeInterval
+    /// 实验性开关：是否在 `SpeechAnalyzer` 开始分析前通过 `AnalysisContext.contextualStrings` 注入热词。
+    public let experimentalContextualStrings: Bool
+    /// 可选的带权重热词列表（用于按权重排序截断至上限）。
+    public let weightedHotwords: [WeightedHotword]
 
     private let analyzerLock = NSLock()
     private var currentAnalyzer: SpeechAnalyzer?
@@ -169,9 +173,18 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
     /// - Parameters:
     ///   - bufferLimit: 内部 AnalyzerInput 缓冲上限，默认为 1000。
     ///   - reanchorThreshold: 时间轴重新定位阈值（秒），默认为 0.2。
-    public init(bufferLimit: Int = 1000, reanchorThreshold: TimeInterval = 0.2) {
+    ///   - experimentalContextualStrings: 实验性开关，是否在分析前注入 `AnalysisContext.contextualStrings`（默认 `false`）。
+    ///   - weightedHotwords: 可选的带权重热词列表（默认为空）。
+    public init(
+        bufferLimit: Int = 1000,
+        reanchorThreshold: TimeInterval = 0.2,
+        experimentalContextualStrings: Bool = false,
+        weightedHotwords: [WeightedHotword] = []
+    ) {
         self.bufferLimit = max(1, bufferLimit)
         self.reanchorThreshold = max(0, reanchorThreshold)
+        self.experimentalContextualStrings = experimentalContextualStrings
+        self.weightedHotwords = weightedHotwords
     }
 
     /// 检查指定 Locale 是否支持。
@@ -233,6 +246,27 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         setCurrentAnalyzer(analyzer)
         defer { setCurrentAnalyzer(nil) }
+
+        if experimentalContextualStrings {
+            let strings = AppleSpeechTranscriber.buildContextualStrings(
+                hotwords: config.hotwords,
+                weightedHotwords: weightedHotwords
+            )
+            if !strings.isEmpty {
+                let context = AnalysisContext()
+                context.contextualStrings[.general] = strings
+                do {
+                    try await analyzer.setContext(context)
+                    logger.info(
+                        "DefaultAppleSpeechRunner applied experimental AnalysisContext.contextualStrings (count=\(strings.count, privacy: .public), speaker=\(config.speaker.rawValue, privacy: .public))"
+                    )
+                } catch {
+                    logger.warning(
+                        "DefaultAppleSpeechRunner failed to set AnalysisContext.contextualStrings (count=\(strings.count, privacy: .public), speaker=\(config.speaker.rawValue, privacy: .public), error=\(String(describing: error), privacy: .public)); continuing without contextualStrings"
+                    )
+                }
+            }
+        }
 
         try await analyzer.prepareToAnalyze(in: format)
 
@@ -448,6 +482,8 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
 public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
     /// 当前引擎是否支持 `ASRConfig.hotwords` 热词注入（固定为 `false`，见类型文档注释）。
     public static let supportsHotwords: Bool = false
+    /// 实验性 `AnalysisContext.contextualStrings` 注入的最大词条数量上限。
+    public static let maxContextualStringsCount: Int = 100
     /// ASR 配置。
     public let config: ASRConfig
     /// 时间戳转换器。
@@ -458,6 +494,10 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
     public let scriptNormalizer: any ChineseScriptNormalizing
     /// 运行期自动恢复与时间轴配置。
     public let recoveryOptions: AppleSpeechRecoveryOptions
+    /// 可选的带权重热词列表（仅在 `experimentalContextualStrings == true` 时参与排序截断）。
+    public let weightedHotwords: [WeightedHotword]
+    /// 实验性开关：是否在 `SpeechAnalyzer` 开始分析前通过 `AnalysisContext.contextualStrings` 注入热词（默认 `false`）。
+    public let experimentalContextualStrings: Bool
 
     /// 成功入队待处理的音频 buffer 计数（用于可观测性与测试验证）。
     public private(set) var enqueuedBufferCount: Int = 0
@@ -614,6 +654,8 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
     ///   - enableScriptNormalization: 是否启用简繁归一化至简体（nil 时根据 config.locale 自动判定）。
     ///   - scriptNormalizer: 可选的简繁规范化器（nil 时根据 enableScriptNormalization 自动配置）。
     ///   - recoveryOptions: 运行期自动恢复与时间轴配置（默认最多重试 3 次，间隔递增）。
+    ///   - weightedHotwords: 可选的带权重热词列表（默认为空）。
+    ///   - experimentalContextualStrings: 实验性开关，是否在分析前注入 `AnalysisContext.contextualStrings`（默认 `false`）。
     public init(
         config: ASRConfig,
         timeConverter: TimeConverter = TimeConverter(),
@@ -621,15 +663,21 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
         bufferLimit: Int = 1000,
         enableScriptNormalization: Bool? = nil,
         scriptNormalizer: (any ChineseScriptNormalizing)? = nil,
-        recoveryOptions: AppleSpeechRecoveryOptions = .init()
+        recoveryOptions: AppleSpeechRecoveryOptions = .init(),
+        weightedHotwords: [WeightedHotword] = [],
+        experimentalContextualStrings: Bool = false
     ) {
         self.config = config
         self.timeConverter = timeConverter
         self.bufferLimit = max(1, bufferLimit)
         self.recoveryOptions = recoveryOptions
+        self.weightedHotwords = weightedHotwords
+        self.experimentalContextualStrings = experimentalContextualStrings
         self.runner = runner ?? DefaultAppleSpeechRunner(
             bufferLimit: bufferLimit,
-            reanchorThreshold: recoveryOptions.reanchorThreshold
+            reanchorThreshold: recoveryOptions.reanchorThreshold,
+            experimentalContextualStrings: experimentalContextualStrings,
+            weightedHotwords: weightedHotwords
         )
 
         let shouldNormalize = enableScriptNormalization ?? ChineseScriptNormalizer.shouldNormalize(for: config.locale)
@@ -798,6 +846,27 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
         return summary
     }
 
+    /// 构造传入 `AnalysisContext.contextualStrings` 的热词列表（纯函数）。
+    ///
+    /// 规则：
+    /// 1. 合并 `weightedHotwords` 与 `hotwords`（`hotwords` 默认权重 `1.0`）；
+    /// 2. 修剪首尾空白、过滤空字符串，并按大小写不敏感去重（保留最高权重与最早出现位置）；
+    /// 3. 按权重降序排序（相同权重保持原始顺序）；
+    /// 4. 截断至 `maxCount`（默认 100 条）。
+    public static func buildContextualStrings(
+        hotwords: [String],
+        weightedHotwords: [WeightedHotword] = [],
+        maxCount: Int = maxContextualStringsCount
+    ) -> [String] {
+        let limit = max(0, maxCount)
+        guard limit > 0 else { return [] }
+        let ordered = WhisperHotwordPromptBuilder.resolveOrderedHotwords(
+            configHotwords: hotwords,
+            weightedHotwords: weightedHotwords
+        )
+        return Array(ordered.prefix(limit).map(\.word))
+    }
+
     // MARK: - Transcriber 接口
 
     /// 启动引擎。
@@ -805,14 +874,26 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
     public func start(sessionOrigin: UInt64) async throws {
         try syncMarkStarted(sessionOrigin: sessionOrigin)
 
-        let nonEmptyHotwordsCount = config.hotwords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .count
-        if nonEmptyHotwordsCount > 0 {
-            logger.info(
-                "AppleSpeechTranscriber does not support hotwords; \(nonEmptyHotwordsCount, privacy: .public) configured hotword(s) will be ignored (speaker=\(self.config.speaker.rawValue, privacy: .public))"
-            )
+        if experimentalContextualStrings {
+            let contextualCount = Self.buildContextualStrings(
+                hotwords: config.hotwords,
+                weightedHotwords: weightedHotwords
+            ).count
+            if contextualCount > 0 {
+                logger.info(
+                    "AppleSpeechTranscriber experimental contextualStrings enabled with \(contextualCount, privacy: .public) term(s) (speaker=\(self.config.speaker.rawValue, privacy: .public))"
+                )
+            }
+        } else {
+            let nonEmptyHotwordsCount = config.hotwords
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .count
+            if nonEmptyHotwordsCount > 0 {
+                logger.info(
+                    "AppleSpeechTranscriber does not support hotwords; \(nonEmptyHotwordsCount, privacy: .public) configured hotword(s) will be ignored (speaker=\(self.config.speaker.rawValue, privacy: .public))"
+                )
+            }
         }
 
         do {

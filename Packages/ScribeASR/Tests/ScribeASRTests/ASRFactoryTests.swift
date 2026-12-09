@@ -411,4 +411,17 @@ final class ASRFactoryTests: XCTestCase {
         XCTAssertEqual(whisperEngine.options.maxPromptTokens, 48)
         XCTAssertEqual(whisperEngine.options.weightedHotwords, [WeightedHotword(word: "SpeechAnalyzer", weight: 2.0)])
     }
+
+    func testWhisperModelCacheDirectoryPassedThroughFactoryOptions() async throws {
+        let env15 = MockASREnvironment(macOSMajorVersion: 15, isAppleSpeechAvailable: false)
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let factoryOptions = ASRFactoryOptions(
+            modelName: "openai_whisper-base",
+            modelCacheDirectory: "/tmp/custom-whisper-cache"
+        )
+
+        let transcriber = try await ASRFactory.make(config: config, options: factoryOptions, environment: env15)
+        let whisperEngine = try XCTUnwrap(transcriber as? WhisperEngine)
+        XCTAssertEqual(whisperEngine.options.modelCacheDirectory, "/tmp/custom-whisper-cache")
+    }
 }

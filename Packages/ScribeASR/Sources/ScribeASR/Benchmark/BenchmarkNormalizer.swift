@@ -4,18 +4,21 @@ import Foundation
 ///
 /// 遵循 0-4 评测要求：
 /// 1. 简繁统一（使用 ChineseScriptNormalizer 将繁体中文港台异体字转为简体）；
-/// 2. 全角转半角（全角英文字母、数字转为 ASCII 标准字符）；
-/// 3. 英文小写化；
-/// 4. 去除所有标点符号与特殊符号（涵盖中英文标点、CJK 符号等）；
-/// 5. 去除所有空白字符（空格、Tab、换行、零宽字符等）。
+/// 2. 数字规范化（可选，默认开启：`BenchmarkNumberNormalizer`，在去标点之前执行，保留小数点 `.` 与 `%` 语义）；
+/// 3. 全角转半角（全角英文字母、数字转为 ASCII 标准字符）；
+/// 4. 英文小写化；
+/// 5. 去除所有标点符号与特殊符号（涵盖中英文标点、CJK 符号等；开启数字规范化时保留小数点 `.` 与 `%`）；
+/// 6. 去除所有空白字符（空格、Tab、换行、零宽字符等）。
 public enum BenchmarkNormalizer: Sendable {
     /// 对输入文本执行全流程归一化。
     /// - Parameters:
     ///   - text: 输入文本。
+    ///   - numberNormalization: 是否启用数字规范化（默认 `true`）。关闭时保持历史行为（不转换数字且移除所有 `.` 与 `%`）。
     ///   - scriptNormalizer: 简繁规范化器（默认 ChineseScriptNormalizer.shared）。
     /// - Returns: 归一化后的连续字符文本。
     public static func normalize(
         _ text: String,
+        numberNormalization: Bool = true,
         scriptNormalizer: any ChineseScriptNormalizing = ChineseScriptNormalizer.shared
     ) -> String {
         guard !text.isEmpty else { return "" }
@@ -23,12 +26,16 @@ public enum BenchmarkNormalizer: Sendable {
         // 1. 简繁统一（繁体 -> 简体）
         let simplified = scriptNormalizer.normalize(text)
 
-        // 2. 遍历字符，处理全角转半角、过滤空白与标点、英文小写
-        var result = ""
-        result.reserveCapacity(simplified.count)
+        // 2. 数字规范化（在去标点前执行，避免 15.6% 被压成 156）
+        let numberNormalized = numberNormalization ? BenchmarkNumberNormalizer.normalize(simplified) : simplified
 
-        for scalar in simplified.unicodeScalars {
-            var val = scalar.value
+        // 3. 遍历标量，处理全角转半角、过滤空白与标点、英文小写
+        let scalars = Array(numberNormalized.unicodeScalars)
+        var result = ""
+        result.reserveCapacity(scalars.count)
+
+        for idx in scalars.indices {
+            var val = scalars[idx].value
 
             // 全角大写字母 0xFF21-0xFF3A (Ａ-Ｚ) -> 半角 0x0041-0x005A (A-Z)
             if val >= 0xFF21 && val <= 0xFF3A {
@@ -51,6 +58,18 @@ public enum BenchmarkNormalizer: Sendable {
                 continue
             }
 
+            // 开启数字规范化时保留小数点（两侧均为 ASCII 数字）与百分号 %
+            if numberNormalization {
+                if val == 0x0025 { // '%'
+                    result.append("%")
+                    continue
+                }
+                if val == 0x002E && isDecimalPoint(at: idx, in: scalars) { // '.'
+                    result.append(".")
+                    continue
+                }
+            }
+
             // 过滤标点符号与特殊字符
             if isPunctuationOrSymbol(char, scalar: convertedScalar) {
                 continue
@@ -63,6 +82,15 @@ public enum BenchmarkNormalizer: Sendable {
         }
 
         return result
+    }
+
+    private static func isDecimalPoint(at index: Int, in scalars: [UnicodeScalar]) -> Bool {
+        guard index > 0 && index + 1 < scalars.count else { return false }
+        return isASCIIDigit(scalars[index - 1]) && isASCIIDigit(scalars[index + 1])
+    }
+
+    private static func isASCIIDigit(_ scalar: UnicodeScalar) -> Bool {
+        scalar.value >= 0x0030 && scalar.value <= 0x0039
     }
 
     /// 判断是否为零宽字符或全角/特殊空白

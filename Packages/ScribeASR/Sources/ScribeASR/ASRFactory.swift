@@ -121,6 +121,8 @@ public enum ASRFactory {
                 whisperOptions.maxPromptTokens = options.maxPromptTokens
                 whisperOptions.weightedHotwords = options.weightedHotwords
                 whisperOptions.promptRepetitionSimilarityThreshold = options.promptRepetitionSimilarityThreshold
+                whisperOptions.modelCacheDirectory = options.modelCacheDirectory
+                whisperOptions.temperatureFallbackCount = options.whisperTemperatureFallbackCount
                 transcriber = WhisperEngine(
                     config: effectiveConfig,
                     modelName: options.modelName,
@@ -140,7 +142,9 @@ public enum ASRFactory {
                         config: effectiveConfig,
                         bufferLimit: options.appleSpeechBufferLimit,
                         enableScriptNormalization: options.enableScriptNormalization,
-                        scriptNormalizer: options.scriptNormalizer
+                        scriptNormalizer: options.scriptNormalizer,
+                        weightedHotwords: options.weightedHotwords,
+                        experimentalContextualStrings: options.appleExperimentalContextualStrings
                     )
                 } else {
                     if options.allowFallback {
@@ -150,6 +154,8 @@ public enum ASRFactory {
                         whisperOptions.maxPromptTokens = options.maxPromptTokens
                         whisperOptions.weightedHotwords = options.weightedHotwords
                         whisperOptions.promptRepetitionSimilarityThreshold = options.promptRepetitionSimilarityThreshold
+                        whisperOptions.modelCacheDirectory = options.modelCacheDirectory
+                        whisperOptions.temperatureFallbackCount = options.whisperTemperatureFallbackCount
                         transcriber = WhisperEngine(
                             config: effectiveConfig,
                             modelName: options.modelName,

@@ -166,7 +166,7 @@ public enum CaptureScopeMode: String, Codable, Sendable, CaseIterable, Identifia
 public struct SessionConfigurationSnapshot: Sendable, Equatable {
     /// 转写引擎偏好。
     public var enginePreference: EnginePreference
-    /// Whisper 模型名（`nil` 表示使用默认轻量模型）。
+    /// Whisper 模型名（`nil` 表示使用默认模型 `WhisperEngine.defaultModelName`）。
     public var whisperModelName: String?
     /// 是否启用 Whisper 中间推理（volatile 草稿）。
     public var enableInterimResults: Bool

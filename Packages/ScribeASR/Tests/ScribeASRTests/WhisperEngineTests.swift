@@ -595,6 +595,10 @@ final class WhisperEngineTests: XCTestCase {
         await engine.finish()
 
         let segments = try await collectTask.value
+        XCTAssertGreaterThanOrEqual(engine.backlogDropCount, 1)
+        XCTAssertGreaterThan(engine.backlogDroppedDurationSec, 0.0)
+        XCTAssertGreaterThanOrEqual(engine.inferenceCallCount, 1)
+        XCTAssertGreaterThanOrEqual(engine.totalInferenceDurationSec, 0.0)
         // 验证丢弃了最旧音频，第一个片段的起点在丢弃之后
         if let first = segments.first {
             XCTAssertGreaterThanOrEqual(first.start, 1.0, "First segment timestamp should reflect dropped oldest audio")
@@ -1404,6 +1408,398 @@ final class WhisperEngineTests: XCTestCase {
         let segments = try await collectTask.value
         XCTAssertEqual(segments.map(\.text), ["今天测试实时转写的延迟表现"])
         XCTAssertEqual(engine.droppedPromptRepetitionCount, 1)
+    }
+
+    // MARK: - 本地模型缓存解析与初始化诊断测试
+
+    private func makeCompleteWhisperModelDirectory(at root: URL, modelName: String) throws -> URL {
+        let modelDir = root.appendingPathComponent(modelName, isDirectory: true)
+        for component in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
+            let mlmodelc = modelDir.appendingPathComponent("\(component).mlmodelc", isDirectory: true)
+            try FileManager.default.createDirectory(at: mlmodelc, withIntermediateDirectories: true)
+            let bin = mlmodelc.appendingPathComponent("coremldata.bin", isDirectory: false)
+            try Data([0x01]).write(to: bin)
+        }
+        return modelDir
+    }
+
+    func testResolveModelConfiguration_DefaultCacheExists_ReturnsModelFolder() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scribe-cache-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let expectedDir = try makeCompleteWhisperModelDirectory(at: tempRoot, modelName: "openai_whisper-base")
+        let resolved = WhisperEngine.resolveModelConfiguration(
+            modelName: "openai_whisper-base",
+            modelFolder: nil,
+            cacheRootDirectory: nil,
+            defaultCacheDirectory: tempRoot
+        )
+
+        XCTAssertNil(resolved.modelName)
+        XCTAssertEqual(resolved.modelFolder, expectedDir.path)
+    }
+
+    func testResolveModelConfiguration_DefaultCacheMissingOrIncomplete_FallsBackToModelName() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scribe-cache-missing-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        // 1. 不存在
+        let missing = WhisperEngine.resolveModelConfiguration(
+            modelName: "openai_whisper-base",
+            modelFolder: nil,
+            cacheRootDirectory: nil,
+            defaultCacheDirectory: tempRoot
+        )
+        XCTAssertEqual(missing.modelName, "openai_whisper-base")
+        XCTAssertNil(missing.modelFolder)
+
+        // 2. 不完整（缺少 coremldata.bin）
+        let incompleteDir = tempRoot.appendingPathComponent("openai_whisper-large-v3", isDirectory: true)
+        for component in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
+            try FileManager.default.createDirectory(
+                at: incompleteDir.appendingPathComponent("\(component).mlmodelc", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+        let incomplete = WhisperEngine.resolveModelConfiguration(
+            modelName: "openai_whisper-large-v3",
+            modelFolder: nil,
+            cacheRootDirectory: nil,
+            defaultCacheDirectory: tempRoot
+        )
+        XCTAssertEqual(incomplete.modelName, "openai_whisper-large-v3")
+        XCTAssertNil(incomplete.modelFolder)
+    }
+
+    func testResolveModelConfiguration_CustomCacheRootDirectory_ResolvesCorrectly() throws {
+        let defaultRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scribe-default-empty-\(UUID().uuidString)", isDirectory: true)
+        let customRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scribe-custom-cache-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: defaultRoot)
+            try? FileManager.default.removeItem(at: customRoot)
+        }
+
+        let expectedDir = try makeCompleteWhisperModelDirectory(at: customRoot, modelName: WhisperEngine.defaultModelName)
+        let resolved = WhisperEngine.resolveModelConfiguration(
+            modelName: nil,
+            modelFolder: nil,
+            cacheRootDirectory: customRoot.path,
+            defaultCacheDirectory: defaultRoot
+        )
+
+        XCTAssertNil(resolved.modelName)
+        XCTAssertEqual(resolved.modelFolder, expectedDir.path)
+    }
+
+    func testResolveModelConfiguration_NilModelName_CacheHit_ResolvesToDefaultBaseModel() throws {
+        XCTAssertEqual(WhisperEngine.defaultModelName, "openai_whisper-base")
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scribe-nil-hit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let expectedDir = try makeCompleteWhisperModelDirectory(at: tempRoot, modelName: "openai_whisper-base")
+        let resolved = WhisperEngine.resolveModelConfiguration(
+            modelName: nil,
+            modelFolder: nil,
+            cacheRootDirectory: nil,
+            defaultCacheDirectory: tempRoot
+        )
+
+        XCTAssertNil(resolved.modelName)
+        XCTAssertEqual(resolved.modelFolder, expectedDir.path)
+    }
+
+    func testResolveModelConfiguration_NilModelName_CacheMiss_FallsBackToDefaultBaseModelName() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scribe-nil-miss-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        let resolved = WhisperEngine.resolveModelConfiguration(
+            modelName: nil,
+            modelFolder: nil,
+            cacheRootDirectory: nil,
+            defaultCacheDirectory: tempRoot
+        )
+
+        XCTAssertEqual(resolved.modelName, "openai_whisper-base")
+        XCTAssertNil(resolved.modelFolder)
+    }
+
+    func testResolveModelConfiguration_ExplicitModelFolderTakesPrecedence() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scribe-explicit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        _ = try makeCompleteWhisperModelDirectory(at: tempRoot, modelName: "openai_whisper-tiny")
+
+        let resolved = WhisperEngine.resolveModelConfiguration(
+            modelName: "openai_whisper-tiny",
+            modelFolder: "/custom/explicit/folder",
+            cacheRootDirectory: tempRoot.path,
+            defaultCacheDirectory: tempRoot
+        )
+
+        XCTAssertNil(resolved.modelName)
+        XCTAssertEqual(resolved.modelFolder, "/custom/explicit/folder")
+    }
+
+    func testStartBackendFactoryFailurePreservesErrorDescriptionInScribeError() async {
+        struct StubInitError: Error, CustomStringConvertible {
+            var description: String { "simulated offline proxy failure (-1004)" }
+        }
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let engine = WhisperEngine(
+            config: config,
+            modelName: "openai_whisper-base",
+            backendFactory: { _, _ in
+                throw StubInitError()
+            }
+        )
+
+        let collectTask = Task {
+            for try await _ in engine.segments {}
+        }
+
+        do {
+            try await engine.start(sessionOrigin: 100)
+            XCTFail("Expected start() to throw ScribeError.underlying")
+        } catch let error as ScribeError {
+            if case let .underlying(message) = error {
+                XCTAssertTrue(message.contains("WhisperKit init failed"), "Unexpected message: \(message)")
+                XCTAssertTrue(message.contains("StubInitError"), "Missing error type in: \(message)")
+                XCTAssertTrue(message.contains("simulated offline proxy failure (-1004)"), "Missing error detail in: \(message)")
+            } else {
+                XCTFail("Expected ScribeError.underlying, got \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        do {
+            _ = try await collectTask.value
+            XCTFail("Expected segments stream to throw")
+        } catch let error as ScribeError {
+            if case let .underlying(message) = error {
+                XCTAssertTrue(message.contains("simulated offline proxy failure (-1004)"))
+            } else {
+                XCTFail("Expected ScribeError.underlying, got \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected consumer error: \(error)")
+        }
+    }
+
+    func testStartWithCachedModelPassesResolvedFolderToBackendFactory() async throws {
+        let customRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scribe-factory-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: customRoot) }
+        let expectedDir = try makeCompleteWhisperModelDirectory(at: customRoot, modelName: "openai_whisper-base")
+
+        final class CapturedArgs: @unchecked Sendable {
+            var model: String?
+            var folder: String?
+        }
+        let captured = CapturedArgs()
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let options = WhisperEngineOptions(modelCacheDirectory: customRoot.path)
+        let engine = WhisperEngine(
+            config: config,
+            modelName: "openai_whisper-base",
+            options: options,
+            backendFactory: { model, folder in
+                captured.model = model
+                captured.folder = folder
+                return MockWhisperTranscriber(returnedSegments: [])
+            }
+        )
+
+        try await engine.start(sessionOrigin: 100)
+        await engine.finish()
+
+        XCTAssertNil(captured.model)
+        XCTAssertEqual(captured.folder, expectedDir.path)
+    }
+
+    func testDefaultOptionsPreservesWhisperKitTemperatureFallbackCount() async throws {
+        let defaultOptions = WhisperEngineOptions()
+        XCTAssertNil(defaultOptions.temperatureFallbackCount)
+
+        final class CapturedDecodeOptions: @unchecked Sendable {
+            var fallbackCounts: [Int] = []
+        }
+        let captured = CapturedDecodeOptions()
+        let mockBackend = MockWhisperTranscriber()
+        mockBackend.transcribeHandler = { _, decodeOptions in
+            if let count = decodeOptions?.temperatureFallbackCount {
+                captured.fallbackCounts.append(count)
+            }
+            return []
+        }
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let factoryOptions = ASRFactoryOptions(allowFallback: false, whisperBackend: mockBackend)
+        let transcriber = try await ASRFactory.make(config: config, options: factoryOptions)
+        try await transcriber.start(sessionOrigin: 1_000_000_000)
+
+        let buf = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.2)
+        transcriber.feed(TimedBuffer(buffer: buf, hostTime: 1_000_000_000))
+        await transcriber.finish()
+
+        XCTAssertEqual(captured.fallbackCounts.first, DecodingOptions().temperatureFallbackCount)
+    }
+
+    func testExplicitZeroTemperatureFallbackCountOverridesDecodingOptions() async throws {
+        final class CapturedDecodeOptions: @unchecked Sendable {
+            var fallbackCounts: [Int] = []
+        }
+        let captured = CapturedDecodeOptions()
+        let mockBackend = MockWhisperTranscriber()
+        mockBackend.transcribeHandler = { _, decodeOptions in
+            if let count = decodeOptions?.temperatureFallbackCount {
+                captured.fallbackCounts.append(count)
+            }
+            return []
+        }
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let factoryOptions = ASRFactoryOptions(
+            allowFallback: false,
+            whisperBackend: mockBackend,
+            whisperTemperatureFallbackCount: 0
+        )
+        let transcriber = try await ASRFactory.make(config: config, options: factoryOptions)
+        try await transcriber.start(sessionOrigin: 1_000_000_000)
+
+        let buf = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.2)
+        transcriber.feed(TimedBuffer(buffer: buf, hostTime: 1_000_000_000))
+        await transcriber.finish()
+
+        XCTAssertEqual(captured.fallbackCounts.first, 0)
+    }
+
+    /// KI-11：第 1 窗按 finalCutoff 将尾部重叠词延后给第 2 窗，当第 2 窗返回空串时，延后内容必须按原候选定稿输出且保持 B-3 id 稳定。
+    func testKI11_DeferredCandidatesFinalizedWhenNextWindowReturnsEmpty() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        var callIdx = 0
+        mockBackend.transcribeHandler = { _, _ in
+            callIdx += 1
+            if callIdx == 1 {
+                // 窗口 1（[0.0s, 5.0s]，finalCutoff = 4.0s）：
+                // w1..w2 在安全区内定稿；w3 落在 [4.1, 4.9] 被延后给下一窗。
+                let words = [
+                    WordTiming(word: "安全", tokens: [1], start: 0.2, end: 1.5, probability: 0.9),
+                    WordTiming(word: "内容", tokens: [2], start: 1.5, end: 3.5, probability: 0.9),
+                    WordTiming(word: "延后词", tokens: [3], start: 4.1, end: 4.9, probability: 0.9)
+                ]
+                let seg = TranscriptionSegment(id: 1, seek: 0, start: 0.2, end: 4.9, text: "安全内容延后词", words: words)
+                return [TranscriptionResult(text: "安全内容延后词", segments: [seg], language: "zh", timings: TranscriptionTimings())]
+            } else {
+                // 窗口 2 返回空结果
+                return []
+            }
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: true,
+            interimInterval: 10.0,
+            minInterimAudioDuration: 10.0
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        // 喂入 5.0s + 4.0s = 9.0s，触发窗口 1 ([0, 5]) 与窗口 2 ([4, 9])
+        let buf1 = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.2)
+        let buf2 = makeDummyBuffer(sampleRate: 16000, frames: 64000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf1, hostTime: sessionOrigin))
+        engine.feed(TimedBuffer(buffer: buf2, hostTime: sessionOrigin + timeConverter.secondsToTicks(5.0)))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        let finals = segments.filter(\.isFinal)
+        let volatiles = segments.filter { !$0.isFinal }
+
+        XCTAssertEqual(finals.map(\.text), ["安全内容", "延后词"], "下一窗为空时，延后候选必须定稿输出")
+        XCTAssertEqual(volatiles.count, 1)
+        XCTAssertEqual(volatiles[0].text, "延后词")
+        XCTAssertEqual(volatiles[0].id, finals[1].id, "延后候选补定稿时必须延续 volatile 的 B-3 稳定 id")
+    }
+
+    /// KI-11：下一窗仅产出更晚时间区间的内容（未覆盖延后区间）时，先将延后候选定稿输出再输出下一窗内容，时间戳单调且不冲突。
+    func testKI11_DeferredCandidatesFinalizedWhenNextWindowCoversOnlyLaterRange() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+
+        var callIdx = 0
+        mockBackend.transcribeHandler = { _, _ in
+            callIdx += 1
+            if callIdx == 1 {
+                let words = [
+                    WordTiming(word: "前半句", tokens: [1], start: 0.5, end: 3.5, probability: 0.9),
+                    WordTiming(word: "边界词", tokens: [2], start: 4.1, end: 4.8, probability: 0.9)
+                ]
+                let seg = TranscriptionSegment(id: 1, seek: 0, start: 0.5, end: 4.8, text: "前半句边界词", words: words)
+                return [TranscriptionResult(text: "前半句边界词", segments: [seg], language: "zh", timings: TranscriptionTimings())]
+            } else {
+                // 窗口 2 ([4.0s, 9.0s]) 仅在相对时间 [1.2s, 2.5s]（即绝对 [5.2s, 6.5s]）产出内容，未覆盖 [4.1s, 4.8s]
+                let words = [
+                    WordTiming(word: "后续新句", tokens: [3], start: 1.2, end: 2.5, probability: 0.9)
+                ]
+                let seg = TranscriptionSegment(id: 2, seek: 0, start: 1.2, end: 2.5, text: "后续新句", words: words)
+                return [TranscriptionResult(text: "后续新句", segments: [seg], language: "zh", timings: TranscriptionTimings())]
+            }
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 5.0,
+            overlapDuration: 1.0,
+            enableInterimResults: false
+        )
+        let timeConverter = TimeConverter()
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: timeConverter, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        let buf1 = makeDummyBuffer(sampleRate: 16000, frames: 80000, amplitude: 0.2)
+        let buf2 = makeDummyBuffer(sampleRate: 16000, frames: 64000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf1, hostTime: sessionOrigin))
+        engine.feed(TimedBuffer(buffer: buf2, hostTime: sessionOrigin + timeConverter.secondsToTicks(5.0)))
+        await engine.finish()
+
+        let segments = try await collectTask.value
+        let finals = segments.filter(\.isFinal)
+        XCTAssertEqual(finals.map(\.text), ["前半句", "边界词", "后续新句"])
+        XCTAssertLessThanOrEqual(finals[0].end, finals[1].start + 1e-4)
+        XCTAssertLessThanOrEqual(finals[1].end, finals[2].start + 1e-4)
     }
 }
 
