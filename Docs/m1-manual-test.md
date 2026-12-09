@@ -12,7 +12,7 @@
 |---|---|
 | 机器 / 系统 | 填写:型号、macOS 版本 |
 | 构建 | `pkill -x Scribe; xcodebuild -project App/Scribe.xcodeproj -scheme Scribe -configuration Release -derivedDataPath build build`,然后 `open build/Build/Products/Release/Scribe.app` |
-| 签名 | 当前为 ad-hoc(AGENTS.md 第 15 条):**每次重新构建后屏幕录制授权会失效(KI-3)**,需重新授权;建议构建一次后测完全部项 |
+| 签名 | 本机有 `App/Signing.local.xcconfig`(Apple Development)时重新构建授权保持;没有该文件则为 ad-hoc,每次构建后需重新授权屏幕录制(KI-3)。可用 `codesign -dv build/Build/Products/Release/Scribe.app 2>&1 \| grep -E "Signature\|TeamIdentifier"` 确认 |
 | 全新权限状态 | `tccutil reset ScreenCapture com.scribe.app`、`tccutil reset Microphone com.scribe.app` |
 | 数据库 | `~/Library/Application Support/Scribe/scribe.sqlite`;片段:`sqlite3 ~/Library/Application\ Support/Scribe/scribe.sqlite "select speaker, round(start,1), text from segments order by start desc limit 10;"` |
 | 日志 | `log show --last 10m --info --predicate 'subsystem BEGINSWITH "com.scribe" AND process == "Scribe"' \| grep -v debug.dylib \| tail -40` |

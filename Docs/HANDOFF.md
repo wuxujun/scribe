@@ -94,4 +94,5 @@
 - 2026-12-08 B-10(Agent-B,AppleSpeech contextualStrings 实验开关,验证 KI-9):✅ 验收通过(ScribeASR 148 测试);真机对照:开关开/关 4 条素材转写逐字相同,KI-9 结论为 contextualStrings 对 SpeechTranscriber 无效。
 - 2026-12-08 0-4 评测阶段小结写入 Docs/asr-benchmark.md 第 7 节(4 条素材;macOS 26 默认 AppleSpeech、Whisper 默认 base、KI-9 实测无效)。
 - 2026-12-08 第十批小改:F-8(Agent-F)✅ 已验收(App 112 测试);B-11(Agent-B)✅ 已验收(上限 111 取自 WhisperKit 常量;ScribeASR 150 测试)。第十批关闭。
-- 2026-12-08 m1-manual-test.md 第二版:47 项拆为 A 人工必测 33 项 / B 自检已覆盖 14 项(ID 不变);准备节签名说明改为 ad-hoc(KI-3)。
+- 2026-12-08 m1-manual-test.md 第二版:47 项拆为 A 人工必测 33 项 / B 自检已覆盖 14 项(ID 不变);准备节签名说明按是否有 Signing.local.xcconfig 区分(KI-3)。
+- 2026-12-08 known-issues:KI-3 改为已修复(本机固定签名,ad-hoc 为无本地配置时的预期行为),补 KI-4(Hardened Runtime 麦克风 entitlement,已修复)。
