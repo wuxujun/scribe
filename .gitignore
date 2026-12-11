@@ -24,3 +24,9 @@ Release/build/
 *.dmg
 # 命令行一键自检产物(S-4)
 SelfCheck/
+
+# Xcode build artifacts
+build/
+DerivedData/
+*.xcarchive
+*.dSYM
