@@ -120,8 +120,9 @@
 | R-B | B-12 → B-13 | ✅ 2026-12-13 已提交并推送(ScribeASR 164 测试;realtime CER 不变) |
 | R-A | A-7 合集 | ✅ 2026-12-13 已提交(ScribeCapture 64 测试;真机 vpio 待全量回归) |
 | R-D | deleteSegment → D-7 | ✅ 2026-12-13 已提交(ScribeStorage 98 测试) |
-| R-F | F-10 → F-11 → F-12 → F-13 → F-14 → F-15 → D-7b → F-16 复核 | ✅ 2026-12-13 8 个提交;功能代码齐全,App 134 测试(丢失前 157,缺 23 个回归测试,待 R-F 补测) |
+| R-F | F-10 → F-11 → F-12 → F-13 → F-14 → F-15 → D-7b → F-16 复核 | ✅ 2026-12-13 8 个提交 + R-F-tests(884039f),App 157 测试恢复至丢失前水平 |
 | R-G | G-6 | 依赖 R-F(F-14) |
 | 回归 | selfcheck.sh --speaker-test --speaker-aec | 全部完成后 |
 - 2026-12-13 推送事故:手动打包目录 Release/dist/dd(非 DerivedData 名)未被忽略,被 git add -A 提交,含 226 MB 包文件被 GitHub 拒绝。已 reset --soft origin/main 重排提交,.gitignore 增加 Release/dist/ 与 Release/internal/,推送成功(HEAD = origin/main)。规则:打包 / 构建输出目录必须位于已忽略路径;提交前 `git status` 核对无产物。
 - 2026-12-13 派发 R-F-tests(Agent-F,补回 App 回归测试至 ≥ 157)与 R-G6(Agent-G,selfcheck.sh 外放对照),可并行;完成后全量回归。
+- 2026-12-13 R-F-tests ✅(Agent-F,884039f):补回 23 个回归测试,App 157 测试全过;附带改动:handleSegmentMutation 改 internal(可测性)、scheduleAudioRecoveryIfNeeded 在刷新播放器前移除 recovering 标记(修复完成后详情立即可播放)。待 R-G6 后全量回归。
