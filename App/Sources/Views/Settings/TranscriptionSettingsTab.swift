@@ -344,12 +344,12 @@ public struct TranscriptionSettingsTab: View {
                             .foregroundColor(.orange)
                     }
 
-                    Text(decision.reason.description)
+                    Text(decision.reason.localizedDescription)
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
 
-                if let effectNote = decision.hotwordsEffectNote {
+                if let effectNote = decision.localizedHotwordsEffectNote() {
                     HStack(alignment: .top, spacing: 4) {
                         Image(systemName: "info.circle")
                             .font(.caption)

@@ -53,6 +53,7 @@
 		A5A1987B306B8EF2C3DB0F11 /* AppModelRecorderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AECFA67ED1DC880DF53B93F4 /* AppModelRecorderTests.swift */; };
 		A7ACA6CFC92A5C3FBDD8A401 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8650DE64B4BDACE4CDCEC84F /* Assets.xcassets */; };
 		A9E6D9303B9227C4E6090530 /* RunningApplicationProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5682EF8E9B9BE164489DE518 /* RunningApplicationProvider.swift */; };
+		AD62025070157BCCDDA5E0C2 /* AppLanguageBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E8DA7C0C9B7E983FF63DAF9 /* AppLanguageBootstrap.swift */; };
 		ADBE6102601D04871C9AE89B /* PermissionsWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A6DE8D40D41B256CB54777 /* PermissionsWindowController.swift */; };
 		B04D77221B203623C9424279 /* PermissionsRestartTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC28BE32BDBE41B5AE66776B /* PermissionsRestartTests.swift */; };
 		B0CB878D1F9A4320F64ED00A /* GlobalShortcutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74A408F2400AE317E3587B2A /* GlobalShortcutTests.swift */; };
@@ -121,6 +122,7 @@
 		5D7E0406F8D62F4859CD5A66 /* HotwordStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotwordStoreTests.swift; sourceTree = "<group>"; };
 		5E4C517398F14B5CA2285DA8 /* HistoryViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryViewModel.swift; sourceTree = "<group>"; };
 		5E72E7F2CA311271439810FB /* PermissionsGuideViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionsGuideViewModel.swift; sourceTree = "<group>"; };
+		5E8DA7C0C9B7E983FF63DAF9 /* AppLanguageBootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLanguageBootstrap.swift; sourceTree = "<group>"; };
 		60C351C975582E9DB6C20655 /* SubtitleWindowManaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleWindowManaging.swift; sourceTree = "<group>"; };
 		69C1C97C4C88437C2422121E /* AppModelRecorderReuseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModelRecorderReuseTests.swift; sourceTree = "<group>"; };
 		71C1810E50D0D2F41F6813B5 /* ScribeASR */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ScribeASR; path = ../Packages/ScribeASR; sourceTree = SOURCE_ROOT; };
@@ -220,6 +222,7 @@
 		24FAE29C5CB8F46468439BAF /* Models */ = {
 			isa = PBXGroup;
 			children = (
+				5E8DA7C0C9B7E983FF63DAF9 /* AppLanguageBootstrap.swift */,
 				E73605B3F98354F0E2ACD0AE /* AppModel.swift */,
 				72B4760B4892AF9B9F0C941C /* AppRelaunching.swift */,
 				382E6FFC1641E4D8E4CFB22D /* AppSelfCheck.swift */,
@@ -513,6 +516,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				881347FD578991845108BC0E /* AISettingsTab.swift in Sources */,
+				AD62025070157BCCDDA5E0C2 /* AppLanguageBootstrap.swift in Sources */,
 				26D9682607AFD370870E6FC5 /* AppModel.swift in Sources */,
 				EF7871086F9ECC83821725E4 /* AppRelaunching.swift in Sources */,
 				DBE8A35BF968B2D1A434C533 /* AppSelfCheck.swift in Sources */,

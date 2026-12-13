@@ -247,4 +247,33 @@ final class PackageLocalizationTests: XCTestCase {
             AppErrorLocalization.deduplicationKey(for: SessionError.underlying("boom"))
         )
     }
+
+    func testAppLanguageBootstrapSyncsAndRemovesAppleLanguages() {
+        let suiteName = "com.scribe.tests.appLanguage.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 默认未设置时应为 system，且移除 AppleLanguages
+        defaults.set(["fr"], forKey: "AppleLanguages")
+        let initial = AppLanguageBootstrap.syncAppleLanguages(in: defaults)
+        XCTAssertEqual(initial, .system)
+        XCTAssertNil(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"])
+
+        // 设置为 en
+        AppLanguageBootstrap.apply(.en, to: defaults)
+        XCTAssertEqual(defaults.string(forKey: SettingKey.appLanguage.rawValue), "en")
+        XCTAssertEqual(defaults.stringArray(forKey: "AppleLanguages"), ["en"])
+        XCTAssertEqual(AppLanguageBootstrap.syncAppleLanguages(in: defaults), .en)
+
+        // 设置为 zh-Hans
+        AppLanguageBootstrap.apply(.zhHans, to: defaults)
+        XCTAssertEqual(defaults.string(forKey: SettingKey.appLanguage.rawValue), "zh-Hans")
+        XCTAssertEqual(defaults.stringArray(forKey: "AppleLanguages"), ["zh-Hans"])
+        XCTAssertEqual(AppLanguageBootstrap.syncAppleLanguages(in: defaults), .zhHans)
+
+        // 切回 system 时移除 AppleLanguages
+        AppLanguageBootstrap.apply(.system, to: defaults)
+        XCTAssertEqual(defaults.string(forKey: SettingKey.appLanguage.rawValue), "system")
+        XCTAssertNil(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"])
+    }
 }

@@ -1,6 +1,10 @@
 name: Scribe
 options:
   bundleIdPrefix: com.scribe
+  developmentLanguage: en
+  knownRegions:
+    - zh-Hans
+    - en
   deploymentTarget:
     macOS: "15.0"
   xcodeVersion: "16.0"

@@ -15,7 +15,12 @@ public struct SettingsView: View {
         TabView {
             GeneralSettingsTab(
                 store: settingsStore,
-                updaterController: appModel.updaterController
+                updaterController: appModel.updaterController,
+                onRelaunch: {
+                    Task {
+                        await appModel.restartApp()
+                    }
+                }
             )
             .tabItem {
                 Label(NSLocalizedString("通用", comment: ""), systemImage: "gearshape")

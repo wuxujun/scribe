@@ -124,6 +124,11 @@ private final class OrderTrackingSessionRecorder: SessionRecording, @unchecked S
         await underlying.record(segment)
     }
 
+    func deleteSegment(id: UUID) async {
+        orderLog.record("recorder.deleteSegment")
+        await underlying.deleteSegment(id: id)
+    }
+
     func end(endedAt: Date, audioPath: String?) async {
         lock.withLock { _endedAudioPaths.append(audioPath) }
         orderLog.record("recorder.end(\(audioPath ?? "nil"))")

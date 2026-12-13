@@ -5,12 +5,14 @@ import SwiftUI
 @main
 struct ScribeApp: App {
     // KI-8 / S-3:作为单元测试宿主或命令行自检运行时,不自动弹权限引导、不注册全局快捷键
-    @State private var appModel = AppModel(
-        autoCheckPermissionsOnInit: !RuntimeEnvironment.isIsolated,
-        autoRegisterGlobalShortcuts: !RuntimeEnvironment.isIsolated
-    )
+    @State private var appModel: AppModel
 
     init() {
+        AppLanguageBootstrap.syncAppleLanguages(in: RuntimeEnvironment.appUserDefaults)
+        _appModel = State(initialValue: AppModel(
+            autoCheckPermissionsOnInit: !RuntimeEnvironment.isIsolated,
+            autoRegisterGlobalShortcuts: !RuntimeEnvironment.isIsolated
+        ))
         if RuntimeEnvironment.isSelfCheck {
             Task { @MainActor in
                 let code = await AppSelfCheckLauncher.runFromCommandLine(

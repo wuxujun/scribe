@@ -71,6 +71,8 @@ public final class SettingsStore {
     /// 是否保存录音音频（默认 false，不产生 .m4a 文件）。
     public static let defaultSaveAudioRecording: Bool = false
 
+    /// 应用界面语言（默认跟随系统）。
+    public static let defaultAppLanguage: AppLanguage = .system
     /// 是否自动检查更新（默认开启，对应 Info.plist `SUEnableAutomaticChecks = true`）。
     public nonisolated static let defaultAutomaticallyChecksForUpdates: Bool = true
 
@@ -400,7 +402,16 @@ public final class SettingsStore {
         }
     }
 
-    // MARK: - 通用 / 更新设置（立即生效）
+    // MARK: - 通用 / 语言与更新设置
+
+    /// 应用界面语言（持久化到 `settings` 表并同步 `AppleLanguages`，重启 Scribe 后生效）。
+    public var appLanguage: AppLanguage = defaultAppLanguage {
+        didSet {
+            guard !isApplyingLoadedValues else { return }
+            persist(appLanguage, forKey: .appLanguage)
+            AppLanguageBootstrap.apply(appLanguage, to: userDefaults)
+        }
+    }
 
     /// 是否自动检查更新（持久化到 `settings` 表，并与 `UpdaterController` 同步）。
     public var automaticallyChecksForUpdates: Bool = defaultAutomaticallyChecksForUpdates {
@@ -729,6 +740,15 @@ public final class SettingsStore {
                 key: .saveAudioRecording
             )
         }
+        if shouldApply(.appLanguage) {
+            self.appLanguage = decode(
+                AppLanguage.self,
+                from: rawSettings[.appLanguage],
+                defaultValue: Self.defaultAppLanguage,
+                key: .appLanguage
+            )
+            AppLanguageBootstrap.apply(self.appLanguage, to: userDefaults)
+        }
         if shouldApply(.automaticallyChecksForUpdates) {
             self.automaticallyChecksForUpdates = decode(
                 Bool.self,
@@ -795,7 +815,7 @@ public final class SettingsStore {
         do {
             availableRunningApplications = try await runningApplicationProvider.availableApplications(includeIcons: true)
         } catch {
-            runningApplicationsErrorMessage = error.localizedDescription
+            runningApplicationsErrorMessage = AppErrorLocalization.message(for: error)
             logger.warning("Failed to load running applications: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -925,7 +945,7 @@ public final class SettingsStore {
                 )
             }
         } catch {
-            aiConnectionTestState = .failure(error.localizedDescription)
+            aiConnectionTestState = .failure(AppErrorLocalization.message(for: error))
         }
     }
 

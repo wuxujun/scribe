@@ -920,7 +920,7 @@ public final class AppModel {
 
             let resolvedName: String
             if let preset = AppFilterPreset.meetingPresets.first(where: { $0.bundleIDs.contains(trimmed) }) {
-                resolvedName = preset.name
+                resolvedName = preset.localizedName
             } else if let runningApp = settingsStore.availableRunningApplications.first(where: { $0.bundleIdentifier == trimmed }) {
                 resolvedName = runningApp.applicationName
             } else {
@@ -945,24 +945,17 @@ public final class AppModel {
         if let scribeError = error as? ScribeError {
             handleScribeError(scribeError)
         } else {
-            self.errorMessage = error.localizedDescription
+            self.errorMessage = AppErrorLocalization.message(for: error)
         }
     }
 
     private func handleScribeError(_ error: ScribeError) {
-        switch error {
-        case let .permissionDenied(kind):
+        if case let .permissionDenied(kind) = error {
             self.permissionAlertKind = kind
             showPermissionsGuide()
-        case let .deviceUnavailable(msg):
-            self.errorMessage = "设备不可用: \(msg)"
-        case let .engineUnavailable(engine):
-            self.errorMessage = "转写引擎不可用: \(engine.rawValue)"
-        case let .unsupportedLocale(locale):
-            self.errorMessage = "不支持的语言区域: \(locale)"
-        case let .underlying(msg):
-            self.errorMessage = msg
+            return
         }
+        self.errorMessage = AppErrorLocalization.message(for: error)
     }
 
     private func startDurationTimer() {
@@ -1230,5 +1223,18 @@ extension AppModel: RecordingSessionControlling {
     public func stopSessionForRestart() async {
         await stop()
         await waitForPendingPersistence()
+    }
+
+    /// 重启应用（如切换语言或授权后）：若有活动会话则先弹窗确认停止并等待落盘，再启动新实例并退出当前进程。
+    public func restartApp(
+        relauncher: (any AppRelaunching)? = nil,
+        confirmStopRecording: (@MainActor () async -> Bool)? = nil
+    ) async {
+        if hasActiveSession {
+            let confirm = confirmStopRecording ?? confirmStopRecordingWithAlert
+            guard await confirm() else { return }
+            await stopSessionForRestart()
+        }
+        (relauncher ?? SystemAppRelauncher()).relaunch()
     }
 }

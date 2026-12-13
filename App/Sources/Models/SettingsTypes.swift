@@ -78,9 +78,43 @@ public struct SupportedLanguage: Identifiable, Sendable, Equatable, Hashable {
     }
 
     /// 当前支持的语言列表（首期仅提供 `zh-CN`）。
-    public static let allSupported: [SupportedLanguage] = [
-        SupportedLanguage(id: "zh-CN", displayName: "简体中文 (zh-CN)")
-    ]
+    public static var allSupported: [SupportedLanguage] {
+        allSupported(in: .main)
+    }
+
+    /// 使用指定 Bundle 解析支持的语言列表（便于测试指定语言资源）。
+    public static func allSupported(in bundle: Bundle) -> [SupportedLanguage] {
+        [
+            SupportedLanguage(
+                id: "zh-CN",
+                displayName: NSLocalizedString("简体中文 (zh-CN)", bundle: bundle, comment: "")
+            )
+        ]
+    }
+}
+
+/// 应用界面语言偏好（重启 Scribe 后生效）。
+public enum AppLanguage: String, Codable, Sendable, CaseIterable, Identifiable {
+    /// 跟随系统语言。
+    case system
+    /// 简体中文。
+    case zhHans = "zh-Hans"
+    /// 英文。
+    case en
+
+    public var id: String { rawValue }
+
+    /// 界面展示名称。
+    public var displayName: String {
+        switch self {
+        case .system:
+            return NSLocalizedString("跟随系统", comment: "")
+        case .zhHans:
+            return NSLocalizedString("简体中文", comment: "")
+        case .en:
+            return "English"
+        }
+    }
 }
 
 /// 可持久化编码的 sRGB 颜色值（用于字幕配色）。
@@ -266,5 +300,7 @@ public enum SettingKey: String, CaseIterable, Sendable {
     case globalShortcuts = "shortcuts.bindings"
 
     // 通用 / 更新
+    // 通用
+    case appLanguage = "general.appLanguage"
     case automaticallyChecksForUpdates = "general.automaticallyChecksForUpdates"
 }

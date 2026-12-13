@@ -101,7 +101,7 @@ public struct AudioSettingsTab: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Toggle(isOn: presetSelectionBinding(preset)) {
                                     VStack(alignment: .leading, spacing: 1) {
-                                        Text(preset.name)
+                                        Text(preset.localizedName)
                                         Text(preset.bundleIDs.joined(separator: ", "))
                                             .font(.caption2.monospaced())
                                             .foregroundColor(.secondary)
@@ -109,8 +109,8 @@ public struct AudioSettingsTab: View {
                                 }
                                 .toggleStyle(.checkbox)
 
-                                if preset.verificationNote.contains("待确认") {
-                                    Text(preset.verificationNote)
+                                if preset.isVerificationPending {
+                                    Text(preset.localizedVerificationNote)
                                         .font(.caption2)
                                         .foregroundColor(.orange)
                                         .padding(.leading, 20)

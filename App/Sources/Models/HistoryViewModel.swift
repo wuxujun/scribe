@@ -1117,7 +1117,7 @@ public final class HistoryViewModel {
                             actionTitle: actionTitle,
                             currentStep: event.currentStep,
                             totalSteps: event.totalSteps,
-                            message: event.message
+                            message: AIProgressLocalizer.message(for: event, operation: .summarize)
                         )
                     }
                 }
@@ -1148,7 +1148,7 @@ public final class HistoryViewModel {
                             actionTitle: NSLocalizedString("提取待办", comment: ""),
                             currentStep: event.currentStep,
                             totalSteps: event.totalSteps,
-                            message: event.message
+                            message: AIProgressLocalizer.message(for: event, operation: .extractActionItems)
                         )
                     }
                 }
@@ -1235,7 +1235,7 @@ public final class HistoryViewModel {
                             actionTitle: actionTitle,
                             currentStep: event.currentStep,
                             totalSteps: event.totalSteps,
-                            message: event.message
+                            message: AIProgressLocalizer.message(for: event, operation: .translate)
                         )
                     }
                 }
@@ -1308,7 +1308,7 @@ public final class HistoryViewModel {
                             actionTitle: actionTitle,
                             currentStep: event.currentStep,
                             totalSteps: event.totalSteps,
-                            message: event.message
+                            message: AIProgressLocalizer.message(for: event, mode: mode)
                         )
                     }
                 }

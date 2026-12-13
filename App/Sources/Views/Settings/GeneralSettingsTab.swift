@@ -4,14 +4,44 @@ import SwiftUI
 public struct GeneralSettingsTab: View {
     @Bindable public var store: SettingsStore
     public var updaterController: UpdaterController
+    public var onRelaunch: (() -> Void)?
 
-    public init(store: SettingsStore, updaterController: UpdaterController) {
+    public init(
+        store: SettingsStore,
+        updaterController: UpdaterController,
+        onRelaunch: (() -> Void)? = nil
+    ) {
         self.store = store
         self.updaterController = updaterController
+        self.onRelaunch = onRelaunch
     }
 
     public var body: some View {
         Form {
+            Section(NSLocalizedString("语言", comment: "")) {
+                Picker(NSLocalizedString("应用语言", comment: ""), selection: $store.appLanguage) {
+                    ForEach(AppLanguage.allCases) { language in
+                        Text(language.displayName).tag(language)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Text(NSLocalizedString("重启 Scribe 后生效", comment: ""))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    Button(NSLocalizedString("立即重启", comment: "")) {
+                        if let onRelaunch {
+                            onRelaunch()
+                        } else {
+                            SystemAppRelauncher().relaunch()
+                        }
+                    }
+                }
+            }
+
             Section(NSLocalizedString("软件更新", comment: "")) {
                 Toggle(
                     NSLocalizedString("自动检查更新", comment: ""),
