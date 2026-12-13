@@ -104,3 +104,49 @@ Scripts/appcast.sh
 1. 立即从分发服务器 / GitHub Releases 撤下新版本 `appcast.xml` 条目，恢复上一版本 `appcast.xml`（保留旧版 DMG 下载地址可用）。
 2. 如需彻底阻止新版本继续运行，在 Apple Developer 后台评估是否吊销特定构建（通常只需从 `appcast.xml` 下架并发布更高 `CFBundleVersion` 的修复版）。
 3. 在 `Docs/known-issues.md` 记录问题现象与受影响版本号。
+
+---
+
+## 8. 内部分发（无付费 Developer ID 账号）
+
+若尚未加入付费 Apple Developer Program（`Scripts/release.env` 中 `DEVELOPER_ID_APPLICATION` / `TEAM_ID` / `NOTARY_PROFILE` 留空），可使用 `Scripts/package-internal.sh` 打包内部测试 DMG（不改动也替代不了正式的 Developer ID + 公证流程）。
+
+- **打包命令**：
+  ```sh
+  # 预览全部命令
+  Scripts/package-internal.sh --dry-run
+
+  # 默认构建通用二进制（arm64 x86_64），优先沿用 App/Signing.local.xcconfig（Apple Development）
+  Scripts/package-internal.sh
+
+  # 若某架构失败，按提示显式回退（脚本不会静默降级）
+  Scripts/package-internal.sh --arch arm64
+
+  # 无证书环境强制 ad-hoc 签名（由内而外签名 Sparkle.framework 与 App，禁用 --deep）
+  Scripts/package-internal.sh --adhoc
+
+  # 指定已有 SwiftPM 依赖缓存目录（默认复用 build/SourcePackages）
+  Scripts/package-internal.sh --source-packages /path/to/SourcePackages
+
+  # 使用 Release/internal/SourcePackages 全新拉取依赖
+  Scripts/package-internal.sh --fresh-packages
+
+  # 离线模式（传递 -disableAutomaticPackageResolution，缓存缺失时直接报错）
+  Scripts/package-internal.sh --offline
+  ```
+- **依赖缓存与离线行为**：
+  - 默认通过 `-clonedSourcePackagesDirPath` 共用仓库 `build/SourcePackages`（不存在时自动创建并拉取），避免每次重建 `Release/internal/DerivedData` 重复拉取依赖。
+  - `--offline` 会传递 `-disableAutomaticPackageResolution`：若缓存缺失直接报错不联网；若 `Package.resolved` 版本与本地缓存不一致，`xcodebuild` 会报依赖解析失败而非自动联网更新（需在联网环境去掉 `--offline` 或用 `--fresh-packages` 刷新，或用 `--source-packages` 指定匹配缓存）。
+  - 若遇到网络/代理导致的拉取失败，请检查 `git config --get http.proxy` 与环境变量 `http_proxy` / `https_proxy` / `all_proxy`（脚本不会自动修改 git 或代理配置）。
+- **产物目录**：`Release/internal/`（不污染 `build/` 与 `Release/build/`）
+  - `Scribe-<version>-<build>-internal.dmg`（卷名 `Scribe`，内含 `Scribe.app`、`/Applications` 快捷方式、中英文 `安装说明.txt`）
+  - `Scribe-<version>-<build>-internal.dmg.sha256`
+  - `Scribe.app`、`Scribe.xcarchive`
+- **另一台 Mac 安装步骤**：
+  1. 挂载 DMG 并将 `Scribe.app` 拖入 `/Applications`。
+  2. 首次启动在「系统设置 → 隐私与安全性」点击「仍要打开」，或执行 `xattr -dr com.apple.quarantine /Applications/Scribe.app`。
+  3. 授予「麦克风」与「屏幕与系统音频录制」权限后重启 Scribe。
+  4. macOS 15 首次使用 Whisper 需联网下载 `base` 模型（约 140 MB）。
+- **限制**：
+  - 未公证，且不支持 Sparkle 自动更新（菜单中「检查更新…」自动保持禁用）。
+  - TCC 权限需每台机器单独授权；使用 `--adhoc` 签名重新打包覆盖安装后，需重新授权「屏幕与系统音频录制」。

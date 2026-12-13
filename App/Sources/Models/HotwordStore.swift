@@ -454,7 +454,7 @@ public final class HotwordStore {
             do {
                 let saved = try repo.saveHotword(HotwordRecord(id: nil, word: word, weight: weight))
                 if let assignedID = saved.id {
-                    await MainActor.run {
+                    await MainActor.run { [weak self] in
                         guard let self else { return }
                         if let idx = self.hotwords.firstIndex(where: { $0.id == temporaryID || $0.word.lowercased() == word.lowercased() }) {
                             self.hotwords[idx].id = assignedID

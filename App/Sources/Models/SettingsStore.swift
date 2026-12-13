@@ -72,7 +72,7 @@ public final class SettingsStore {
     public static let defaultSaveAudioRecording: Bool = false
 
     /// 是否自动检查更新（默认开启，对应 Info.plist `SUEnableAutomaticChecks = true`）。
-    public static let defaultAutomaticallyChecksForUpdates: Bool = true
+    public nonisolated static let defaultAutomaticallyChecksForUpdates: Bool = true
 
     /// 全局快捷键默认绑定表。
     public static let defaultShortcuts: [ShortcutAction: KeyCombination] = ShortcutAction.defaultBindings

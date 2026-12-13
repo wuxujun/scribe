@@ -447,7 +447,7 @@ public final class AppModel {
                 } catch {
                     // 数据库启动失败不阻塞转写，但必须可见（KI-6）
                     let description = error.localizedDescription
-                    await MainActor.run {
+                    await MainActor.run { [weak self] in
                         guard let self, self.currentSessionRecord?.id == sessionID else { return }
                         self.logger.error("SessionRecorder.begin failed: \(description, privacy: .public)")
                         self.persistenceWarning = NSLocalizedString("本次录制未能保存到历史", comment: "")
@@ -815,7 +815,7 @@ public final class AppModel {
                 audioPath = await writer.finish(updating: &updatingRecord, in: repo)
                 if let audioPath {
                     let updatedID = updatingRecord.id
-                    await MainActor.run {
+                    await MainActor.run { [weak self] in
                         guard let self, self.currentSessionRecord?.id == updatedID else { return }
                         self.currentSessionRecord?.audioPath = audioPath
                     }

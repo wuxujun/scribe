@@ -30,3 +30,7 @@ build/
 DerivedData/
 *.xcarchive
 *.dSYM
+
+# 内部打包产物(G-7 / 手动打包)
+Release/dist/
+Release/internal/
