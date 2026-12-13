@@ -368,4 +368,205 @@ final class SessionRecorderTests: XCTestCase {
         let allSessions = try await db.repository.fetchAllSessionsAsync()
         XCTAssertTrue(allSessions.isEmpty)
     }
+
+    /// 11. deleteSegment：移除未落盘 pending 片段与已落盘片段，并在删除失败时不抛错。
+    func testDeleteSegmentRemovesPendingAndPersistedAndSwallowsError() async throws {
+        let clock = TestClock()
+        let config = SessionRecorderConfiguration(batchSize: 20, flushInterval: 1000, maxBacklogSize: 500)
+        let controlledRepo = FlushControlledRepository(underlying: db.repository)
+        let recorder = SessionRecorder(repository: controlledRepo, configuration: config, clock: clock)
+
+        let session = SessionRecord(title: "deleteSegment 基础测试", startedAt: Date(), engine: .whisper)
+        try await recorder.begin(session: session)
+
+        let seg1 = Segment(speaker: .me, start: 0.0, end: 1.0, text: "待删未落盘", isFinal: true)
+        let seg2 = Segment(speaker: .remote, start: 1.0, end: 2.0, text: "保留片段", isFinal: true)
+        await recorder.record(seg1)
+        await recorder.record(seg2)
+
+        // 删除尚未落盘的 seg1
+        await recorder.deleteSegment(id: seg1.id)
+        var metrics = await recorder.metrics
+        XCTAssertEqual(metrics.pendingCount, 1)
+
+        // 冲刷并结束，验证仅 seg2 落盘
+        await recorder.end()
+        var inDb = try await db.repository.fetchSegmentsAsync(forSession: session.id)
+        XCTAssertEqual(inDb.map(\.id), [seg2.id])
+
+        // 注入删除失败：deleteSegment 不应抛错
+        controlledRepo.setShouldFailDeleteSegment(true)
+        await recorder.deleteSegment(id: seg2.id)
+        inDb = try await db.repository.fetchSegmentsAsync(forSession: session.id)
+        XCTAssertEqual(inDb.map(\.id), [seg2.id])
+
+        // 恢复正常删除：已落盘片段可被删除
+        controlledRepo.setShouldFailDeleteSegment(false)
+        await recorder.deleteSegment(id: seg2.id)
+        inDb = try await db.repository.fetchSegmentsAsync(forSession: session.id)
+        XCTAssertTrue(inDb.isEmpty)
+        metrics = await recorder.metrics
+        XCTAssertEqual(metrics.pendingCount, 0)
+    }
+
+    /// 12. flush 进行中调用 deleteSegment：必须等待在途 flush 完成后再删除，避免被在途 flush 回写复活。
+    func testDeleteSegmentDuringInFlightFlushWaitsForFlushCompletion() async throws {
+        let clock = TestClock()
+        let config = SessionRecorderConfiguration(batchSize: 20, flushInterval: 1000, maxBacklogSize: 500)
+        let controlledRepo = FlushControlledRepository(underlying: db.repository)
+        let recorder = SessionRecorder(repository: controlledRepo, configuration: config, clock: clock)
+
+        let session = SessionRecord(title: "flush 进行中 delete 测试", startedAt: Date(), engine: .whisper)
+        try await recorder.begin(session: session)
+
+        let seg1 = Segment(speaker: .me, start: 0.0, end: 1.0, text: "将被删除", isFinal: true)
+        let seg2 = Segment(speaker: .remote, start: 1.0, end: 2.0, text: "保留", isFinal: true)
+        await recorder.record(seg1)
+        await recorder.record(seg2)
+
+        // 阻塞 saveSegmentsAsync，模拟在途 flush
+        controlledRepo.pauseNextSaveSegments()
+        let flushTask = Task { await recorder.flush() }
+        await controlledRepo.waitUntilSaveSegmentsEntered()
+
+        // 在途 flush 尚未返回时发起 deleteSegment
+        let deleteTask = Task { await recorder.deleteSegment(id: seg1.id) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // 在途 flush 未结束前，绝不能提前调用 deleteSegmentAsync
+        let callsBeforeRelease = controlledRepo.deleteSegmentCallCount
+        XCTAssertEqual(callsBeforeRelease, 0)
+
+        // 放行在途 flush，等待 flush 与 deleteSegment 都完成
+        controlledRepo.resumeSaveSegments()
+        await flushTask.value
+        await deleteTask.value
+
+        XCTAssertEqual(controlledRepo.deleteSegmentCallCount, 1)
+        let metrics = await recorder.metrics
+        XCTAssertEqual(metrics.pendingCount, 0)
+
+        let inDb = try await db.repository.fetchSegmentsAsync(forSession: session.id)
+        XCTAssertEqual(inDb.map(\.id), [seg2.id])
+    }
+}
+
+private final class FlushControlledRepository: ScribeRepository, @unchecked Sendable {
+    private let underlying: any ScribeRepository
+    private let lock = NSLock()
+    private var shouldPauseSaveSegments = false
+    private var shouldFailDeleteSegment = false
+    private var _deleteSegmentCallCount = 0
+    private var saveEnteredContinuation: CheckedContinuation<Void, Never>?
+    private var saveEntered = false
+    private var saveReleaseContinuation: CheckedContinuation<Void, Never>?
+
+    init(underlying: any ScribeRepository) {
+        self.underlying = underlying
+    }
+
+    var deleteSegmentCallCount: Int {
+        lock.withLock { _deleteSegmentCallCount }
+    }
+
+    func setShouldFailDeleteSegment(_ fail: Bool) {
+        lock.withLock { shouldFailDeleteSegment = fail }
+    }
+
+    func pauseNextSaveSegments() {
+        lock.withLock {
+            shouldPauseSaveSegments = true
+            saveEntered = false
+        }
+    }
+
+    func waitUntilSaveSegmentsEntered() async {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                if saveEntered {
+                    continuation.resume()
+                } else {
+                    saveEnteredContinuation = continuation
+                }
+            }
+        }
+    }
+
+    func resumeSaveSegments() {
+        let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+            let c = saveReleaseContinuation
+            saveReleaseContinuation = nil
+            shouldPauseSaveSegments = false
+            return c
+        }
+        cont?.resume()
+    }
+
+    // MARK: - ScribeRepository
+
+    func insertSession(_ session: SessionRecord) throws { try underlying.insertSession(session) }
+    func updateSession(_ session: SessionRecord) throws { try underlying.updateSession(session) }
+    func saveSession(_ session: SessionRecord) throws { try underlying.saveSession(session) }
+    func deleteSession(id: UUID) throws { try underlying.deleteSession(id: id) }
+    func fetchSession(id: UUID) throws -> SessionRecord? { try underlying.fetchSession(id: id) }
+    func fetchAllSessions() throws -> [SessionRecord] { try underlying.fetchAllSessions() }
+    func saveSegment(_ segment: Segment, forSession sessionId: UUID) throws { try underlying.saveSegment(segment, forSession: sessionId) }
+    func saveSegments(_ segments: [Segment], forSession sessionId: UUID) throws { try underlying.saveSegments(segments, forSession: sessionId) }
+    func deleteSegment(id: UUID) throws { try underlying.deleteSegment(id: id) }
+    func deleteSegments(forSession sessionId: UUID) throws { try underlying.deleteSegments(forSession: sessionId) }
+    func fetchSegment(id: UUID) throws -> Segment? { try underlying.fetchSegment(id: id) }
+    func fetchStoredSegment(id: UUID) throws -> StoredSegment? { try underlying.fetchStoredSegment(id: id) }
+    func fetchSegments(forSession sessionId: UUID) throws -> [Segment] { try underlying.fetchSegments(forSession: sessionId) }
+    func fetchStoredSegments(forSession sessionId: UUID) throws -> [StoredSegment] { try underlying.fetchStoredSegments(forSession: sessionId) }
+    func fetchHotwords() throws -> [HotwordRecord] { try underlying.fetchHotwords() }
+    func saveHotword(_ hotword: HotwordRecord) throws -> HotwordRecord { try underlying.saveHotword(hotword) }
+    func deleteHotword(id: Int64) throws { try underlying.deleteHotword(id: id) }
+    func deleteHotword(word: String) throws { try underlying.deleteHotword(word: word) }
+    func settingValue(forKey key: String) throws -> String? { try underlying.settingValue(forKey: key) }
+    func setSettingValue(_ value: String?, forKey key: String) throws { try underlying.setSettingValue(value, forKey: key) }
+    func observeSessionsStream() -> AsyncStream<[SessionRecord]> { underlying.observeSessionsStream() }
+    func observeSegmentsStream(forSession sessionId: UUID) -> AsyncStream<[Segment]> { underlying.observeSegmentsStream(forSession: sessionId) }
+
+    func insertSessionAsync(_ session: SessionRecord) async throws { try await underlying.insertSessionAsync(session) }
+    func updateSessionAsync(_ session: SessionRecord) async throws { try await underlying.updateSessionAsync(session) }
+    func saveSessionAsync(_ session: SessionRecord) async throws { try await underlying.saveSessionAsync(session) }
+    func deleteSessionAsync(id: UUID) async throws { try await underlying.deleteSessionAsync(id: id) }
+    func fetchSessionAsync(id: UUID) async throws -> SessionRecord? { try await underlying.fetchSessionAsync(id: id) }
+    func fetchAllSessionsAsync() async throws -> [SessionRecord] { try await underlying.fetchAllSessionsAsync() }
+    func saveSegmentAsync(_ segment: Segment, forSession sessionId: UUID) async throws { try await underlying.saveSegmentAsync(segment, forSession: sessionId) }
+
+    func saveSegmentsAsync(_ segments: [Segment], forSession sessionId: UUID) async throws {
+        let shouldPause = lock.withLock { shouldPauseSaveSegments }
+        if shouldPause {
+            await withCheckedContinuation { (releaseCont: CheckedContinuation<Void, Never>) in
+                let enteredCont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    saveReleaseContinuation = releaseCont
+                    saveEntered = true
+                    let c = saveEnteredContinuation
+                    saveEnteredContinuation = nil
+                    return c
+                }
+                enteredCont?.resume()
+            }
+        }
+        try await underlying.saveSegmentsAsync(segments, forSession: sessionId)
+    }
+
+    func deleteSegmentAsync(id: UUID) async throws {
+        let shouldFail = lock.withLock {
+            _deleteSegmentCallCount += 1
+            return shouldFailDeleteSegment
+        }
+        if shouldFail {
+            throw StorageError.invalidData("Simulated deleteSegment failure")
+        }
+        try await underlying.deleteSegmentAsync(id: id)
+    }
+
+    func fetchSegmentsAsync(forSession sessionId: UUID) async throws -> [Segment] { try await underlying.fetchSegmentsAsync(forSession: sessionId) }
+    func fetchUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> [UnfinishedSession] { try await underlying.fetchUnfinishedSessions(excluding: activeSessionId) }
+    func recover(sessionId: UUID) async throws -> SessionRecord { try await underlying.recover(sessionId: sessionId) }
+    func discard(sessionId: UUID) async throws { try await underlying.discard(sessionId: sessionId) }
+    func cleanupEmptyUnfinishedSessions(excluding activeSessionId: UUID?) async throws -> Int { try await underlying.cleanupEmptyUnfinishedSessions(excluding: activeSessionId) }
+    func deleteAudio(sessionId: UUID) -> Bool { underlying.deleteAudio(sessionId: sessionId) }
 }

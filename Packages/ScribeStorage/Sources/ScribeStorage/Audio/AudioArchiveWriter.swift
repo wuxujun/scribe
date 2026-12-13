@@ -38,13 +38,27 @@ public final class AVAudioTrackFileWriter: AudioTrackFileWriting, @unchecked Sen
         }
         self.processingFormat = procFormat
 
-        let settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: bitRate,
-            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
-        ]
+        let settings: [String: Any]
+        if fileURL.pathExtension.lowercased() == "caf" {
+            // 录制期暂存 CAF：LPCM 16-bit 单声道，崩溃时已刷盘样本可直接修复头并恢复
+            settings = [
+                AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+        } else {
+            settings = [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: bitRate,
+                AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
+            ]
+        }
 
         self.audioFile = try AVAudioFile(
             forWriting: fileURL,
@@ -75,6 +89,9 @@ public final class AVAudioTrackFileWriter: AudioTrackFileWriting, @unchecked Sen
 
 /// 创建单轨音频文件写入器的工厂闭包类型（`(fileURL, sampleRate, bitRate) throws -> AudioTrackFileWriting`）。
 public typealias AudioTrackFileWriterFactory = @Sendable (URL, Double, Int) throws -> any AudioTrackFileWriting
+
+/// 单轨 CAF -> M4A 转码闭包类型（`(cafURL, m4aURL, sampleRate, bitRate) async throws -> Void`）。
+public typealias AudioTrackTranscoder = @Sendable (URL, URL, Double, Int) async throws -> Void
 
 /// `AudioArchiveWriter` 配置项。
 ///
@@ -290,6 +307,16 @@ public actor AudioArchiveWriter {
         Self.sessionDirectoryURL(for: sessionId, baseDirectoryURL: baseDirectoryURL)
     }
 
+    /// 我方（麦克风）录制期暂存 CAF 文件 `me.caf` 的绝对 URL。
+    public nonisolated var meStagingFileURL: URL {
+        sessionDirectoryURL.appendingPathComponent("me.caf", isDirectory: false)
+    }
+
+    /// 对方（系统声音）录制期暂存 CAF 文件 `remote.caf` 的绝对 URL。
+    public nonisolated var remoteStagingFileURL: URL {
+        sessionDirectoryURL.appendingPathComponent("remote.caf", isDirectory: false)
+    }
+
     /// 我方（麦克风）音频文件 `me.m4a` 的绝对 URL。
     public nonisolated var meFileURL: URL {
         sessionDirectoryURL.appendingPathComponent("me.m4a", isDirectory: false)
@@ -382,6 +409,7 @@ public actor AudioArchiveWriter {
     }
 
     private nonisolated let sharedState: SharedState
+    private nonisolated let transcoder: AudioTrackTranscoder
     private nonisolated let meContinuation: AsyncStream<QueuedAudioChunk>.Continuation
     private nonisolated let remoteContinuation: AsyncStream<QueuedAudioChunk>.Continuation
     private nonisolated let logger = Logger(subsystem: "com.scribe.storage", category: "AudioArchiveWriter")
@@ -406,6 +434,7 @@ public actor AudioArchiveWriter {
     ///     （单元测试环境下自动隔离到临时目录，生产环境下为系统 `Application Support`）。
     ///   - timeConverter: mach ticks 与秒的换算器，默认使用系统时基。
     ///   - fileWriterFactory: 单轨文件写入器工厂，默认使用 `AVAudioTrackFileWriter`（单元测试可注入故障替身）。
+    ///   - transcoder: `finish()` 时将暂存 `.caf` 转码为 `.m4a` 的执行器，默认使用 `AudioArchiveRecovery.transcodeCAFToM4A`。
     public init(
         sessionId: UUID,
         sessionOrigin: UInt64? = nil,
@@ -414,12 +443,21 @@ public actor AudioArchiveWriter {
         timeConverter: AudioHostTimeConverter = AudioHostTimeConverter(),
         fileWriterFactory: @escaping AudioTrackFileWriterFactory = { url, sampleRate, bitRate in
             try AVAudioTrackFileWriter(fileURL: url, sampleRate: sampleRate, bitRate: bitRate)
+        },
+        transcoder: @escaping AudioTrackTranscoder = { cafURL, m4aURL, sampleRate, bitRate in
+            try await AudioArchiveRecovery.transcodeCAFToM4A(
+                from: cafURL,
+                to: m4aURL,
+                sampleRate: sampleRate,
+                bitRate: bitRate
+            )
         }
     ) {
         self.sessionId = sessionId
         self.configuration = configuration
         self.timeConverter = timeConverter
         self.baseDirectoryURL = baseDirectoryURL ?? Self.defaultBaseDirectoryURL()
+        self.transcoder = transcoder
         let state = SharedState(initialOrigin: sessionOrigin)
         self.sharedState = state
 
@@ -437,13 +475,13 @@ public actor AudioArchiveWriter {
         self.remoteContinuation = remoteCont
 
         let sessionDir = Self.sessionDirectoryURL(for: sessionId, baseDirectoryURL: self.baseDirectoryURL)
-        let meURL = sessionDir.appendingPathComponent("me.m4a", isDirectory: false)
-        let remoteURL = sessionDir.appendingPathComponent("remote.m4a", isDirectory: false)
+        let meCAFURL = sessionDir.appendingPathComponent("me.caf", isDirectory: false)
+        let remoteCAFURL = sessionDir.appendingPathComponent("remote.caf", isDirectory: false)
         let logger = self.logger
 
         self.meWriterTask = Self.spawnTrackWriterTask(
             speaker: .me,
-            fileURL: meURL,
+            fileURL: meCAFURL,
             sessionDirectoryURL: sessionDir,
             stream: meStream,
             configuration: configuration,
@@ -454,7 +492,7 @@ public actor AudioArchiveWriter {
         )
         self.remoteWriterTask = Self.spawnTrackWriterTask(
             speaker: .remote,
-            fileURL: remoteURL,
+            fileURL: remoteCAFURL,
             sessionDirectoryURL: sessionDir,
             stream: remoteStream,
             configuration: configuration,
@@ -549,12 +587,35 @@ public actor AudioArchiveWriter {
             remoteWriterTask = nil
         }
 
+        await Self.finalizeTrack(
+            speaker: .me,
+            cafURL: meStagingFileURL,
+            m4aURL: meFileURL,
+            writtenFrames: completedMeTimeline.writtenFrames,
+            sampleRate: configuration.sampleRate,
+            bitRate: configuration.bitRate,
+            transcoder: transcoder,
+            sharedState: sharedState,
+            logger: logger
+        )
+        await Self.finalizeTrack(
+            speaker: .remote,
+            cafURL: remoteStagingFileURL,
+            m4aURL: remoteFileURL,
+            writtenFrames: completedRemoteTimeline.writtenFrames,
+            sampleRate: configuration.sampleRate,
+            bitRate: configuration.bitRate,
+            transcoder: transcoder,
+            sharedState: sharedState,
+            logger: logger
+        )
+
         isFinished = true
 
-        // 检查两个 .m4a 文件是否至少有一个存在于目录中
+        // 检查两个音轨是否至少有一个 .m4a 或保留的 .caf 存在于目录中
         let fm = FileManager.default
-        let hasMeFile = fm.fileExists(atPath: meFileURL.path)
-        let hasRemoteFile = fm.fileExists(atPath: remoteFileURL.path)
+        let hasMeFile = fm.fileExists(atPath: meFileURL.path) || fm.fileExists(atPath: meStagingFileURL.path)
+        let hasRemoteFile = fm.fileExists(atPath: remoteFileURL.path) || fm.fileExists(atPath: remoteStagingFileURL.path)
 
         guard hasMeFile || hasRemoteFile else {
             finishedRelativePath = nil
@@ -700,6 +761,40 @@ public actor AudioArchiveWriter {
     }
 
     // MARK: - 独立写入 Task 与 PCM 处理
+
+    private nonisolated static func finalizeTrack(
+        speaker: Speaker,
+        cafURL: URL,
+        m4aURL: URL,
+        writtenFrames: Int64,
+        sampleRate: Double,
+        bitRate: Int,
+        transcoder: @escaping AudioTrackTranscoder,
+        sharedState: SharedState,
+        logger: Logger
+    ) async {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: cafURL.path) else { return }
+
+        if writtenFrames <= 0 {
+            try? fm.removeItem(at: cafURL)
+            return
+        }
+
+        do {
+            try await Task.detached(priority: .utility) {
+                try await transcoder(cafURL, m4aURL, sampleRate, bitRate)
+            }.value
+            do {
+                try fm.removeItem(at: cafURL)
+            } catch {
+                logger.warning("AudioArchiveWriter transcoded \(m4aURL.lastPathComponent, privacy: .public) but failed to remove staging \(cafURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        } catch {
+            _ = sharedState.incrementWriteFailure()
+            logger.error("AudioArchiveWriter failed to transcode \(cafURL.lastPathComponent, privacy: .public) to \(m4aURL.lastPathComponent, privacy: .public) (speaker=\(speaker.rawValue, privacy: .public), CAF preserved): \(error.localizedDescription, privacy: .public)")
+        }
+    }
 
     private nonisolated static func spawnTrackWriterTask(
         speaker: Speaker,

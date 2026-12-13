@@ -116,6 +116,7 @@ public actor SessionRecorder {
     private var activeSession: SessionRecord?
     private var pendingSegments: [Segment] = []
     private var isFlushing: Bool = false
+    private var flushWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastFlushTime: Duration = .zero
     private var timerTask: Task<Void, Never>?
     private var phase: Phase = .idle
@@ -253,7 +254,10 @@ public actor SessionRecorder {
         guard !isFlushing else { return }
 
         isFlushing = true
-        defer { isFlushing = false }
+        defer {
+            isFlushing = false
+            resumeFlushWaiters()
+        }
 
         let batch = pendingSegments
         do {
@@ -279,6 +283,18 @@ public actor SessionRecorder {
             failureCount += 1
             logger.error("SessionRecorder write failure (count: \(self.failureCount, privacy: .public)): \(error.localizedDescription, privacy: .public)")
             checkBacklogLimit()
+        }
+    }
+
+    /// 删除指定 ID 的片段（先等待在途 flush 完成，再从待写缓冲与数据库中移除）。
+    /// - Parameter id: 待删除片段的 `UUID`。
+    public func deleteSegment(id: UUID) async {
+        await waitForFlushIfNeeded()
+        pendingSegments.removeAll { $0.id == id }
+        do {
+            try await repository.deleteSegmentAsync(id: id)
+        } catch {
+            logger.error("SessionRecorder failed to delete segment \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -313,9 +329,7 @@ public actor SessionRecorder {
 
     private func performEnd(endedAt: Date) async {
         // 等待 record 触发的批量写入完成（actor 重入期间 flush 会因 isFlushing 直接返回）
-        while isFlushing {
-            await Task.yield()
-        }
+        await waitForFlushIfNeeded()
         // 冲刷剩余待落盘片段（失败时再试一次）
         await flush()
         if !pendingSegments.isEmpty {
@@ -369,6 +383,22 @@ public actor SessionRecorder {
                 guard let self else { break }
                 await self.timerTick()
             }
+        }
+    }
+
+    private func waitForFlushIfNeeded() async {
+        guard isFlushing else { return }
+        await withCheckedContinuation { continuation in
+            flushWaiters.append(continuation)
+        }
+    }
+
+    private func resumeFlushWaiters() {
+        guard !flushWaiters.isEmpty else { return }
+        let waiters = flushWaiters
+        flushWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
         }
     }
 
