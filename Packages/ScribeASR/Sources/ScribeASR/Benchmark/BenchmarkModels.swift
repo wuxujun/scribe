@@ -26,6 +26,16 @@ public struct BenchmarkRunResult: Codable, Sendable, Equatable {
     public let totalInferenceDurationSec: Double
     /// 是否因推理过慢关闭了中间推理
     public let interimDegraded: Bool
+    /// 中间推理调用次数
+    public let interimCallCount: Int
+    /// 中间推理平均耗时（秒）
+    public let averageInterimInferenceSec: Double
+    /// 自适应有效中间推理间隔均值（秒）
+    public let averageEffectiveInterimIntervalSec: Double
+    /// 中间推理暂停次数
+    public let interimPauseCount: Int
+    /// 晚到被丢弃的中间推理次数
+    public let staleInterimDropped: Int
 
     public init(
         runIndex: Int,
@@ -39,7 +49,12 @@ public struct BenchmarkRunResult: Codable, Sendable, Equatable {
         backlogDropCount: Int = 0,
         inferenceCallCount: Int = 0,
         totalInferenceDurationSec: Double = 0.0,
-        interimDegraded: Bool = false
+        interimDegraded: Bool = false,
+        interimCallCount: Int = 0,
+        averageInterimInferenceSec: Double = 0.0,
+        averageEffectiveInterimIntervalSec: Double = 0.0,
+        interimPauseCount: Int = 0,
+        staleInterimDropped: Int = 0
     ) {
         self.runIndex = runIndex
         self.processingDurationSec = processingDurationSec
@@ -53,6 +68,11 @@ public struct BenchmarkRunResult: Codable, Sendable, Equatable {
         self.inferenceCallCount = inferenceCallCount
         self.totalInferenceDurationSec = totalInferenceDurationSec
         self.interimDegraded = interimDegraded
+        self.interimCallCount = interimCallCount
+        self.averageInterimInferenceSec = averageInterimInferenceSec
+        self.averageEffectiveInterimIntervalSec = averageEffectiveInterimIntervalSec
+        self.interimPauseCount = interimPauseCount
+        self.staleInterimDropped = staleInterimDropped
     }
 }
 
@@ -104,6 +124,16 @@ public struct BenchmarkItemResult: Codable, Sendable {
     public let totalInferenceDurationSec: Double
     /// 本次评测中是否因推理过慢关闭了中间推理（仅 Whisper 诊断字段，旧报告缺省为 false）
     public let interimDegraded: Bool
+    /// 中间推理调用次数（仅 Whisper 诊断字段，旧报告缺省为 0）
+    public let interimCallCount: Int
+    /// 中间推理平均耗时（秒，仅 Whisper 诊断字段，旧报告缺省为 0）
+    public let averageInterimInferenceSec: Double
+    /// 自适应有效中间推理间隔均值（秒，仅 Whisper 诊断字段，旧报告缺省为 0）
+    public let averageEffectiveInterimIntervalSec: Double
+    /// 中间推理暂停次数（仅 Whisper 诊断字段，旧报告缺省为 0）
+    public let interimPauseCount: Int
+    /// 晚到被丢弃的中间推理次数（仅 Whisper 诊断字段，旧报告缺省为 0）
+    public let staleInterimDropped: Int
     /// 重复评测次数（默认 1，旧报告缺省为 1）
     public let repeatCount: Int
     /// 多次重复评测的 CER 均值（单次时等于 `cerResult?.cer`）
@@ -143,6 +173,11 @@ public struct BenchmarkItemResult: Codable, Sendable {
         inferenceCallCount: Int = 0,
         totalInferenceDurationSec: Double = 0.0,
         interimDegraded: Bool = false,
+        interimCallCount: Int = 0,
+        averageInterimInferenceSec: Double = 0.0,
+        averageEffectiveInterimIntervalSec: Double = 0.0,
+        interimPauseCount: Int = 0,
+        staleInterimDropped: Int = 0,
         repeatCount: Int = 1,
         cerMean: Double? = nil,
         cerMin: Double? = nil,
@@ -174,6 +209,11 @@ public struct BenchmarkItemResult: Codable, Sendable {
         self.inferenceCallCount = inferenceCallCount
         self.totalInferenceDurationSec = totalInferenceDurationSec
         self.interimDegraded = interimDegraded
+        self.interimCallCount = interimCallCount
+        self.averageInterimInferenceSec = averageInterimInferenceSec
+        self.averageEffectiveInterimIntervalSec = averageEffectiveInterimIntervalSec
+        self.interimPauseCount = interimPauseCount
+        self.staleInterimDropped = staleInterimDropped
         self.repeatCount = max(1, repeatCount)
         self.cerMean = cerMean ?? cerResult?.cer
         self.cerMin = cerMin ?? cerResult?.cer
@@ -208,6 +248,11 @@ public struct BenchmarkItemResult: Codable, Sendable {
         self.inferenceCallCount = try container.decodeIfPresent(Int.self, forKey: .inferenceCallCount) ?? 0
         self.totalInferenceDurationSec = try container.decodeIfPresent(Double.self, forKey: .totalInferenceDurationSec) ?? 0.0
         self.interimDegraded = try container.decodeIfPresent(Bool.self, forKey: .interimDegraded) ?? false
+        self.interimCallCount = try container.decodeIfPresent(Int.self, forKey: .interimCallCount) ?? 0
+        self.averageInterimInferenceSec = try container.decodeIfPresent(Double.self, forKey: .averageInterimInferenceSec) ?? 0.0
+        self.averageEffectiveInterimIntervalSec = try container.decodeIfPresent(Double.self, forKey: .averageEffectiveInterimIntervalSec) ?? 0.0
+        self.interimPauseCount = try container.decodeIfPresent(Int.self, forKey: .interimPauseCount) ?? 0
+        self.staleInterimDropped = try container.decodeIfPresent(Int.self, forKey: .staleInterimDropped) ?? 0
         self.repeatCount = try container.decodeIfPresent(Int.self, forKey: .repeatCount) ?? 1
         self.cerMean = try container.decodeIfPresent(Double.self, forKey: .cerMean) ?? self.cerResult?.cer
         self.cerMin = try container.decodeIfPresent(Double.self, forKey: .cerMin) ?? self.cerResult?.cer

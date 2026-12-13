@@ -435,4 +435,16 @@ final class ASRFactoryTests: XCTestCase {
             WhisperHotwordPromptBuilder.maxAllowedPromptTokens
         )
     }
+
+    func testASRFactoryOptionsWhisperEnableInterimResultsPassedThrough() async throws {
+        XCTAssertFalse(ASRFactoryOptions().whisperEnableInterimResults)
+
+        let env15 = MockASREnvironment(macOSMajorVersion: 15, isAppleSpeechAvailable: false)
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let factoryOptions = ASRFactoryOptions(whisperEnableInterimResults: true)
+
+        let transcriber = try await ASRFactory.make(config: config, options: factoryOptions, environment: env15)
+        let whisperEngine = try XCTUnwrap(transcriber as? WhisperEngine)
+        XCTAssertTrue(whisperEngine.options.enableInterimResults)
+    }
 }

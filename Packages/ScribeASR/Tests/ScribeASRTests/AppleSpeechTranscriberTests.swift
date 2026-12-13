@@ -1,4 +1,5 @@
 import AVFoundation
+import os
 import ScribeCore
 import ScribeCoreTesting
 import XCTest
@@ -741,6 +742,167 @@ final class AppleSpeechTranscriberTests: XCTestCase {
             AppleSpeechTranscriber.buildContextualStrings(hotwords: ["Suno"], maxCount: 0),
             []
         )
+    }
+
+    func testStartCancellationRethrowsOriginalErrorAndFinishesSegmentsNormally() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        final class CancellingStartRunner: AppleSpeechRunnerProtocol, @unchecked Sendable {
+            func isLocaleSupported(_ locale: Locale) async -> Bool {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                return true
+            }
+            func downloadAssetsIfNeeded(for locale: Locale) async throws {}
+            func bestAvailableAudioFormat(for locale: Locale) async -> AVAudioFormat? {
+                AudioConverter.standard16kMonoFloat32
+            }
+            func run(
+                config: ASRConfig,
+                sessionOrigin: UInt64,
+                timeConverter: TimeConverter,
+                bufferStream: AsyncStream<TimedBuffer>,
+                segmentSink: @Sendable @escaping (Segment) -> Void
+            ) async throws {}
+            func finalizeAndFinishThroughEndOfInput() async throws {}
+        }
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .appleSpeech, speaker: .me)
+        let transcriber = AppleSpeechTranscriber(config: config, runner: CancellingStartRunner())
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in transcriber.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        let startTask = Task {
+            try await transcriber.start(sessionOrigin: 100)
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        startTask.cancel()
+
+        do {
+            try await startTask.value
+            XCTFail("Expected start() to rethrow CancellationError")
+        } catch is CancellationError {
+            // Expected: original CancellationError is preserved
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        let segs = try await collectTask.value
+        XCTAssertTrue(segs.isEmpty)
+    }
+
+    func testRunCancellationFinishesSegmentsWithoutThrowingOrRebuilding() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        final class CancellingRunRunner: AppleSpeechRunnerProtocol, @unchecked Sendable {
+            func isLocaleSupported(_ locale: Locale) async -> Bool { true }
+            func downloadAssetsIfNeeded(for locale: Locale) async throws {}
+            func bestAvailableAudioFormat(for locale: Locale) async -> AVAudioFormat? {
+                AudioConverter.standard16kMonoFloat32
+            }
+            func run(
+                config: ASRConfig,
+                sessionOrigin: UInt64,
+                timeConverter: TimeConverter,
+                bufferStream: AsyncStream<TimedBuffer>,
+                segmentSink: @Sendable @escaping (Segment) -> Void
+            ) async throws {
+                throw URLError(.cancelled)
+            }
+            func finalizeAndFinishThroughEndOfInput() async throws {}
+        }
+
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .appleSpeech, speaker: .remote)
+        let transcriber = AppleSpeechTranscriber(
+            config: config,
+            runner: CancellingRunRunner(),
+            recoveryOptions: AppleSpeechRecoveryOptions(maxRebuildRetries: 3, retryDelays: [0.01])
+        )
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in transcriber.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        try await transcriber.start(sessionOrigin: 100)
+        let segs = try await collectTask.value
+        XCTAssertTrue(segs.isEmpty)
+        XCTAssertEqual(transcriber.rebuildCount, 0)
+        await transcriber.finish()
+    }
+
+    func testCoordinateAnalyzerTasksReportsRealErrorOnceAndCancelsSiblings() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        struct BoomError: Error, Equatable {}
+        let cancelCount = OSAllocatedUnfairLock(initialState: 0)
+
+        do {
+            try await DefaultAppleSpeechRunner.coordinateAnalyzerTasks(
+                feedOperation: {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                },
+                analyzerOperation: {
+                    throw BoomError()
+                },
+                resultsOperation: {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                },
+                hasInputEnded: { false },
+                onCancel: {
+                    cancelCount.withLock { $0 += 1 }
+                }
+            )
+            XCTFail("Expected BoomError")
+        } catch is BoomError {
+            // Expected single original error
+        } catch {
+            XCTFail("Expected BoomError, got \(error)")
+        }
+        XCTAssertGreaterThanOrEqual(cancelCount.withLock { $0 }, 1)
+    }
+
+    func testCoordinateAnalyzerTasksPropagatesCancellationWithoutUnexpectedStopError() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("AppleSpeechTranscriber requires macOS 26.0+")
+        }
+
+        let task = Task {
+            try await DefaultAppleSpeechRunner.coordinateAnalyzerTasks(
+                feedOperation: {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                },
+                analyzerOperation: {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                },
+                resultsOperation: {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                },
+                hasInputEnded: { false },
+                onCancel: {}
+            )
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        task.cancel()
+
+        do {
+            try await task.value
+            XCTFail("Expected cancellation")
+        } catch {
+            XCTAssertTrue(ASRErrorClassifier.isCancellation(error), "Expected cancellation error, got \(error)")
+        }
     }
 }
 #endif

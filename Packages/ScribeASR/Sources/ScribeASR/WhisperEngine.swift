@@ -126,39 +126,122 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
     private let _segmentsStream: AsyncThrowingStream<Segment, Error>
     private let _segmentsContinuation: AsyncThrowingStream<Segment, Error>.Continuation
 
+    private let postProcessLock = NSLock()
     private let stateLock = NSLock()
+    private let inferenceGate = WhisperInferenceGate()
     private var isStarted = false
     private var isFinished = false
     private var sessionOrigin: UInt64 = 0
 
     private var bufferStreamContinuation: AsyncStream<TimedBuffer>.Continuation?
     private var processingTask: Task<Void, Never>?
+    private var inFlightInterimTask: Task<Void, Never>?
+    private var isInterimInFlight = false
+    private var windowGeneration: UInt64 = 0
     private var backend: (any WhisperTranscribing)?
     private let backendFactory: BackendFactory?
     private let audioConverter = AudioConverter(targetFormat: AudioConverter.standard16kMonoFloat32)
     private let deduplicator: TextOverlapDeduplicator
     private let idTracker = SegmentIdTracker()
+    private var emittedFinalIds: Set<UUID> = []
+    private var pendingDeferredCandidates: [Segment] = []
 
     private let logger = Logger(subsystem: "com.scribe.asr", category: "WhisperEngine")
     private var lastDropLogHostTime: UInt64 = 0
     private var lastBacklogLogHostTime: UInt64 = 0
 
+    private var interimEMAInferenceSec: Double?
+    private var effectiveInterimIntervalSec: TimeInterval = 1.0
+    private var _lastInferenceDurationSec: TimeInterval = 0.0
+    private var _isInterimDegradedDueToSlowInference: Bool = false
+    private var _wasInterimDegradedDueToSlowInference: Bool = false
+    private var _inferenceCallCount: Int = 0
+    private var _totalInferenceDurationSec: TimeInterval = 0.0
+    private var _droppedPromptRepetitionCount: Int = 0
+    private var _interimCallCount: Int = 0
+    private var _totalInterimInferenceSec: TimeInterval = 0.0
+    private var _totalEffectiveInterimIntervalSec: TimeInterval = 0.0
+    private var _interimPauseCount: Int = 0
+    private var _staleInterimDropped: Int = 0
+
     /// 最近一次模型推理的耗时（秒）。
-    public private(set) var lastInferenceDurationSec: TimeInterval = 0.0
-    /// 是否因推理过慢（> interimInterval）而临时跳过中间推理。
-    public private(set) var isInterimDegradedDueToSlowInference: Bool = false
-    /// 本次会话是否曾因推理过慢而触发中间推理降级（用于诊断）。
-    public private(set) var wasInterimDegradedDueToSlowInference: Bool = false
+    public var lastInferenceDurationSec: TimeInterval {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastInferenceDurationSec
+    }
+    /// 是否因推理过慢而暂停常规中间推理（暂停期间每 `maxInterimInterval` 音频探测一次）。
+    public var isInterimDegradedDueToSlowInference: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isInterimDegradedDueToSlowInference
+    }
+    /// 本次会话是否曾因推理过慢而触发中间推理暂停（用于诊断）。
+    public var wasInterimDegradedDueToSlowInference: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _wasInterimDegradedDueToSlowInference
+    }
     /// 积压丢弃总时长（秒，仅在积压超过 `backlogDropThreshold` 时累计）。
     public private(set) var backlogDroppedDurationSec: TimeInterval = 0.0
     /// 积压丢弃次数（仅在积压超过 `backlogDropThreshold` 时累计）。
     public private(set) var backlogDropCount: Int = 0
     /// 窗口推理调用总次数（含 final 与 interim）。
-    public private(set) var inferenceCallCount: Int = 0
+    public var inferenceCallCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _inferenceCallCount
+    }
     /// 窗口推理累计耗时（秒，含 final 与 interim）。
-    public private(set) var totalInferenceDurationSec: TimeInterval = 0.0
+    public var totalInferenceDurationSec: TimeInterval {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _totalInferenceDurationSec
+    }
     /// 因输出与热词解码提示高度重合（复读提示幻觉）而被丢弃的片段计数（任务 B-5）。
-    public private(set) var droppedPromptRepetitionCount: Int = 0
+    public var droppedPromptRepetitionCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _droppedPromptRepetitionCount
+    }
+    /// 中间推理调用总次数。
+    public var interimCallCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _interimCallCount
+    }
+    /// 中间推理平均耗时（秒）。
+    public var averageInterimInferenceSec: TimeInterval {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard _interimCallCount > 0 else { return 0.0 }
+        return _totalInterimInferenceSec / Double(_interimCallCount)
+    }
+    /// 自适应有效中间推理间隔均值（秒）。
+    public var averageEffectiveInterimIntervalSec: TimeInterval {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard _interimCallCount > 0 else { return 0.0 }
+        return _totalEffectiveInterimIntervalSec / Double(_interimCallCount)
+    }
+    /// 中间推理因过慢触发暂停的次数。
+    public var interimPauseCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _interimPauseCount
+    }
+    /// 因晚到（generation 过期、时间落在已定稿区间或同 id final→volatile 回退）被丢弃的中间推理计数。
+    public var staleInterimDropped: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _staleInterimDropped
+    }
+    /// 当前自适应有效中间推理间隔（秒）。
+    public var effectiveInterimInterval: TimeInterval {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return effectiveInterimIntervalSec
+    }
     /// 当前会话实际生效的热词解码提示构建结果（用于诊断与测试验证）。
     public private(set) var activePromptBuildResult: WhisperHotwordPromptBuilder.BuildResult?
 
@@ -202,6 +285,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         self.timeConverter = timeConverter
         self.bufferLimit = max(1, bufferLimit)
         self.options = options
+        self.effectiveInterimIntervalSec = options.interimInterval
         self.deduplicator = TextOverlapDeduplicator(
             maxTailCompareLength: options.fuzzyOverlapMaxTailLength,
             minFuzzyOverlapLength: options.fuzzyOverlapMinMatchLength,
@@ -221,6 +305,8 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
     // MARK: - 同步状态管理方法
 
     private func syncMarkStarted(sessionOrigin: UInt64) throws {
+        postProcessLock.lock()
+        defer { postProcessLock.unlock() }
         stateLock.lock()
         defer { stateLock.unlock() }
         if isStarted {
@@ -231,8 +317,123 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         }
         self.sessionOrigin = sessionOrigin
         self.isStarted = true
+        self.windowGeneration = 0
+        self.isInterimInFlight = false
+        self.inFlightInterimTask = nil
+        self.interimEMAInferenceSec = nil
+        self.effectiveInterimIntervalSec = options.interimInterval
         self.deduplicator.reset()
         self.idTracker.reset()
+        self.emittedFinalIds.removeAll(keepingCapacity: false)
+        self.pendingDeferredCandidates.removeAll(keepingCapacity: false)
+    }
+
+    private func syncBumpWindowGeneration() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        windowGeneration &+= 1
+    }
+
+    private func syncCurrentInterimTriggerState() -> (interval: TimeInterval, isInFlight: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let interval = _isInterimDegradedDueToSlowInference ? options.maxInterimInterval : effectiveInterimIntervalSec
+        return (interval, isInterimInFlight)
+    }
+
+    private func syncTryBeginInterimTask() -> UInt64? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard isStarted, !isFinished, !isInterimInFlight else { return nil }
+        isInterimInFlight = true
+        return windowGeneration
+    }
+
+    private func syncStoreInFlightInterimTask(_ task: Task<Void, Never>) {
+        stateLock.lock()
+        let shouldCancel = isFinished || !isStarted
+        if !shouldCancel {
+            inFlightInterimTask = task
+        }
+        stateLock.unlock()
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    private func syncClearInterimInFlight() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        isInterimInFlight = false
+        inFlightInterimTask = nil
+    }
+
+    private func syncTakeInFlightInterimTask() -> Task<Void, Never>? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let task = inFlightInterimTask
+        inFlightInterimTask = nil
+        isInterimInFlight = false
+        return task
+    }
+
+    private func cancelAndAwaitInFlightInterim() async {
+        if let task = syncTakeInFlightInterimTask() {
+            task.cancel()
+            await task.value
+        }
+    }
+
+    private func syncRecordFinalInferenceCompletion(durationSec: TimeInterval) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        _lastInferenceDurationSec = durationSec
+        _inferenceCallCount += 1
+        _totalInferenceDurationSec += durationSec
+    }
+
+    func syncRecordInterimInferenceCompletion(durationSec: TimeInterval, usedEffectiveInterval: TimeInterval) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        _lastInferenceDurationSec = durationSec
+        _inferenceCallCount += 1
+        _totalInferenceDurationSec += durationSec
+
+        _interimCallCount += 1
+        _totalInterimInferenceSec += durationSec
+        _totalEffectiveInterimIntervalSec += usedEffectiveInterval
+
+        let alpha = options.interimEMAAlpha
+        let nextEMA: Double
+        if let prev = interimEMAInferenceSec {
+            nextEMA = alpha * durationSec + (1.0 - alpha) * prev
+        } else {
+            nextEMA = durationSec
+        }
+        interimEMAInferenceSec = nextEMA
+
+        let k = options.interimAdaptiveFactor
+        let minInterval = options.interimInterval
+        let maxInterval = options.maxInterimInterval
+        let clamped = min(max(nextEMA * k, minInterval), maxInterval)
+        effectiveInterimIntervalSec = clamped
+
+        if nextEMA * k > maxInterval {
+            if !_isInterimDegradedDueToSlowInference {
+                _isInterimDegradedDueToSlowInference = true
+                _wasInterimDegradedDueToSlowInference = true
+                _interimPauseCount += 1
+                logger.warning(
+                    "Whisper interim EMA*k (\(nextEMA * k, format: .fixed(precision: 2), privacy: .public)s) > maxInterimInterval (\(maxInterval, format: .fixed(precision: 2), privacy: .public)s); pausing regular interim and probing every \(maxInterval, format: .fixed(precision: 2), privacy: .public)s"
+                )
+            }
+        } else if _isInterimDegradedDueToSlowInference && nextEMA <= (maxInterval / k) {
+            _isInterimDegradedDueToSlowInference = false
+            logger.info(
+                "Whisper interim EMA (\(nextEMA, format: .fixed(precision: 2), privacy: .public)s) <= max/k (\(maxInterval / k, format: .fixed(precision: 2), privacy: .public)s); resuming adaptive interim (interval=\(clamped, format: .fixed(precision: 2), privacy: .public)s)"
+            )
+        }
     }
 
     private func syncSetupBufferStream(_ continuation: AsyncStream<TimedBuffer>.Continuation) {
@@ -394,6 +595,9 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                         self.backend = WhisperKitBackend(whisperKit: wk)
                     }
                 } catch {
+                    if ASRErrorClassifier.isCancellation(error) {
+                        throw error
+                    }
                     let errorType = String(describing: type(of: error))
                     let errorDescription = String(describing: error)
                     logger.error("WhisperKit init failed (type=\(errorType, privacy: .public)): \(errorDescription, privacy: .public)")
@@ -412,9 +616,15 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                 await self.processAudioStream(bufferStream)
             }
         } catch {
-            let scribeError = (error as? ScribeError) ?? ScribeError.underlying(error.localizedDescription)
             let bContinuation = syncHandleFailureAndTerminate()
             bContinuation?.finish()
+            if ASRErrorClassifier.isCancellation(error) {
+                let errorType = String(describing: type(of: error))
+                logger.info("WhisperEngine start cancelled (speaker=\(self.config.speaker.rawValue, privacy: .public), errorType=\(errorType, privacy: .public))")
+                _segmentsContinuation.finish()
+                throw error
+            }
+            let scribeError = ASRErrorClassifier.wrapAsScribeError(error)
             _segmentsContinuation.finish(throwing: scribeError)
             throw scribeError
         }
@@ -494,7 +704,6 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
         var windowStartRelSec: TimeInterval = 0.0
         var hasInitializedWindowTime = false
         var lastInterimSampleCount = 0
-        var pendingDeferredCandidates: [Segment] = []
 
         let windowSamples = Int(options.windowDuration * 16000.0)
         let overlapSamples = Int(options.overlapDuration * 16000.0)
@@ -551,22 +760,21 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                     // 检测设备断开或暂停恢复后的大时间间隙（> 0.3s）
                     let expectedRelSec = windowStartRelSec + (Double(accumulatedSamples.count) / 16000.0)
                     if (bufferRelSec - expectedRelSec) > 0.3 {
+                        syncBumpWindowGeneration()
                         // 刷新前一个时间段的音频
                         if !AudioVAD.isEntirelySilent(
                             samples: accumulatedSamples,
                             frameSamples: frameSamples,
                             silenceThreshold: options.vadSilenceRMSThreshold
                         ) {
-                            try await transcribeAndDeduplicate(
+                            try await runFinalInference(
                                 samples: accumulatedSamples,
                                 chunkStartRelSec: windowStartRelSec,
                                 backend: backend,
-                                decodeOptions: decodeOptions,
-                                isFinal: true,
-                                pendingDeferredCandidates: &pendingDeferredCandidates
+                                decodeOptions: decodeOptions
                             )
                         } else {
-                            flushPendingDeferredCandidates(&pendingDeferredCandidates)
+                            syncFlushPendingDeferredCandidates()
                         }
                         accumulatedSamples.removeAll(keepingCapacity: true)
                         syncUpdateAccumulatedDuration(samplesCount: 0)
@@ -579,6 +787,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
 
                 // 4. 积压丢弃：当待处理音频超过阈值时丢弃最旧音频
                 if accumulatedSamples.count > maxBacklogSamples {
+                    syncBumpWindowGeneration()
                     let excess = accumulatedSamples.count - maxBacklogSamples
                     accumulatedSamples.removeFirst(excess)
                     let droppedSec = Double(excess) / 16000.0
@@ -602,6 +811,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                         )
 
                         if let cutIndex = vadResult.earlyCutSampleIndex {
+                            syncBumpWindowGeneration()
                             let chunkSamples = Array(accumulatedSamples[0..<cutIndex])
                             let chunkStart = windowStartRelSec
 
@@ -610,13 +820,11 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                             windowStartRelSec += Double(cutIndex) / 16000.0
                             lastInterimSampleCount = max(0, lastInterimSampleCount - cutIndex)
 
-                            try await transcribeAndDeduplicate(
+                            try await runFinalInference(
                                 samples: chunkSamples,
                                 chunkStartRelSec: chunkStart,
                                 backend: backend,
-                                decodeOptions: decodeOptions,
-                                isFinal: true,
-                                pendingDeferredCandidates: &pendingDeferredCandidates
+                                decodeOptions: decodeOptions
                             )
                             continue
                         }
@@ -624,6 +832,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
 
                     // 1. 滑动窗口：到达窗口上限
                     if accumulatedSamples.count >= windowSamples {
+                        syncBumpWindowGeneration()
                         let windowSlice = Array(accumulatedSamples[0..<windowSamples])
                         let chunkStart = windowStartRelSec
 
@@ -645,18 +854,16 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                             let finalCutoff: TimeInterval? = overlapSamples > 0
                                 ? chunkStart + Double(stepSamples) / 16000.0
                                 : nil
-                            try await transcribeAndDeduplicate(
+                            try await runFinalInference(
                                 samples: windowSlice,
                                 chunkStartRelSec: chunkStart,
                                 backend: backend,
                                 decodeOptions: decodeOptions,
-                                isFinal: true,
-                                finalCutoffSec: finalCutoff,
-                                pendingDeferredCandidates: &pendingDeferredCandidates
+                                finalCutoffSec: finalCutoff
                             )
                         } else {
                             // KI-11：下一窗整窗静音被跳过时，把上一窗延后的候选按原样定稿输出，避免漏字
-                            flushPendingDeferredCandidates(&pendingDeferredCandidates)
+                            syncFlushPendingDeferredCandidates()
                         }
                         continue
                     }
@@ -664,17 +871,15 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                     break
                 }
 
-                // 3. 中间推理：在窗口尚未结束时输出 volatile（isFinal = false）草稿
+                // 3. 自适应中间推理：独立 Task 执行，单在途门控，通过 WhisperInferenceGate 与 final 串行（final 优先）
                 if options.enableInterimResults {
                     let minSamples = Int(options.minInterimAudioDuration * 16000.0)
-                    let intervalSamples = Int(options.interimInterval * 16000.0)
-                    let safeMarginSamples = max(intervalSamples, Int(lastInferenceDurationSec * 16000.0 * 1.5))
-                    let remainingWindowSamples = windowSamples - accumulatedSamples.count
+                    let (triggerIntervalSec, inFlight) = syncCurrentInterimTriggerState()
+                    let intervalSamples = Int(triggerIntervalSec * 16000.0)
 
-                    let shouldTrigger = accumulatedSamples.count >= minSamples
+                    let shouldTrigger = !inFlight
+                        && accumulatedSamples.count >= minSamples
                         && (accumulatedSamples.count - lastInterimSampleCount) >= intervalSamples
-                        && remainingWindowSamples >= safeMarginSamples
-                        && !isInterimDegradedDueToSlowInference
 
                     if shouldTrigger {
                         let isSilent = AudioVAD.isEntirelySilent(
@@ -684,19 +889,59 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                         )
                         if !isSilent {
                             lastInterimSampleCount = accumulatedSamples.count
-                            var unusedPending: [Segment] = []
-                            try await transcribeAndDeduplicate(
-                                samples: accumulatedSamples,
-                                chunkStartRelSec: windowStartRelSec,
-                                backend: backend,
-                                decodeOptions: decodeOptions,
-                                isFinal: false,
-                                pendingDeferredCandidates: &unusedPending
-                            )
+                            let interimSamples = accumulatedSamples
+                            let interimStartRelSec = windowStartRelSec
+                            let interimChunkEndSec = interimStartRelSec + Double(interimSamples.count) / 16000.0
+                            let interimDecodeOptions = decodeOptions
+                            if let capturedGeneration = syncTryBeginInterimTask() {
+                                let interimTask = Task { [weak self] in
+                                    guard let self else { return }
+                                    defer { self.syncClearInterimInFlight() }
+                                    do {
+                                        let startTicks = mach_absolute_time()
+                                        let results = try await self.inferenceGate.withLock(isFinal: false) {
+                                            try await backend.transcribe(
+                                                audioArray: interimSamples,
+                                                decodeOptions: interimDecodeOptions
+                                            )
+                                        }
+                                        if Task.isCancelled { return }
+                                        let endTicks = mach_absolute_time()
+                                        let durationSec = self.timeConverter.ticksToSeconds(
+                                            endTicks >= startTicks ? endTicks - startTicks : 0
+                                        )
+                                        self.syncRecordInterimInferenceCompletion(
+                                            durationSec: durationSec,
+                                            usedEffectiveInterval: triggerIntervalSec
+                                        )
+                                        self.syncPostProcessAndEmit(
+                                            results: results,
+                                            chunkStartRelSec: interimStartRelSec,
+                                            chunkDurationSec: Double(interimSamples.count) / 16000.0,
+                                            isFinal: false,
+                                            finalCutoffSec: nil,
+                                            expectedGeneration: capturedGeneration,
+                                            chunkEndSec: interimChunkEndSec
+                                        )
+                                    } catch {
+                                        if ASRErrorClassifier.isCancellation(error) {
+                                            return
+                                        }
+                                        self.logger.warning(
+                                            "WhisperEngine interim inference failed (speaker=\(self.config.speaker.rawValue, privacy: .public)): \(ASRErrorClassifier.safeErrorDescription(error), privacy: .public)"
+                                        )
+                                    }
+                                }
+                                syncStoreInFlightInterimTask(interimTask)
+                            }
                         }
                     }
                 }
             }
+
+            // 流结束收尾：先递增 generation 并取消等待在途 interim，再处理尾部剩余音频
+            syncBumpWindowGeneration()
+            await cancelAndAwaitInFlightInterim()
 
             // 处理尾部剩余音频（finish 时）
             if !accumulatedSamples.isEmpty {
@@ -706,70 +951,108 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                     silenceThreshold: options.vadSilenceRMSThreshold
                 )
                 if !isSilent {
-                    try await transcribeAndDeduplicate(
+                    try await runFinalInference(
                         samples: accumulatedSamples,
                         chunkStartRelSec: windowStartRelSec,
                         backend: backend,
-                        decodeOptions: decodeOptions,
-                        isFinal: true,
-                        pendingDeferredCandidates: &pendingDeferredCandidates
+                        decodeOptions: decodeOptions
                     )
                 }
                 accumulatedSamples.removeAll(keepingCapacity: false)
                 syncUpdateAccumulatedDuration(samplesCount: 0)
             }
             // KI-11：若流结束时仍有未解决的延后候选（如尾窗为空或静音），在此定稿输出
-            flushPendingDeferredCandidates(&pendingDeferredCandidates)
+            syncFlushPendingDeferredCandidates()
         } catch {
+            syncBumpWindowGeneration()
+            await cancelAndAwaitInFlightInterim()
             syncUpdateAccumulatedDuration(samplesCount: 0)
-            let scribeError = (error as? ScribeError) ?? ScribeError.underlying("Whisper transcription failed: \(error.localizedDescription)")
             let bContinuation = syncHandleFailureAndTerminate()
             bContinuation?.finish()
+            if ASRErrorClassifier.isCancellation(error) {
+                let errorType = String(describing: type(of: error))
+                logger.info("WhisperEngine cancelled; finishing segments stream normally (speaker=\(self.config.speaker.rawValue, privacy: .public), errorType=\(errorType, privacy: .public))")
+                _segmentsContinuation.finish()
+                return
+            }
+            let scribeError = ASRErrorClassifier.wrapAsScribeError(error)
+            logger.error("WhisperEngine failed (speaker=\(self.config.speaker.rawValue, privacy: .public)): \(ASRErrorClassifier.safeErrorDescription(error), privacy: .public)")
             _segmentsContinuation.finish(throwing: scribeError)
         }
     }
 
-    private func transcribeAndDeduplicate(
+    private func runFinalInference(
         samples: [Float],
         chunkStartRelSec: TimeInterval,
         backend: any WhisperTranscribing,
         decodeOptions: DecodingOptions,
-        isFinal: Bool,
-        finalCutoffSec: TimeInterval? = nil,
-        pendingDeferredCandidates: inout [Segment]
+        finalCutoffSec: TimeInterval? = nil
     ) async throws {
         let startTicks = mach_absolute_time()
-        let results = try await backend.transcribe(
-            audioArray: samples,
-            decodeOptions: decodeOptions
-        )
+        let results = try await inferenceGate.withLock(isFinal: true) {
+            try await backend.transcribe(
+                audioArray: samples,
+                decodeOptions: decodeOptions
+            )
+        }
         let endTicks = mach_absolute_time()
         let durationSec = timeConverter.ticksToSeconds(endTicks >= startTicks ? endTicks - startTicks : 0)
-        lastInferenceDurationSec = durationSec
-        inferenceCallCount += 1
-        totalInferenceDurationSec += durationSec
+        syncRecordFinalInferenceCompletion(durationSec: durationSec)
+
+        syncPostProcessAndEmit(
+            results: results,
+            chunkStartRelSec: chunkStartRelSec,
+            chunkDurationSec: Double(samples.count) / 16000.0,
+            isFinal: true,
+            finalCutoffSec: finalCutoffSec,
+            expectedGeneration: nil,
+            chunkEndSec: nil
+        )
+    }
+
+    /// 统一在 `postProcessLock` 内完成去重、稳定 ID 分配与片段发送。
+    /// 锁序约定：仅在 `postProcessLock` 内短暂获取 `stateLock`，绝不反向。
+    func syncPostProcessAndEmit(
+        results: [TranscriptionResult],
+        chunkStartRelSec: TimeInterval,
+        chunkDurationSec: TimeInterval,
+        isFinal: Bool,
+        finalCutoffSec: TimeInterval?,
+        expectedGeneration: UInt64?,
+        chunkEndSec: TimeInterval?
+    ) {
+        postProcessLock.lock()
+        defer { postProcessLock.unlock() }
+
+        let lastFinalEnd = deduplicator.lastFinalEnd
 
         if !isFinal {
-            if durationSec > options.interimInterval {
-                isInterimDegradedDueToSlowInference = true
-                wasInterimDegradedDueToSlowInference = true
-                logger.warning("Whisper interim inference took \(durationSec, format: .fixed(precision: 2), privacy: .public)s > interimInterval \(self.options.interimInterval, format: .fixed(precision: 2), privacy: .public)s. Skipping subsequent interim inferences.")
+            if let expectedGeneration {
+                stateLock.lock()
+                let currentGeneration = windowGeneration
+                if currentGeneration != expectedGeneration {
+                    _staleInterimDropped += 1
+                    stateLock.unlock()
+                    return
+                }
+                stateLock.unlock()
             }
-        } else {
-            // 若后续 final 推理耗时恢复在安全阈值内，恢复中间推理
-            if durationSec <= options.interimInterval {
-                isInterimDegradedDueToSlowInference = false
+            if let chunkEndSec, chunkEndSec <= lastFinalEnd {
+                stateLock.lock()
+                _staleInterimDropped += 1
+                stateLock.unlock()
+                return
             }
         }
 
-        let lastFinalEnd = deduplicator.lastFinalEnd
-        let chunkDurationSec = Double(samples.count) / 16000.0
         var primaryCandidates: [Segment] = []
         var deferredCandidates: [Segment] = []
+        var sawRawNonEmptySegment = false
 
         for result in results {
             for segment in result.segments {
                 if options.enableWordTimestamps, let words = segment.words, !words.isEmpty {
+                    sawRawNonEmptySegment = true
                     // 2. 词级时间戳裁剪：丢弃 start < 上一个已定稿 final 的 end 的词
                     let keptWords = words.filter { word in
                         let wStart = max(0, chunkStartRelSec + TimeInterval(word.start))
@@ -825,8 +1108,14 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
 
                     guard !shouldDropAsPromptRepetition(normalizedText) else { continue }
 
+                    sawRawNonEmptySegment = true
                     let segStart = max(0, chunkStartRelSec + TimeInterval(segment.start))
                     let segEnd = max(segStart, chunkStartRelSec + TimeInterval(segment.end))
+
+                    // 段级（非 wordTimestamps）volatile 过滤：若片段结束时间不晚于已定稿边界，丢弃以避免晚到覆盖
+                    if !isFinal && segEnd <= lastFinalEnd + 1e-4 {
+                        continue
+                    }
 
                     if isFinal, let cutoff = finalCutoffSec, segStart >= cutoff - 1e-4, segEnd > cutoff + 1e-4 {
                         // 1. 窗口末尾不定稿：无词级时间戳时，仅当片段起止均落在尾部重叠区（start >= cutoff）
@@ -888,7 +1177,7 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
             )
 
             for seg in stableFinals {
-                _segmentsContinuation.yield(seg)
+                syncEmitSegmentLocked(seg)
             }
 
             pendingDeferredCandidates = deferredCandidates
@@ -903,11 +1192,24 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                         lastFinalEnd: deduplicator.lastFinalEnd
                     )
                     for seg in stableDeferred {
-                        _segmentsContinuation.yield(seg)
+                        syncEmitSegmentLocked(seg)
                     }
                 }
             }
+
+            // final 定稿处递增 generation，确保任何在定稿前开始的晚到 interim 不会覆盖已定稿状态
+            stateLock.lock()
+            windowGeneration &+= 1
+            stateLock.unlock()
         } else {
+            if primaryCandidates.isEmpty {
+                if sawRawNonEmptySegment {
+                    stateLock.lock()
+                    _staleInterimDropped += 1
+                    stateLock.unlock()
+                }
+                return
+            }
             let deduplicatedVolatiles = deduplicator.deduplicate(segments: primaryCandidates, isFinal: false)
             if !deduplicatedVolatiles.isEmpty {
                 let stableVolatiles = idTracker.assignStableIds(
@@ -916,13 +1218,15 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
                     lastFinalEnd: deduplicator.lastFinalEnd
                 )
                 for seg in stableVolatiles {
-                    _segmentsContinuation.yield(seg)
+                    syncEmitSegmentLocked(seg)
                 }
             }
         }
     }
 
-    private func flushPendingDeferredCandidates(_ pendingDeferredCandidates: inout [Segment]) {
+    private func syncFlushPendingDeferredCandidates() {
+        postProcessLock.lock()
+        defer { postProcessLock.unlock() }
         guard !pendingDeferredCandidates.isEmpty else { return }
         let finalizedDeferred = pendingDeferredCandidates.map { seg in
             Segment(
@@ -944,7 +1248,23 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
             lastFinalEnd: deduplicator.lastFinalEnd
         )
         for seg in stableFinals {
-            _segmentsContinuation.yield(seg)
+            syncEmitSegmentLocked(seg)
+        }
+    }
+
+    /// 必须在 `postProcessLock` 内调用。记录已发送的 final id，拦截同 id `final → volatile` 回退。
+    private func syncEmitSegmentLocked(_ segment: Segment) {
+        if segment.isFinal {
+            emittedFinalIds.insert(segment.id)
+            _segmentsContinuation.yield(segment)
+        } else {
+            if emittedFinalIds.contains(segment.id) {
+                stateLock.lock()
+                _staleInterimDropped += 1
+                stateLock.unlock()
+                return
+            }
+            _segmentsContinuation.yield(segment)
         }
     }
 
@@ -1004,9 +1324,12 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
             similarityThreshold: options.promptRepetitionSimilarityThreshold
         )
         if isRepetition {
-            droppedPromptRepetitionCount += 1
+            stateLock.lock()
+            _droppedPromptRepetitionCount += 1
+            let totalDropped = _droppedPromptRepetitionCount
+            stateLock.unlock()
             logger.info(
-                "WhisperEngine dropped segment highly overlapping with hotword prompt (speaker=\(self.config.speaker.rawValue, privacy: .public), totalDropped=\(self.droppedPromptRepetitionCount, privacy: .public))"
+                "WhisperEngine dropped segment highly overlapping with hotword prompt (speaker=\(self.config.speaker.rawValue, privacy: .public), totalDropped=\(totalDropped, privacy: .public))"
             )
         }
         return isRepetition
@@ -1018,5 +1341,78 @@ public final class WhisperEngine: Transcriber, @unchecked Sendable {
     public static func sanitizeSpecialTokens(_ text: String) -> String {
         text.replacingOccurrences(of: "<\\|.*?\\|>", with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// 串行化 `backend.transcribe` 调用并保证 `final` 优先唤醒的推理门控 actor。
+actor WhisperInferenceGate {
+    private enum Priority: Int {
+        case interim = 0
+        case final = 1
+    }
+
+    private struct Waiter {
+        let id: UInt64
+        let priority: Priority
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private var isBusy = false
+    private var nextWaiterId: UInt64 = 0
+    private var waiters: [Waiter] = []
+
+    func withLock<T: Sendable>(
+        isFinal: Bool,
+        operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        try await acquire(priority: isFinal ? .final : .interim)
+        defer { release() }
+        return try await operation()
+    }
+
+    private func acquire(priority: Priority) async throws {
+        try Task.checkCancellation()
+        if !isBusy {
+            isBusy = true
+            return
+        }
+
+        let waiterId = nextWaiterId
+        nextWaiterId &+= 1
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                waiters.append(Waiter(id: waiterId, priority: priority, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterId) }
+        }
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: idx)
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func release() {
+        if let bestIndex = waiters.indices.max(by: { lhs, rhs in
+            let l = waiters[lhs]
+            let r = waiters[rhs]
+            if l.priority.rawValue != r.priority.rawValue {
+                return l.priority.rawValue < r.priority.rawValue
+            }
+            return l.id > r.id
+        }) {
+            let next = waiters.remove(at: bestIndex)
+            next.continuation.resume()
+        } else {
+            isBusy = false
+        }
     }
 }

@@ -226,6 +226,16 @@ struct ASRBenchmarkMain {
                 } else if let cer = item.cerResult {
                     print(String(format: " - %@ [%@] CER=%.2f%% (S=%d D=%d I=%d / N=%d)", item.id, targetName, cer.cer * 100.0, cer.substitutions, cer.deletions, cer.insertions, cer.referenceLength))
                 }
+                if feedMode == .realtime && item.engine == "whisper" {
+                    print(String(
+                        format: "   [realtime interim] calls=%d avgInference=%.3fs avgEffectiveInterval=%.3fs pauses=%d staleDropped=%d",
+                        item.interimCallCount,
+                        item.averageInterimInferenceSec,
+                        item.averageEffectiveInterimIntervalSec,
+                        item.interimPauseCount,
+                        item.staleInterimDropped
+                    ))
+                }
             }
         }
         print("==================================================")

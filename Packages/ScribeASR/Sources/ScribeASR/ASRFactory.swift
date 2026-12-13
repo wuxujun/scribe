@@ -123,6 +123,7 @@ public enum ASRFactory {
                 whisperOptions.promptRepetitionSimilarityThreshold = options.promptRepetitionSimilarityThreshold
                 whisperOptions.modelCacheDirectory = options.modelCacheDirectory
                 whisperOptions.temperatureFallbackCount = options.whisperTemperatureFallbackCount
+                whisperOptions.enableInterimResults = options.whisperEnableInterimResults
                 transcriber = WhisperEngine(
                     config: effectiveConfig,
                     modelName: options.modelName,
@@ -156,6 +157,7 @@ public enum ASRFactory {
                         whisperOptions.promptRepetitionSimilarityThreshold = options.promptRepetitionSimilarityThreshold
                         whisperOptions.modelCacheDirectory = options.modelCacheDirectory
                         whisperOptions.temperatureFallbackCount = options.whisperTemperatureFallbackCount
+                whisperOptions.enableInterimResults = options.whisperEnableInterimResults
                         transcriber = WhisperEngine(
                             config: effectiveConfig,
                             modelName: options.modelName,

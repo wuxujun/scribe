@@ -56,6 +56,9 @@ public struct ASRFactoryOptions: Sendable {
     /// Whisper 解码温度回退次数上限（默认 nil，保持 WhisperKit 默认值；设为 0 可关闭温度回退以获得确定性结果）。
     public var whisperTemperatureFallbackCount: Int?
 
+    /// 是否开启 Whisper 窗口内中间推理并输出 volatile（isFinal = false）草稿（默认 false）。
+    public var whisperEnableInterimResults: Bool
+
     /// 实验性开关：是否在 AppleSpeech `SpeechAnalyzer` 开始分析前注入 `AnalysisContext.contextualStrings`（默认 false）。
     public var appleExperimentalContextualStrings: Bool
 
@@ -77,6 +80,7 @@ public struct ASRFactoryOptions: Sendable {
     ///   - promptRepetitionSimilarityThreshold: Whisper 提示复读检测的相似度阈值，默认 0.75。
     ///   - modelCacheDirectory: 可选的本地 Whisper 模型缓存根目录，默认 nil。
     ///   - whisperTemperatureFallbackCount: 可选的 Whisper 温度回退次数上限，默认 nil（保持 WhisperKit 默认值）。
+    ///   - whisperEnableInterimResults: 是否开启 Whisper 中间推理输出 volatile 草稿，默认 false。
     ///   - appleExperimentalContextualStrings: 实验性开关，是否在 AppleSpeech 分析前注入 `AnalysisContext.contextualStrings`（默认 false）。
     public init(
         modelName: String? = nil,
@@ -95,6 +99,7 @@ public struct ASRFactoryOptions: Sendable {
         weightedHotwords: [WeightedHotword] = [],
         promptRepetitionSimilarityThreshold: Double = 0.75,
         whisperTemperatureFallbackCount: Int? = nil,
+        whisperEnableInterimResults: Bool = false,
         appleExperimentalContextualStrings: Bool = false
     ) {
         self.modelName = modelName
@@ -113,6 +118,7 @@ public struct ASRFactoryOptions: Sendable {
         self.weightedHotwords = weightedHotwords
         self.promptRepetitionSimilarityThreshold = max(0.5, min(1.0, promptRepetitionSimilarityThreshold))
         self.whisperTemperatureFallbackCount = whisperTemperatureFallbackCount.map { max(0, $0) }
+        self.whisperEnableInterimResults = whisperEnableInterimResults
         self.appleExperimentalContextualStrings = appleExperimentalContextualStrings
     }
 }

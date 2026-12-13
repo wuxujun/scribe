@@ -62,6 +62,22 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     /// 理由：音频少于 0.5 秒时人声有效信息量极少，容易产生幻觉或识别出错误字符，且无明显交互收益。
     public var minInterimAudioDuration: TimeInterval
 
+    /// 自适应中间推理步长放大系数 `k`（`effectiveInterimInterval = clamp(EMA * k, interimInterval, maxInterimInterval)`）。
+    ///
+    /// 默认 `1.5`。
+    public var interimAdaptiveFactor: Double
+
+    /// 自适应中间推理最大允许间隔（秒），同时作为暂停后的探测间隔。
+    ///
+    /// 默认 `4.0` 秒。当 `EMA * k > maxInterimInterval` 时暂停常规中间推理，每 `maxInterimInterval` 音频探测一次，
+    /// 当 `EMA <= maxInterimInterval / k` 时自动恢复。
+    public var maxInterimInterval: TimeInterval
+
+    /// 中间推理耗时指数移动平均（EMA）平滑系数 `alpha`（`0.01 ... 1.0`）。
+    ///
+    /// 默认 `0.3`。
+    public var interimEMAAlpha: Double
+
     /// 是否启用中文简繁统一（转为简体）。
     /// - nil: 自动模式（根据 ASRConfig.locale 判定，zh-CN / zh 等转为简体，zh-TW / zh-HK 等繁体区域保持原样）；
     /// - true: 强制启用；
@@ -134,6 +150,9 @@ public struct WhisperEngineOptions: Sendable, Equatable {
     ///   - enableInterimResults: 是否开启中间推理输出 volatile 草稿，默认 false。
     ///   - interimInterval: 中间推理触发间隔（秒），默认 1.0 秒。
     ///   - minInterimAudioDuration: 中间推理最小累积音频时长（秒），默认 0.5 秒。
+    ///   - interimAdaptiveFactor: 自适应中间推理步长放大系数 `k`，默认 1.5。
+    ///   - maxInterimInterval: 自适应中间推理最大允许间隔（秒，也是暂停探测间隔），默认 4.0 秒。
+    ///   - interimEMAAlpha: 中间推理耗时 EMA 平滑系数，默认 0.3。
     ///   - enableScriptNormalization: 是否启用简繁归一化至简体（nil 自动，true 开启，false 关闭）。
     ///   - enableWordTimestamps: 是否启用词级时间戳（默认 true，待实测）。
     ///   - fuzzyOverlapMaxTailLength: 模糊重叠比对的尾部最大字符数（默认 30，待实测）。
@@ -154,6 +173,9 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         enableInterimResults: Bool = false,
         interimInterval: TimeInterval = 1.0,
         minInterimAudioDuration: TimeInterval = 0.5,
+        interimAdaptiveFactor: Double = 1.5,
+        maxInterimInterval: TimeInterval = 4.0,
+        interimEMAAlpha: Double = 0.3,
         enableScriptNormalization: Bool? = nil,
         enableWordTimestamps: Bool = true,
         fuzzyOverlapMaxTailLength: Int = 30,
@@ -174,8 +196,12 @@ public struct WhisperEngineOptions: Sendable, Equatable {
         self.vadSilenceDurationThreshold = max(0.1, vadSilenceDurationThreshold)
         self.backlogDropThreshold = max(validWindow, backlogDropThreshold)
         self.enableInterimResults = enableInterimResults
-        self.interimInterval = max(0.2, interimInterval)
+        let validInterimInterval = max(0.2, interimInterval)
+        self.interimInterval = validInterimInterval
         self.minInterimAudioDuration = max(0.1, minInterimAudioDuration)
+        self.interimAdaptiveFactor = max(1.0, interimAdaptiveFactor)
+        self.maxInterimInterval = max(validInterimInterval, maxInterimInterval)
+        self.interimEMAAlpha = max(0.01, min(1.0, interimEMAAlpha))
         self.enableScriptNormalization = enableScriptNormalization
         self.enableWordTimestamps = enableWordTimestamps
         self.fuzzyOverlapMaxTailLength = max(2, fuzzyOverlapMaxTailLength)

@@ -261,6 +261,9 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
                         "DefaultAppleSpeechRunner applied experimental AnalysisContext.contextualStrings (count=\(strings.count, privacy: .public), speaker=\(config.speaker.rawValue, privacy: .public))"
                     )
                 } catch {
+                    if ASRErrorClassifier.isCancellation(error) {
+                        throw error
+                    }
                     logger.warning(
                         "DefaultAppleSpeechRunner failed to set AnalysisContext.contextualStrings (count=\(strings.count, privacy: .public), speaker=\(config.speaker.rawValue, privacy: .public), error=\(String(describing: error), privacy: .public)); continuing without contextualStrings"
                     )
@@ -281,23 +284,16 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
         let logger = self.logger
         let reanchorThreshold = self.reanchorThreshold
 
-        enum ChildOutcome: Sendable {
-            case feedCompleted
-            case analyzerCompleted
-            case resultsCompleted
-        }
-
         do {
-            try await withThrowingTaskGroup(of: ChildOutcome.self) { group in
-                // 1. 输入消费任务：转换音频、经 AnalyzerTimeline 计算单调无重叠时间轴并送入分析器
-                group.addTask {
+            try await Self.coordinateAnalyzerTasks(
+                feedOperation: {
                     defer { analyzerInputContinuation.finish() }
                     var timeline = AnalyzerTimeline(reanchorThreshold: reanchorThreshold)
                     var dropTracker = DropSummaryTracker(logIntervalSeconds: 2.0)
 
                     for await timedBuffer in bufferStream {
                         if Task.isCancelled {
-                            return .feedCompleted
+                            return
                         }
 
                         let converted = try audioConverter.convert(buffer: timedBuffer.buffer)
@@ -338,7 +334,7 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
                             }
                         case .terminated:
                             // 分析器输入流已关闭，立即停止写入
-                            return .feedCompleted
+                            return
                         @unknown default:
                             break
                         }
@@ -355,22 +351,16 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
                     if !Task.isCancelled {
                         inputEnded.withLock { $0 = true }
                     }
-                    return .feedCompleted
-                }
-
-                // 2. 分析器执行任务：使用 analyzeSequence 覆盖完整序列生命周期，失败立即抛错
-                group.addTask {
+                },
+                analyzerOperation: {
                     let lastSampleTime = try await analyzer.analyzeSequence(analyzerInputStream)
                     if let lastSampleTime {
                         try await analyzer.finalizeAndFinish(through: lastSampleTime)
                     } else {
                         await analyzer.cancelAndFinishNow()
                     }
-                    return .analyzerCompleted
-                }
-
-                // 3. 结果消费任务：仅做轻量转换与非阻塞 segmentSink 回调
-                group.addTask {
+                },
+                resultsOperation: {
                     var currentSegmentId = UUID()
                     for try await result in transcriber.results {
                         if Task.isCancelled { break }
@@ -395,45 +385,89 @@ public final class DefaultAppleSpeechRunner: AppleSpeechRunnerProtocol, @uncheck
                             currentSegmentId = UUID()
                         }
                     }
-                    return .resultsCompleted
-                }
-
-                // 协调三者：若分析器或结果流在输入流结束前提前退出，立即终止输入循环并抛错
-                do {
-                    while let outcome = try await group.next() {
-                        switch outcome {
-                        case .feedCompleted:
-                            break
-                        case .analyzerCompleted:
-                            if !inputEnded.withLock({ $0 }) {
-                                analyzerInputContinuation.finish()
-                                group.cancelAll()
-                                await analyzer.cancelAndFinishNow()
-                                throw ScribeError.underlying("SpeechAnalyzer stopped unexpectedly before end of input")
-                            }
-                        case .resultsCompleted:
-                            if !inputEnded.withLock({ $0 }) {
-                                analyzerInputContinuation.finish()
-                                group.cancelAll()
-                                await analyzer.cancelAndFinishNow()
-                                throw ScribeError.underlying("SpeechTranscriber results ended unexpectedly before end of input")
-                            }
-                        }
-                    }
-                } catch {
+                },
+                hasInputEnded: {
+                    inputEnded.withLock { $0 }
+                },
+                onCancel: {
                     analyzerInputContinuation.finish()
-                    group.cancelAll()
                     await analyzer.cancelAndFinishNow()
-                    throw error
                 }
-            }
+            )
         } catch {
+            if ASRErrorClassifier.isCancellation(error) {
+                let errorType = String(describing: type(of: error))
+                logger.info(
+                    "DefaultAppleSpeechRunner cancelled (speaker=\(config.speaker.rawValue, privacy: .public), errorType=\(errorType, privacy: .public))"
+                )
+                throw error
+            }
             let errorType = String(describing: type(of: error))
-            let errorDesc = AppleSpeechTranscriber.safeErrorDescription(error)
+            let errorDesc = ASRErrorClassifier.safeErrorDescription(error)
             logger.error(
                 "DefaultAppleSpeechRunner failed (speaker=\(config.speaker.rawValue, privacy: .public), errorType=\(errorType, privacy: .public), description=\(errorDesc, privacy: .public))"
             )
-            throw AppleSpeechTranscriber.wrapAsScribeError(error)
+            throw ASRErrorClassifier.wrapAsScribeError(error)
+        }
+    }
+
+    enum CoordinatorOutcome: Sendable {
+        case feedCompleted
+        case analyzerCompleted
+        case resultsCompleted
+    }
+
+    static func coordinateAnalyzerTasks(
+        feedOperation: @Sendable @escaping () async throws -> Void,
+        analyzerOperation: @Sendable @escaping () async throws -> Void,
+        resultsOperation: @Sendable @escaping () async throws -> Void,
+        hasInputEnded: @Sendable @escaping () -> Bool,
+        onCancel: @Sendable @escaping () async -> Void
+    ) async throws {
+        try await withThrowingTaskGroup(of: CoordinatorOutcome.self) { group in
+            group.addTask {
+                try await feedOperation()
+                return .feedCompleted
+            }
+            group.addTask {
+                try await analyzerOperation()
+                return .analyzerCompleted
+            }
+            group.addTask {
+                try await resultsOperation()
+                return .resultsCompleted
+            }
+
+            do {
+                while let outcome = try await group.next() {
+                    switch outcome {
+                    case .feedCompleted:
+                        break
+                    case .analyzerCompleted:
+                        if !hasInputEnded() {
+                            group.cancelAll()
+                            await onCancel()
+                            if Task.isCancelled {
+                                throw CancellationError()
+                            }
+                            throw ScribeError.underlying("SpeechAnalyzer stopped unexpectedly before end of input")
+                        }
+                    case .resultsCompleted:
+                        if !hasInputEnded() {
+                            group.cancelAll()
+                            await onCancel()
+                            if Task.isCancelled {
+                                throw CancellationError()
+                            }
+                            throw ScribeError.underlying("SpeechTranscriber results ended unexpectedly before end of input")
+                        }
+                    }
+                }
+            } catch {
+                group.cancelAll()
+                await onCancel()
+                throw error
+            }
         }
     }
 
@@ -902,6 +936,7 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
             }
 
             let supported = await runner.isLocaleSupported(config.locale)
+            try Task.checkCancellation()
             guard supported else {
                 throw ScribeError.unsupportedLocale(config.locale.identifier)
             }
@@ -953,9 +988,22 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
                         let (oldCont, producedSegment, inputClosed) = self.syncHandleRunFailure()
                         oldCont?.finish()
 
-                        let scribeErr = Self.wrapAsScribeError(error)
+                        if ASRErrorClassifier.isCancellation(error) {
+                            let errorType = String(describing: type(of: error))
+                            logger.info(
+                                "AppleSpeechTranscriber cancelled; finishing segments stream normally (speaker=\(config.speaker.rawValue, privacy: .public), errorType=\(errorType, privacy: .public))"
+                            )
+                            let (bCont, sleepTask, dropSummary) = self.syncHandleFailureAndTerminate()
+                            bCont?.finish()
+                            sleepTask?.cancel()
+                            if let dropSummary { self.logDropSummary(dropSummary, context: "cancelled") }
+                            segContinuation.finish()
+                            return
+                        }
+
+                        let scribeErr = ASRErrorClassifier.wrapAsScribeError(error)
                         let errorType = String(describing: type(of: error))
-                        let errorDesc = Self.safeErrorDescription(error)
+                        let errorDesc = ASRErrorClassifier.safeErrorDescription(error)
 
                         if inputClosed {
                             logger.error(
@@ -1003,10 +1051,17 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
                             self.syncSetRebuildSleepTask(nil)
                         }
 
-                        if self.syncIsInputClosedOrFinished() {
+                        if Task.isCancelled || self.syncIsInputClosedOrFinished() {
                             logger.info(
-                                "AppleSpeechTranscriber rebuild cancelled because finish() was called (speaker=\(config.speaker.rawValue, privacy: .public))"
+                                "AppleSpeechTranscriber rebuild cancelled (speaker=\(config.speaker.rawValue, privacy: .public))"
                             )
+                            if Task.isCancelled {
+                                let (bCont, sleepTask, dropSummary) = self.syncHandleFailureAndTerminate()
+                                bCont?.finish()
+                                sleepTask?.cancel()
+                                if let dropSummary { self.logDropSummary(dropSummary, context: "rebuild-cancelled") }
+                                segContinuation.finish()
+                            }
                             return
                         }
 
@@ -1015,15 +1070,23 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
                 }
             }
         } catch {
-            let scribeError = Self.wrapAsScribeError(error)
-            let errorType = String(describing: type(of: error))
-            let errorDesc = Self.safeErrorDescription(error)
-            logger.error(
-                "AppleSpeechTranscriber failed to start (speaker=\(self.config.speaker.rawValue, privacy: .public), errorType=\(errorType, privacy: .public), description=\(errorDesc, privacy: .public))"
-            )
             let (bCont, sleepTask, _) = syncHandleFailureAndTerminate()
             bCont?.finish()
             sleepTask?.cancel()
+            if ASRErrorClassifier.isCancellation(error) {
+                let errorType = String(describing: type(of: error))
+                logger.info(
+                    "AppleSpeechTranscriber start cancelled (speaker=\(self.config.speaker.rawValue, privacy: .public), errorType=\(errorType, privacy: .public))"
+                )
+                _segmentsContinuation.finish()
+                throw error
+            }
+            let scribeError = ASRErrorClassifier.wrapAsScribeError(error)
+            let errorType = String(describing: type(of: error))
+            let errorDesc = ASRErrorClassifier.safeErrorDescription(error)
+            logger.error(
+                "AppleSpeechTranscriber failed to start (speaker=\(self.config.speaker.rawValue, privacy: .public), errorType=\(errorType, privacy: .public), description=\(errorDesc, privacy: .public))"
+            )
             _segmentsContinuation.finish(throwing: scribeError)
             throw scribeError
         }
@@ -1104,25 +1167,5 @@ public final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
         logger.warning(
             "AppleSpeechTranscriber audio buffer dropped (speaker=\(self.config.speaker.rawValue, privacy: .public), context=\(context, privacy: .public), dropped=\(summary.windowCount, privacy: .public), audioDuration=\(winDur, privacy: .public)s, totalDropped=\(summary.totalCount, privacy: .public), totalAudioDuration=\(totDur, privacy: .public)s)"
         )
-    }
-
-    static func wrapAsScribeError(_ error: Error) -> ScribeError {
-        if let scribeErr = error as? ScribeError {
-            return scribeErr
-        }
-        let errorType = String(describing: type(of: error))
-        let desc = safeErrorDescription(error)
-        return .underlying("\(errorType): \(desc)")
-    }
-
-    static func safeErrorDescription(_ error: Error) -> String {
-        if let scribeErr = error as? ScribeError {
-            return String(describing: scribeErr)
-        }
-        let nsErr = error as NSError
-        if !nsErr.domain.isEmpty {
-            return "[\(nsErr.domain) code=\(nsErr.code)] \(nsErr.localizedDescription)"
-        }
-        return error.localizedDescription
     }
 }

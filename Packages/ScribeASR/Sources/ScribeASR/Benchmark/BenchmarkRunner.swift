@@ -355,6 +355,11 @@ public final class BenchmarkRunner: @unchecked Sendable {
         let avgInferenceCalls = Int((Double(runResults.map(\.inferenceCallCount).reduce(0, +)) / Double(runResults.count)).rounded())
         let avgInferenceDuration = runResults.map(\.totalInferenceDurationSec).reduce(0, +) / Double(runResults.count)
         let anyInterimDegraded = runResults.contains(where: \.interimDegraded)
+        let avgInterimCalls = Int((Double(runResults.map(\.interimCallCount).reduce(0, +)) / Double(runResults.count)).rounded())
+        let avgInterimInference = runResults.map(\.averageInterimInferenceSec).reduce(0, +) / Double(runResults.count)
+        let avgEffectiveInterimInterval = runResults.map(\.averageEffectiveInterimIntervalSec).reduce(0, +) / Double(runResults.count)
+        let totalInterimPauses = runResults.map(\.interimPauseCount).reduce(0, +)
+        let totalStaleInterimDropped = runResults.map(\.staleInterimDropped).reduce(0, +)
 
         let repeatRunDetails = runResults.enumerated().map { idx, run in
             BenchmarkRunResult(
@@ -369,7 +374,12 @@ public final class BenchmarkRunner: @unchecked Sendable {
                 backlogDropCount: run.backlogDropCount,
                 inferenceCallCount: run.inferenceCallCount,
                 totalInferenceDurationSec: run.totalInferenceDurationSec,
-                interimDegraded: run.interimDegraded
+                interimDegraded: run.interimDegraded,
+                interimCallCount: run.interimCallCount,
+                averageInterimInferenceSec: run.averageInterimInferenceSec,
+                averageEffectiveInterimIntervalSec: run.averageEffectiveInterimIntervalSec,
+                interimPauseCount: run.interimPauseCount,
+                staleInterimDropped: run.staleInterimDropped
             )
         }
 
@@ -401,6 +411,11 @@ public final class BenchmarkRunner: @unchecked Sendable {
             inferenceCallCount: avgInferenceCalls,
             totalInferenceDurationSec: avgInferenceDuration,
             interimDegraded: anyInterimDegraded,
+            interimCallCount: avgInterimCalls,
+            averageInterimInferenceSec: avgInterimInference,
+            averageEffectiveInterimIntervalSec: avgEffectiveInterimInterval,
+            interimPauseCount: totalInterimPauses,
+            staleInterimDropped: totalStaleInterimDropped,
             repeatCount: repeatCount,
             cerMean: cerMean,
             cerMin: cerMin,
@@ -574,6 +589,11 @@ public final class BenchmarkRunner: @unchecked Sendable {
         let inferenceCallCount = whisperEngine?.inferenceCallCount ?? 0
         let totalInferenceSec = whisperEngine?.totalInferenceDurationSec ?? 0.0
         let interimDegraded = whisperEngine?.wasInterimDegradedDueToSlowInference ?? false
+        let interimCallCount = whisperEngine?.interimCallCount ?? 0
+        let avgInterimInferenceSec = whisperEngine?.averageInterimInferenceSec ?? 0.0
+        let avgEffectiveInterimIntervalSec = whisperEngine?.averageEffectiveInterimIntervalSec ?? 0.0
+        let interimPauseCount = whisperEngine?.interimPauseCount ?? 0
+        let staleInterimDropped = whisperEngine?.staleInterimDropped ?? 0
         let itemNotes: String? = (backlogDropCount > 0 || backlogDroppedSec > 0)
             ? "结果受积压丢弃影响（丢弃 \(backlogDropCount) 次，共 \(String(format: "%.2f", backlogDroppedSec)) s）"
             : nil
@@ -602,6 +622,11 @@ public final class BenchmarkRunner: @unchecked Sendable {
             inferenceCallCount: inferenceCallCount,
             totalInferenceDurationSec: totalInferenceSec,
             interimDegraded: interimDegraded,
+            interimCallCount: interimCallCount,
+            averageInterimInferenceSec: avgInterimInferenceSec,
+            averageEffectiveInterimIntervalSec: avgEffectiveInterimIntervalSec,
+            interimPauseCount: interimPauseCount,
+            staleInterimDropped: staleInterimDropped,
             status: "tested",
             notes: itemNotes
         )

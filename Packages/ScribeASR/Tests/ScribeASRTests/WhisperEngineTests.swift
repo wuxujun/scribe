@@ -1,4 +1,5 @@
 import AVFoundation
+import os
 import ScribeCore
 import ScribeCoreTesting
 import WhisperKit
@@ -1812,6 +1813,312 @@ final class WhisperEngineTests: XCTestCase {
             WhisperEngineOptions(maxPromptTokens: 200).maxPromptTokens,
             WhisperHotwordPromptBuilder.maxAllowedPromptTokens
         )
+    }
+
+    func testStartCancellationRethrowsOriginalErrorAndFinishesSegmentsNormally() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let engine = WhisperEngine(
+            config: config,
+            modelName: "openai_whisper-base",
+            backendFactory: { _, _ in
+                throw CancellationError()
+            }
+        )
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        do {
+            try await engine.start(sessionOrigin: 100)
+            XCTFail("Expected start() to rethrow CancellationError")
+        } catch is CancellationError {
+            // Expected: original CancellationError preserved
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        let segs = try await collectTask.value
+        XCTAssertTrue(segs.isEmpty)
+    }
+
+    func testProcessAudioStreamCancellationFinishesSegmentsWithoutThrowing() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+        mockBackend.transcribeHandler = { _, _ in
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ECANCELED))
+        }
+
+        let engine = WhisperEngine(
+            config: config,
+            backend: mockBackend,
+            options: WhisperEngineOptions(windowDuration: 1.0, overlapDuration: 0.2, enableInterimResults: false)
+        )
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        let buf = makeDummyBuffer(sampleRate: 16000, frames: 16000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf, hostTime: sessionOrigin))
+        await engine.finish()
+
+        let segs = try await collectTask.value
+        XCTAssertTrue(segs.isEmpty)
+    }
+
+    // MARK: - R-B13 自适应中间推理与防晚到覆盖测试
+
+    func testRB13_AdaptiveInterimInterval_0_5s_And_1_5s() {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+        let options = WhisperEngineOptions(
+            enableInterimResults: true,
+            interimInterval: 1.0,
+            interimAdaptiveFactor: 1.5,
+            maxInterimInterval: 4.0,
+            interimEMAAlpha: 0.3
+        )
+        let engine = WhisperEngine(config: config, backend: MockWhisperTranscriber(), options: options)
+
+        // 1. 0.5s -> EMA=0.5, EMA*1.5=0.75, clamp([1.0, 4.0]) = 1.0s，不暂停
+        engine.syncRecordInterimInferenceCompletion(durationSec: 0.5, usedEffectiveInterval: 1.0)
+        XCTAssertEqual(engine.effectiveInterimInterval, 1.0, accuracy: 1e-6)
+        XCTAssertFalse(engine.isInterimDegradedDueToSlowInference)
+        XCTAssertEqual(engine.interimPauseCount, 0)
+
+        // 2. 新实例验证 1.5s -> EMA=1.5, EMA*1.5=2.25, clamp([1.0, 4.0]) = 2.25s，不暂停
+        let engine2 = WhisperEngine(config: config, backend: MockWhisperTranscriber(), options: options)
+        engine2.syncRecordInterimInferenceCompletion(durationSec: 1.5, usedEffectiveInterval: 1.0)
+        XCTAssertEqual(engine2.effectiveInterimInterval, 2.25, accuracy: 1e-6)
+        XCTAssertFalse(engine2.isInterimDegradedDueToSlowInference)
+        XCTAssertEqual(engine2.interimPauseCount, 0)
+        XCTAssertEqual(engine2.interimCallCount, 1)
+        XCTAssertEqual(engine2.averageInterimInferenceSec, 1.5, accuracy: 1e-6)
+        XCTAssertEqual(engine2.averageEffectiveInterimIntervalSec, 1.0, accuracy: 1e-6)
+    }
+
+    func testRB13_AdaptiveInterim_3_0sPauseAnd0_6sAutoResumeWithoutFinal() async throws {
+        let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+        let mockBackend = MockWhisperTranscriber()
+        // 使用 100x 时基加快单测（10ms 实际 sleep ≈ 1.0s 推理耗时）
+        let fastClock = TimeConverter(numer: 4167, denom: 1)
+
+        let callCounter = OSAllocatedUnfairLock(initialState: 0)
+        mockBackend.transcribeHandler = { audio, _ in
+            let idx = callCounter.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            // 第 1 次 interim（1.0s 处）耗时 ~3.0s -> 触发暂停；第 2 次 interim（探测，+4.0s = 5.0s 处）耗时 ~0.6s -> 恢复
+            if idx == 1 {
+                try await Task.sleep(nanoseconds: 30_000_000) // ~3.0s
+            } else {
+                try await Task.sleep(nanoseconds: 6_000_000) // ~0.6s
+            }
+            let dur = Double(audio.count) / 16000.0
+            let seg = TranscriptionSegment(id: idx, seek: 0, start: 0.0, end: Float(dur), text: "探测文本\(idx)")
+            return [TranscriptionResult(text: "探测文本\(idx)", segments: [seg], language: "zh", timings: TranscriptionTimings())]
+        }
+
+        let options = WhisperEngineOptions(
+            windowDuration: 10.0, // 大窗口保证全程无 final，验证不依赖 final 自动恢复
+            overlapDuration: 1.0,
+            enableInterimResults: true,
+            interimInterval: 1.0,
+            minInterimAudioDuration: 0.5,
+            interimAdaptiveFactor: 1.5,
+            maxInterimInterval: 4.0,
+            interimEMAAlpha: 0.3
+        )
+        let engine = WhisperEngine(config: config, backend: mockBackend, timeConverter: fastClock, options: options)
+        let sessionOrigin: UInt64 = 1_000_000_000
+        try await engine.start(sessionOrigin: sessionOrigin)
+
+        let collectTask = Task {
+            var segs: [Segment] = []
+            for try await seg in engine.segments {
+                segs.append(seg)
+            }
+            return segs
+        }
+
+        // 1. 喂入 1.0s 音频触发第 1 次 interim（~3.0s -> 触发暂停）
+        let buf1s = makeDummyBuffer(sampleRate: 16000, frames: 16000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf1s, hostTime: sessionOrigin))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(engine.isInterimDegradedDueToSlowInference, "3.0s * 1.5 > 4.0s 应触发暂停")
+        XCTAssertEqual(engine.interimPauseCount, 1)
+
+        // 2. 再喂入 2.0s（总 3.0s，delta = 2.0s < maxInterimInterval 4.0s），不应触发探测
+        let buf2s = makeDummyBuffer(sampleRate: 16000, frames: 32000, amplitude: 0.2)
+        engine.feed(TimedBuffer(buffer: buf2s, hostTime: sessionOrigin + fastClock.secondsToTicks(1.0)))
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(engine.interimCallCount, 1)
+
+        // 3. 再喂入 2.0s（总 5.0s，delta = 4.0s >= maxInterimInterval），触发探测（~0.6s -> EMA <= max/k 自动恢复）
+        engine.feed(TimedBuffer(buffer: buf2s, hostTime: sessionOrigin + fastClock.secondsToTicks(3.0)))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(engine.isInterimDegradedDueToSlowInference, "探测 0.6s 使 EMA <= max/k，应不依赖 final 自动恢复")
+        XCTAssertEqual(engine.interimCallCount, 2)
+
+        await engine.finish()
+        _ = try await collectTask.value
+    }
+
+    func testRB13_InferenceGatePrioritizesFinalOverInterim() async throws {
+        let gate = WhisperInferenceGate()
+        let order = OSAllocatedUnfairLock(initialState: [String]())
+
+        let holderStarted = expectation(description: "holder started")
+        let holderTask = Task {
+            try await gate.withLock(isFinal: false) {
+                holderStarted.fulfill()
+                try await Task.sleep(nanoseconds: 60_000_000)
+                order.withLock { $0.append("holder") }
+            }
+        }
+        await fulfillment(of: [holderStarted], timeout: 1.0)
+
+        let interimTask = Task {
+            try await gate.withLock(isFinal: false) {
+                order.withLock { $0.append("interim") }
+            }
+        }
+        // 确保 interim 先进入等待队列
+        try await Task.sleep(nanoseconds: 10_000_000)
+
+        let finalTask = Task {
+            try await gate.withLock(isFinal: true) {
+                order.withLock { $0.append("final") }
+            }
+        }
+
+        _ = try await (holderTask.value, interimTask.value, finalTask.value)
+        let recorded = order.withLock { $0 }
+        XCTAssertEqual(recorded, ["holder", "final", "interim"])
+    }
+
+    func testRB13_StaleInterimLateAfterFinal_WordTimestampsOnAndOff() async throws {
+        // 1. wordTimestamps = true：晚到 interim 携带旧 generation / 已定稿区间被丢弃，且拦截同 id final→volatile 回退
+        do {
+            let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .me)
+            let options = WhisperEngineOptions(enableInterimResults: true, enableWordTimestamps: true)
+            let engine = WhisperEngine(config: config, backend: MockWhisperTranscriber(), options: options)
+            try await engine.start(sessionOrigin: 100)
+
+            let collectTask = Task {
+                var segs: [Segment] = []
+                for try await seg in engine.segments {
+                    segs.append(seg)
+                }
+                return segs
+            }
+
+            // final 定稿 [0.0, 4.0]，使 lastFinalEnd = 4.0 并递增 windowGeneration (0 -> 1)
+            let finalWord = WordTiming(word: "已完成片段", tokens: [1], start: 0.0, end: 4.0, probability: 0.9)
+            let finalSeg = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 4.0, text: "已完成片段", words: [finalWord])
+            let finalRes = [TranscriptionResult(text: "已完成片段", segments: [finalSeg], language: "zh", timings: TranscriptionTimings())]
+            engine.syncPostProcessAndEmit(
+                results: finalRes,
+                chunkStartRelSec: 0.0,
+                chunkDurationSec: 4.0,
+                isFinal: true,
+                finalCutoffSec: nil,
+                expectedGeneration: nil,
+                chunkEndSec: nil
+            )
+
+            // 模拟携带旧 generation (0) 的晚到 interim
+            let staleWord = WordTiming(word: "过期草稿", tokens: [2], start: 0.0, end: 3.5, probability: 0.9)
+            let staleSeg = TranscriptionSegment(id: 2, seek: 0, start: 0.0, end: 3.5, text: "过期草稿", words: [staleWord])
+            let staleRes = [TranscriptionResult(text: "过期草稿", segments: [staleSeg], language: "zh", timings: TranscriptionTimings())]
+            engine.syncPostProcessAndEmit(
+                results: staleRes,
+                chunkStartRelSec: 0.0,
+                chunkDurationSec: 3.5,
+                isFinal: false,
+                finalCutoffSec: nil,
+                expectedGeneration: 0,
+                chunkEndSec: 3.5
+            )
+            XCTAssertEqual(engine.staleInterimDropped, 1)
+
+            // 模拟 chunkEnd <= lastFinalEnd 的晚到 interim（即使 generation 匹配）
+            engine.syncPostProcessAndEmit(
+                results: staleRes,
+                chunkStartRelSec: 0.0,
+                chunkDurationSec: 4.0,
+                isFinal: false,
+                finalCutoffSec: nil,
+                expectedGeneration: 1,
+                chunkEndSec: 4.0
+            )
+            XCTAssertEqual(engine.staleInterimDropped, 2)
+
+            await engine.finish()
+            let segs = try await collectTask.value
+            XCTAssertEqual(segs.count, 1)
+            XCTAssertTrue(segs[0].isFinal)
+            XCTAssertEqual(segs[0].text, "已完成片段")
+        }
+
+        // 2. wordTimestamps = false（段级）：按 lastFinalEnd 过滤已定稿区间内的 volatile 片段
+        do {
+            let config = ASRConfig(locale: Locale(identifier: "zh-CN"), engine: .whisper, speaker: .remote)
+            let options = WhisperEngineOptions(enableInterimResults: true, enableWordTimestamps: false)
+            let engine = WhisperEngine(config: config, backend: MockWhisperTranscriber(), options: options)
+            try await engine.start(sessionOrigin: 100)
+
+            let collectTask = Task {
+                var segs: [Segment] = []
+                for try await seg in engine.segments {
+                    segs.append(seg)
+                }
+                return segs
+            }
+
+            let finalSeg = TranscriptionSegment(id: 1, seek: 0, start: 0.0, end: 4.0, text: "第一句定稿")
+            let finalRes = [TranscriptionResult(text: "第一句定稿", segments: [finalSeg], language: "zh", timings: TranscriptionTimings())]
+            engine.syncPostProcessAndEmit(
+                results: finalRes,
+                chunkStartRelSec: 0.0,
+                chunkDurationSec: 4.0,
+                isFinal: true,
+                finalCutoffSec: nil,
+                expectedGeneration: nil,
+                chunkEndSec: nil
+            )
+
+            // 同一窗口（chunkEnd = 5.0 > lastFinalEnd = 4.0）但仅包含已定稿区 [0.2, 3.8] 的段级 volatile，应被过滤且计数
+            let staleSegLevel = TranscriptionSegment(id: 2, seek: 0, start: 0.2, end: 3.8, text: "已定稿区间草稿")
+            let staleRes = [TranscriptionResult(text: "已定稿区间草稿", segments: [staleSegLevel], language: "zh", timings: TranscriptionTimings())]
+            engine.syncPostProcessAndEmit(
+                results: staleRes,
+                chunkStartRelSec: 0.0,
+                chunkDurationSec: 5.0,
+                isFinal: false,
+                finalCutoffSec: nil,
+                expectedGeneration: 1,
+                chunkEndSec: 5.0
+            )
+            XCTAssertEqual(engine.staleInterimDropped, 1)
+
+            await engine.finish()
+            let segs = try await collectTask.value
+            XCTAssertEqual(segs.count, 1)
+            XCTAssertTrue(segs[0].isFinal)
+            XCTAssertEqual(segs[0].text, "第一句定稿")
+        }
     }
 }
 
