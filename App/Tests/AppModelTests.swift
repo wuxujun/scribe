@@ -371,7 +371,7 @@ final class AppModelTests: XCTestCase {
             "com.unknown.app"
         ])))
 
-        let expectedNotice = "等待目标应用启动:腾讯会议、Zoom、示例会议、com.unknown.app"
+        let expectedNotice = "系统声音:等待 腾讯会议、Zoom、示例会议、com.unknown.app…(麦克风仍在录制)"
         try await waitForCondition {
             model.waitingForTargetAppsNotice == expectedNotice
                 && model.subtitleViewModel.waitingForTargetAppsNotice == expectedNotice
@@ -444,6 +444,43 @@ final class AppModelTests: XCTestCase {
         remote.fail(ScribeError.engineUnavailable(.whisper))
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertNil(model.remoteTrackErrorMessage, "暂停期间的单路异常应被忽略")
+
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+    }
+
+    /// F-13: 未选择任何应用时开始录制，应持续提示「未选择应用,仅录制麦克风」，且不被 .deviceChanged 清除。
+    func testEmptySelectedAppsScopeShowsPersistentNotice() async throws {
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+        let settings = SettingsStore(repository: nil)
+        settings.captureScopeMode = .selectedApps
+        settings.captureTargetBundleIDs = []
+        XCTAssertTrue(settings.isSelectedAppsScopeEmpty)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            settingsStore: settings,
+            permissionChecker: checker
+        )
+
+        await model.start()
+        try await waitForCondition {
+            model.sessionState == .recording
+        }
+
+        let expectedNotice = "未选择应用,仅录制麦克风"
+        XCTAssertEqual(model.waitingForTargetAppsNotice, expectedNotice)
+        XCTAssertEqual(model.subtitleViewModel.waitingForTargetAppsNotice, expectedNotice)
+
+        capture.push(.event(.deviceChanged))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(model.waitingForTargetAppsNotice, expectedNotice)
+        XCTAssertEqual(model.subtitleViewModel.waitingForTargetAppsNotice, expectedNotice)
 
         await model.stop()
         try await waitForCondition { model.sessionState == .idle }

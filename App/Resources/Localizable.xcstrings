@@ -4098,6 +4098,40 @@
         }
       }
     },
+    "未选择任何应用；开始录制时将仅录制麦克风，不采集系统声音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No apps selected; recording will capture microphone only without system audio."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选择任何应用；开始录制时将仅录制麦克风，不采集系统声音。"
+          }
+        }
+      }
+    },
+    "未选择应用,仅录制麦克风": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No apps selected; microphone only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选择应用,仅录制麦克风"
+          }
+        }
+      }
+    },
     "未配置更新源": {
       "extractionState": "manual",
       "localizations": {
@@ -5318,6 +5352,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "系统声音 (对方)"
+          }
+        }
+      }
+    },
+    "系统声音:等待 %@…(麦克风仍在录制)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System audio: waiting for %@… (mic still recording)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统声音:等待 %@…(麦克风仍在录制)"
+          }
+        }
+      }
+    },
+    "系统声音:等待目标应用启动…(麦克风仍在录制)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System audio: waiting for target app… (mic still recording)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统声音:等待目标应用启动…(麦克风仍在录制)"
           }
         }
       }

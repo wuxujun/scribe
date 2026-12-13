@@ -134,6 +134,7 @@ public final class AppModel {
     private var durationTimerTask: Task<Void, Never>?
     private var isSessionRecordingEnded: Bool = false
     private var isUserInitiatedStopOrPause: Bool = false
+    private var isEmptyAppsScopeRecording: Bool = false
     private var presentedErrorKeys: Set<String> = []
     private var persistenceTail: Task<Void, Never>?
     private let logger = Logger(subsystem: "com.scribe.app", category: "AppModel")
@@ -364,6 +365,7 @@ public final class AppModel {
         errorMessage = nil
         waitingForTargetAppsNotice = nil
         isUserInitiatedStopOrPause = false
+        isEmptyAppsScopeRecording = false
         presentedErrorKeys.removeAll()
         recentSegments.removeAll()
         mergedFinalSegmentsByID.removeAll()
@@ -466,6 +468,12 @@ public final class AppModel {
 
         do {
             try await manager.start(filter: configSnapshot.captureFilter)
+            if case let .apps(bundleIDs) = configSnapshot.captureFilter, bundleIDs.isEmpty {
+                isEmptyAppsScopeRecording = true
+                let notice = NSLocalizedString("未选择应用,仅录制麦克风", comment: "")
+                self.waitingForTargetAppsNotice = notice
+                self.subtitleViewModel.waitingForTargetAppsNotice = notice
+            }
             if let managerOrigin = await manager.sessionOrigin, managerOrigin != origin {
                 logger.error(
                     "SessionManager.sessionOrigin (\(managerOrigin, privacy: .public)) does not match pre-assigned origin (\(origin, privacy: .public))"
@@ -922,8 +930,10 @@ public final class AppModel {
             self.waitingForTargetAppsNotice = notice
             self.subtitleViewModel.waitingForTargetAppsNotice = notice
         case .deviceChanged:
-            self.waitingForTargetAppsNotice = nil
-            self.subtitleViewModel.waitingForTargetAppsNotice = nil
+            if !isEmptyAppsScopeRecording {
+                self.waitingForTargetAppsNotice = nil
+                self.subtitleViewModel.waitingForTargetAppsNotice = nil
+            }
         case .permissionLost, .error:
             break
         }
@@ -952,10 +962,10 @@ public final class AppModel {
         }
 
         if displayNames.isEmpty {
-            return NSLocalizedString("等待目标应用启动", comment: "")
+            return NSLocalizedString("系统声音:等待目标应用启动…(麦克风仍在录制)", comment: "")
         }
         return String(
-            format: NSLocalizedString("等待目标应用启动:%@", comment: ""),
+            format: NSLocalizedString("系统声音:等待 %@…(麦克风仍在录制)", comment: ""),
             displayNames.joined(separator: "、")
         )
     }

@@ -84,6 +84,16 @@ public struct AudioSettingsTab: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
+                    if store.isSelectedAppsScopeEmpty {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(.orange)
+                            Text(NSLocalizedString("未选择任何应用；开始录制时将仅录制麦克风，不采集系统声音。", comment: ""))
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(NSLocalizedString("常用会议软件预设", comment: ""))

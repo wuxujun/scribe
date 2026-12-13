@@ -226,6 +226,11 @@ public final class SettingsStore {
         }
     }
 
+    /// 是否选择了「只采集指定应用」但尚未勾选任何应用。
+    public var isSelectedAppsScopeEmpty: Bool {
+        captureScopeMode == .selectedApps && captureTargetBundleIDs.isEmpty
+    }
+
     /// 当前可共享的运行中应用列表（通过 `RunningApplicationProviding` 刷新）。
     public private(set) var availableRunningApplications: [ShareableApplication] = []
 
