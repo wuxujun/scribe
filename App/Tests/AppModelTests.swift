@@ -371,7 +371,16 @@ final class AppModelTests: XCTestCase {
             "com.unknown.app"
         ])))
 
-        let expectedNotice = "系统声音:等待 腾讯会议、Zoom、示例会议、com.unknown.app…(麦克风仍在录制)"
+        let expectedNames = [
+            AppFilterPreset.meetingPresets.first(where: { $0.id == "腾讯会议" })?.localizedName ?? "腾讯会议",
+            "Zoom",
+            "示例会议",
+            "com.unknown.app",
+        ].joined(separator: "、")
+        let expectedNotice = String(
+            format: NSLocalizedString("系统声音:等待 %@…(麦克风仍在录制)", comment: ""),
+            expectedNames
+        )
         try await waitForCondition {
             model.waitingForTargetAppsNotice == expectedNotice
                 && model.subtitleViewModel.waitingForTargetAppsNotice == expectedNotice
@@ -473,7 +482,7 @@ final class AppModelTests: XCTestCase {
             model.sessionState == .recording
         }
 
-        let expectedNotice = "未选择应用,仅录制麦克风"
+        let expectedNotice = NSLocalizedString("未选择应用,仅录制麦克风", comment: "")
         XCTAssertEqual(model.waitingForTargetAppsNotice, expectedNotice)
         XCTAssertEqual(model.subtitleViewModel.waitingForTargetAppsNotice, expectedNotice)
 
@@ -481,6 +490,35 @@ final class AppModelTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(model.waitingForTargetAppsNotice, expectedNotice)
         XCTAssertEqual(model.subtitleViewModel.waitingForTargetAppsNotice, expectedNotice)
+
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+    }
+
+    /// F-14: VPIO 回退到 scstream 的通知（CaptureEvent.error 与 runtime errors）均不向用户提示错误。
+    func testMicSourceFallbackEventAndRuntimeErrorDoNotShowError() async throws {
+        let fallbackError = ScribeError.deviceUnavailable("VPIO mic capture failed, falling back to scstream: AudioUnit err=-1")
+        XCTAssertTrue(AppModel.isMicSourceFallback(fallbackError))
+        XCTAssertFalse(AppModel.isMicSourceFallback(.deviceUnavailable("Built-in Mic")))
+
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
+
+        await model.start()
+        try await waitForCondition { model.sessionState == .recording }
+
+        capture.push(.event(.error(fallbackError)))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNil(model.errorMessage)
 
         await model.stop()
         try await waitForCondition { model.sessionState == .idle }

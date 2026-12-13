@@ -934,8 +934,12 @@ public final class AppModel {
                 self.waitingForTargetAppsNotice = nil
                 self.subtitleViewModel.waitingForTargetAppsNotice = nil
             }
-        case .permissionLost, .error:
+        case .permissionLost:
             break
+        case let .error(scribeError):
+            if Self.isMicSourceFallback(scribeError) {
+                logger.notice("Mic source fell back to scstream: \(scribeError.localizedDescription, privacy: .public)")
+            }
         }
     }
 
@@ -1001,7 +1005,19 @@ public final class AppModel {
         }
     }
 
+    /// 判断 `ScribeError` 是否为 VPIO 麦克风采集失败并自动回退至 `scstream` 的通知（F-14）。
+    public static func isMicSourceFallback(_ error: ScribeError) -> Bool {
+        if case let .deviceUnavailable(message) = error {
+            return message.hasPrefix("VPIO mic capture failed, falling back to scstream")
+        }
+        return false
+    }
+
     private func handleRuntimeError(_ error: Error) {
+        if let scribeError = error as? ScribeError, Self.isMicSourceFallback(scribeError) {
+            logger.notice("Mic source fell back to scstream: \(scribeError.localizedDescription, privacy: .public)")
+            return
+        }
         guard shouldPresentError(error) else { return }
         if let scribeError = error as? ScribeError {
             handleScribeError(scribeError)
@@ -1082,6 +1098,8 @@ public final class AppModel {
         environment: (any ASREnvironment)? = nil,
         audioTap: SessionManager.AudioTap? = nil,
         machTimeProvider: @escaping SessionManager.MachTimeProvider = { mach_absolute_time() },
+        micSourceOverride: MicSource? = nil,
+        captureServiceDecorator: (@Sendable (ScreenCaptureKitCapture) -> any AudioCaptureService)? = nil,
         onTranscriberBuilt: (@Sendable (any Transcriber) -> Void)? = nil
     ) async throws -> (manager: SessionManager, decision: ASRFactoryDecision) {
         let locale = Locale(identifier: snapshot.localeIdentifier)
@@ -1141,7 +1159,8 @@ public final class AppModel {
         onTranscriberBuilt?(remoteTranscriber)
 
         let captureConfig = ScreenCaptureKitCapture.Configuration(
-            microphoneDeviceID: snapshot.microphoneDeviceID
+            microphoneDeviceID: snapshot.microphoneDeviceID,
+            micSource: micSourceOverride ?? .scstream
         )
         let crosstalkConfig = CrosstalkFilterConfiguration(
             isEnabled: snapshot.crosstalkEnabled,
@@ -1150,7 +1169,8 @@ public final class AppModel {
 
         let manager = SessionManager(
             captureServiceFactory: {
-                ScreenCaptureKitCapture(configuration: captureConfig)
+                let capture = ScreenCaptureKitCapture(configuration: captureConfig)
+                return captureServiceDecorator?(capture) ?? capture
             },
             meTranscriberFactory: {
                 meTranscriber

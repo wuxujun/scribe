@@ -842,6 +842,75 @@ final class AppSelfCheckTests: XCTestCase {
             "fail detail 应包含明确原因，实际: \(crashItem.detail)"
         )
     }
+
+    // MARK: - 9. F-14 --mic-source / TimingAudioCaptureService / mic_remote_leakage
+
+    func testParseMicSourceOption() throws {
+        let sc = try XCTUnwrap(AppSelfCheckConfiguration.parse(arguments: ["Scribe", "--self-check", "--mic-source", "scstream"]))
+        XCTAssertEqual(sc.micSource, .scstream)
+
+        let vpio = try XCTUnwrap(AppSelfCheckConfiguration.parse(arguments: ["Scribe", "--self-check", "--mic-source", "VPIO"]))
+        XCTAssertEqual(vpio.micSource, .vpio)
+
+        let defaultCfg = try XCTUnwrap(AppSelfCheckConfiguration.parse(arguments: ["Scribe", "--self-check"]))
+        XCTAssertNil(defaultCfg.micSource)
+
+        XCTAssertThrowsError(try AppSelfCheckConfiguration.parse(arguments: ["Scribe", "--self-check", "--mic-source", "invalid"])) { error in
+            XCTAssertEqual(error as? AppSelfCheckCLIError, .invalidMicSource("invalid"))
+        }
+    }
+
+    func testTimingAudioCaptureServiceMeasuresStartAndStopDuration() async throws {
+        let mock = MockCaptureService()
+        let timing = TimingAudioCaptureService(underlying: mock)
+        try await timing.start(filter: .allSystemAudio)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await timing.stop()
+        XCTAssertGreaterThanOrEqual(timing.startDurationSec, 0)
+        XCTAssertGreaterThanOrEqual(timing.stopDurationSec, 0)
+        XCTAssertEqual(timing.totalStartStopOverheadSec, timing.startDurationSec + timing.stopDurationSec, accuracy: 0.0001)
+    }
+
+    func testEvaluateMicRemoteLeakageIncludesVpioChannelPeaksAndLibraryDBFS() throws {
+        let dir = self.tempWorkDir!
+        let meURL = dir.appendingPathComponent("me.wav")
+        let remoteURL = dir.appendingPathComponent("remote.wav")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let meBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600))
+        meBuffer.frameLength = 1600
+        let remoteBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600))
+        remoteBuffer.frameLength = 1600
+        if let meData = meBuffer.floatChannelData?[0], let remData = remoteBuffer.floatChannelData?[0] {
+            for i in 0..<1600 {
+                meData[i] = 0.01 * sin(Float(i) * 0.1)
+                remData[i] = 0.2 * sin(Float(i) * 0.1)
+            }
+        }
+        let meFile = try AVAudioFile(forWriting: meURL, settings: format.settings)
+        try meFile.write(from: meBuffer)
+        let remFile = try AVAudioFile(forWriting: remoteURL, settings: format.settings)
+        try remFile.write(from: remoteBuffer)
+
+        let item = AppSelfCheckEvaluator.evaluateMicRemoteLeakage(
+            meAudioURL: meURL,
+            remoteAudioURL: remoteURL,
+            micSource: .vpio,
+            vpioChannelPeaks: [0.25, 0.05]
+        )
+        XCTAssertEqual(item.id, "mic_remote_leakage")
+        XCTAssertEqual(item.status, .pass)
+        let obj = try XCTUnwrap(item.value.objectValue)
+        XCTAssertEqual(obj["mic_source"]?.stringValue, "vpio")
+        XCTAssertNotNil(obj["me_dbfs"]?.doubleValue)
+        XCTAssertNotNil(obj["remote_dbfs"]?.doubleValue)
+        if case let .array(peaks)? = obj["vpio_channel_peaks"] {
+            XCTAssertEqual(peaks.count, 2)
+            XCTAssertEqual(peaks[0].doubleValue ?? 0, 0.25, accuracy: 0.001)
+            XCTAssertEqual(peaks[1].doubleValue ?? 0, 0.05, accuracy: 0.001)
+        } else {
+            XCTFail("Expected vpio_channel_peaks array")
+        }
+    }
 }
 
 private final class FakeCrashClock: @unchecked Sendable {

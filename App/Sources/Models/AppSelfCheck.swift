@@ -25,6 +25,7 @@ public enum AppSelfCheckCLIError: Error, Sendable, Equatable, LocalizedError {
     case invalidDuration(String)
     case invalidCrashAfter(String)
     case invalidEngine(String)
+    case invalidMicSource(String)
     case unknownFlag(String)
 
     public var errorDescription: String? {
@@ -39,6 +40,8 @@ public enum AppSelfCheckCLIError: Error, Sendable, Equatable, LocalizedError {
             return "--crash-after 取值无效 (\(raw))，必须为 > 0 的秒数"
         case let .invalidEngine(raw):
             return "--engine 取值无效 (\(raw))，仅支持 auto|apple|whisper"
+        case let .invalidMicSource(raw):
+            return "--mic-source 取值无效 (\(raw))，仅支持 scstream|vpio"
         case let .unknownFlag(flag):
             return "未知的自检参数: \(flag)"
         }
@@ -57,6 +60,8 @@ public struct AppSelfCheckConfiguration: Sendable, Equatable {
     public var saveAudio: Bool
     /// 转写引擎偏好（`--engine auto|apple|whisper`，默认 `.auto`）。
     public var enginePreference: EnginePreference
+    /// 麦克风采集源覆盖（`--mic-source scstream|vpio`，`nil` 表示遵循设置默认值）。
+    public var micSource: MicSource?
     /// 按应用过滤的 Bundle ID 列表（`--apps <bundleID,...>`，为空表示采集全部系统声音）。
     public var targetBundleIDs: [String]
     /// 期望的参考文本（`--expected-text <txt>`，若为存在的文件路径则读取文件内容，否则直接作为参考文本，用于 remote 侧计算 CER）。
@@ -75,6 +80,7 @@ public struct AppSelfCheckConfiguration: Sendable, Equatable {
         durationSeconds: TimeInterval = 20.0,
         saveAudio: Bool = false,
         enginePreference: EnginePreference = .auto,
+        micSource: MicSource? = nil,
         targetBundleIDs: [String] = [],
         expectedText: String? = nil,
         includeTranscript: Bool = false,
@@ -85,6 +91,7 @@ public struct AppSelfCheckConfiguration: Sendable, Equatable {
         self.durationSeconds = durationSeconds
         self.saveAudio = saveAudio
         self.enginePreference = enginePreference
+        self.micSource = micSource
         self.targetBundleIDs = SettingsStore.normalizeBundleIDs(targetBundleIDs)
         self.expectedText = expectedText
         self.includeTranscript = includeTranscript
@@ -131,6 +138,7 @@ public struct AppSelfCheckConfiguration: Sendable, Equatable {
         var duration: TimeInterval = 20.0
         var saveAudio = false
         var engine: EnginePreference = .auto
+        var micSource: MicSource? = nil
         var apps: [String] = []
         var expectedText: String? = nil
         var includeTranscript = false
@@ -192,6 +200,16 @@ public struct AppSelfCheckConfiguration: Sendable, Equatable {
                 default:
                     throw AppSelfCheckCLIError.invalidEngine(arguments[i])
                 }
+            case "--mic-source":
+                guard i + 1 < arguments.count else {
+                    throw AppSelfCheckCLIError.missingValue(flag: "--mic-source")
+                }
+                i += 1
+                let raw = arguments[i].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard let parsed = MicSource(rawValue: raw) else {
+                    throw AppSelfCheckCLIError.invalidMicSource(arguments[i])
+                }
+                micSource = parsed
             case "--apps":
                 guard i + 1 < arguments.count else {
                     throw AppSelfCheckCLIError.missingValue(flag: "--apps")
@@ -241,6 +259,7 @@ public struct AppSelfCheckConfiguration: Sendable, Equatable {
             durationSeconds: duration,
             saveAudio: saveAudio,
             enginePreference: engine,
+            micSource: micSource,
             targetBundleIDs: apps,
             expectedText: expectedText,
             includeTranscript: includeTranscript,
@@ -1166,9 +1185,139 @@ public enum AppSelfCheckEvaluator {
     private static func roundMillis(_ v: Double) -> Double {
         (v * 1000.0).rounded() / 1000.0
     }
+
+    private static func convertCaptureJSON(_ value: CaptureJSONValue) -> SelfCheckJSONValue {
+        switch value {
+        case .null: return .null
+        case let .bool(v): return .bool(v)
+        case let .int(v): return .int(v)
+        case let .double(v): return .double(v)
+        case let .string(v): return .string(v)
+        case let .array(arr): return .array(arr.map(convertCaptureJSON))
+        case let .object(dict): return .object(dict.mapValues(convertCaptureJSON))
+        }
+    }
+
+    /// 评估 `--save-audio` 时的 `mic_remote_leakage`（使用 `CaptureLeakageAnalyzer` 库值计算 dBFS 并附带 `vpio_channel_peaks`）。
+    public static func evaluateMicRemoteLeakage(
+        meAudioURL: URL,
+        remoteAudioURL: URL,
+        micSource: MicSource,
+        vpioChannelPeaks: [Float]
+    ) -> SelfCheckItem {
+        guard FileManager.default.fileExists(atPath: meAudioURL.path),
+              FileManager.default.fileExists(atPath: remoteAudioURL.path) else {
+            return SelfCheckItem(
+                id: "mic_remote_leakage",
+                status: .fail,
+                value: .object([
+                    "mic_source": .string(micSource.rawValue),
+                    "vpio_channel_peaks": .array(vpioChannelPeaks.map { .double(Double($0)) }),
+                ]),
+                threshold: .null,
+                detail: "me.m4a 或 remote.m4a 缺失，无法分析外放泄漏"
+            )
+        }
+        let metrics = CaptureLeakageAnalyzer.analyze(
+            meWavURL: meAudioURL,
+            remoteWavURL: remoteAudioURL,
+            micSource: micSource.rawValue
+        )
+        let baseItem = metrics.toCheckItem()
+        var obj: [String: SelfCheckJSONValue]
+        if case let .object(baseObj) = convertCaptureJSON(baseItem.value) {
+            obj = baseObj
+        } else {
+            obj = [:]
+        }
+        obj["vpio_channel_peaks"] = .array(vpioChannelPeaks.map { .double(Double($0)) })
+        return SelfCheckItem(
+            id: baseItem.id,
+            status: .pass,
+            value: .object(obj),
+            threshold: .null,
+            detail: baseItem.detail
+        )
+    }
 }
 
 // MARK: - 独立隔离的 AppModel 运行环境容器与自检执行器
+
+/// 线程安全保存最近一次 `TimingAudioCaptureService` 实例，供自检结束后读取启停耗时与 VPIO 通道峰值。
+public final class TimingCaptureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _latest: TimingAudioCaptureService?
+
+    public init() {}
+
+    public var latest: TimingAudioCaptureService? {
+        get { lock.withLock { _latest } }
+        set { lock.withLock { _latest = newValue } }
+    }
+}
+
+/// 包装 `AudioCaptureService`，记录 `start` 与 `stop` 的实际耗时（F-14 修订 2），
+/// 并透传底层 `ScreenCaptureKitCapture` 的实际麦克风源与 VPIO 通道峰值。
+public final class TimingAudioCaptureService: AudioCaptureService, @unchecked Sendable {
+    public let underlying: any AudioCaptureService
+    private let lock = NSLock()
+    private var _startDurationSec: TimeInterval = 0
+    private var _stopDurationSec: TimeInterval = 0
+
+    public var startDurationSec: TimeInterval { lock.withLock { _startDurationSec } }
+    public var stopDurationSec: TimeInterval { lock.withLock { _stopDurationSec } }
+    public var totalStartStopOverheadSec: TimeInterval {
+        lock.withLock { _startDurationSec + _stopDurationSec }
+    }
+
+    public var remoteAudio: AsyncStream<TimedBuffer> { underlying.remoteAudio }
+    public var micAudio: AsyncStream<TimedBuffer> { underlying.micAudio }
+    public var events: AsyncStream<CaptureEvent> { underlying.events }
+    public var levels: AsyncStream<AudioLevels> { underlying.levels }
+
+    public var activeMicSource: MicSource {
+        (underlying as? ScreenCaptureKitCapture)?.activeMicSource ?? .scstream
+    }
+
+    public var vpioChannelPeaks: [Float] {
+        (underlying as? ScreenCaptureKitCapture)?.vpioChannelPeaks ?? []
+    }
+
+    public init(underlying: any AudioCaptureService) {
+        self.underlying = underlying
+    }
+
+    public func start(filter: CaptureFilter) async throws {
+        let startAt = ContinuousClock.now
+        do {
+            try await underlying.start(filter: filter)
+            let elapsed = startAt.duration(to: .now)
+            let sec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            lock.withLock { _startDurationSec = sec }
+        } catch {
+            let elapsed = startAt.duration(to: .now)
+            let sec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            lock.withLock { _startDurationSec = sec }
+            throw error
+        }
+    }
+
+    public func pause() async {
+        await underlying.pause()
+    }
+
+    public func resume() async throws {
+        try await underlying.resume()
+    }
+
+    public func stop() async {
+        let stopAt = ContinuousClock.now
+        await underlying.stop()
+        let elapsed = stopAt.duration(to: .now)
+        let sec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        lock.withLock { _stopDurationSec = sec }
+    }
+}
 
 /// S-3 自检隔离运行时容器：将数据库、音频目录、UserDefaults、Keychain、窗口管理与热键全部绑定到 `workDirectoryURL` 或内存替身。
 @MainActor
@@ -1182,6 +1331,7 @@ public final class AppSelfCheckIsolatedContext {
     public let subtitleViewModel: SubtitleViewModel
     public let subtitleWindowManager: MockSubtitleWindowManager
     public let sessionRecorder: SessionRecorder
+    public let timingCaptureBox: TimingCaptureBox
     public let appModel: AppModel
 
     /// 创建绑定到指定 `workDirectoryURL` 的隔离 `AppModel` 上下文。
@@ -1191,6 +1341,7 @@ public final class AppSelfCheckIsolatedContext {
     public init(
         workDirectoryURL: URL,
         permissionChecker: any CapturePermissionChecking = SystemCapturePermissionChecker(),
+        micSourceOverride: MicSource? = nil,
         tapAwareSessionManagerFactory: TapAwareSessionManagerFactory? = nil,
         audioArchiveWriterFactory: AudioArchiveWriterFactory? = nil
     ) throws {
@@ -1242,8 +1393,25 @@ public final class AppSelfCheckIsolatedContext {
             )
         }
 
+        let timingBox = TimingCaptureBox()
+        self.timingCaptureBox = timingBox
+
+        let effectiveFactory: TapAwareSessionManagerFactory? = tapAwareSessionManagerFactory ?? { snapshot, audioTap, machTimeProvider in
+            try await AppModel.makeSessionManager(
+                using: snapshot,
+                audioTap: audioTap,
+                machTimeProvider: machTimeProvider,
+                micSourceOverride: micSourceOverride,
+                captureServiceDecorator: { capture in
+                    let wrapped = TimingAudioCaptureService(underlying: capture)
+                    timingBox.latest = wrapped
+                    return wrapped
+                }
+            )
+        }
+
         let model = AppModel(
-            tapAwareSessionManagerFactory: tapAwareSessionManagerFactory,
+            tapAwareSessionManagerFactory: effectiveFactory,
             audioArchiveWriterFactory: writerFactory,
             audioRepository: db.repository,
             settingsStore: store,
@@ -1576,11 +1744,24 @@ public final class AppSelfCheckRunner {
         if configuration.saveAudio {
             let meInspect = AppSelfCheckAudioInspector.inspectAudioFile(at: meAudioURL)
             let remoteInspect = AppSelfCheckAudioInspector.inspectAudioFile(at: remoteAudioURL)
+            let activeMicSource = context.timingCaptureBox.latest?.activeMicSource ?? configuration.micSource ?? .scstream
+            let startStopOverhead = (activeMicSource == .vpio)
+                ? (context.timingCaptureBox.latest?.totalStartStopOverheadSec ?? 0)
+                : 0
+            let audioFilesTargetDuration = configuration.durationSeconds + startStopOverhead
             checks.append(AppSelfCheckEvaluator.evaluateAudioFiles(
                 saveAudioEnabled: true,
-                targetDurationSec: configuration.durationSeconds,
+                targetDurationSec: audioFilesTargetDuration,
                 meResult: meInspect,
                 remoteResult: remoteInspect
+            ))
+
+            let vpioPeaks = context.timingCaptureBox.latest?.vpioChannelPeaks ?? []
+            checks.append(AppSelfCheckEvaluator.evaluateMicRemoteLeakage(
+                meAudioURL: meAudioURL,
+                remoteAudioURL: remoteAudioURL,
+                micSource: activeMicSource,
+                vpioChannelPeaks: vpioPeaks
             ))
 
             let voiceBounds = AppSelfCheckAudioInspector.detectVoiceActivityBoundsSeconds(in: remoteAudioURL)
@@ -1771,7 +1952,10 @@ public enum AppSelfCheckLauncher {
         }
 
         do {
-            let context = try AppSelfCheckIsolatedContext(workDirectoryURL: config.workDirectoryURL)
+            let context = try AppSelfCheckIsolatedContext(
+                workDirectoryURL: config.workDirectoryURL,
+                micSourceOverride: config.micSource
+            )
             let runner = AppSelfCheckRunner(configuration: config, context: context)
             let report = try await runner.run()
             return report.exitCode
