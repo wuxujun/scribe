@@ -97,3 +97,29 @@
 - 2026-12-08 m1-manual-test.md 第二版:47 项拆为 A 人工必测 33 项 / B 自检已覆盖 14 项(ID 不变);准备节签名说明按是否有 Signing.local.xcconfig 区分(KI-3)。
 - 2026-12-08 known-issues:KI-3 改为已修复(本机固定签名,ad-hoc 为无本地配置时的预期行为),补 KI-4(Hardened Runtime 麦克风 entitlement,已修复)。
 - 2026-12-08 自检 SelfCheck/20261208-194552:29 pass / 5 fail。A-6(Agent-A)✅ 已验收(实机不再崩溃,报告生成;ScribeCapture 54 测试);7.recover 失败已查明为自检时序问题(8 s 时 Apple 尚无 final,空会话被正常清理;真实库未受影响),F-9(Agent-F)✅ 已验收。2026-12-08 21:01 重跑 Scripts/selfcheck.sh 全绿:50 pass / 0 fail / 3 skip(热词命中 2 项、外放串音按默认跳过)。
+- 2026-12-10 派发 G-7(Agent-G,只改 Scripts / 文档):内部分发打包(无 Developer ID):通用二进制 Release 构建、Apple Development 或 ad-hoc 由内而外签名并校验 Hardened Runtime / entitlements、DMG 含应用程序快捷方式与中英文安装说明、sha256;现有公证流程不变。待回复。
+- 2026-12-10 G-7(Agent-G)代码审查通过:新增 Scripts/package-internal.sh(build.sh / make-dmg.sh 未改);xcodebuild archive 通用二进制,失败提示 --arch arm64;--adhoc 时 CODE_SIGNING_ALLOWED=NO 后由内而外签 Sparkle 组件与 App;校验 Hardened Runtime、entitlements 仅 audio-input、lipo;DMG 含 Applications 链接与中英文安装说明 + sha256;Sparkle 未配置时检查更新保持禁用(只读核对)。风险待实跑:Apple Development 自动签名若嵌入 provisioning profile,entitlements 可能多出 application-identifier / team-identifier 导致严格校验失败(届时用 --adhoc 或放宽校验)。待负责人实跑并在另一台 Mac 安装验证。
+- 2026-12-10 应用图标:由 Docs/scribe.png(2048×2048 RGBA,透明圆角,主体约占 85%)生成 App/Resources/Assets.xcassets/AppIcon.appiconset(16–512 @1x/@2x 共 10 张),project.yml 增加 ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon。需 `cd App && xcodegen generate` 后构建验证;Info.plist 未手工加 CFBundleIconName(由 actool 合并)。
+- 2026-12-10 应用图标 ✅:xcodegen generate + Release 构建 BUILD SUCCEEDED,产物含 AppIcon.icns / Assets.car,CFBundleIconName=AppIcon。构建另有 4 条 Swift 6 并发警告(AppModel.swift:451/819、UpdaterController.swift:175、HotwordStore.swift:458),与图标无关,Swift 5 模式下不影响,待后续统一清理。
+- 2026-12-11 G-7 实跑:Scripts/package-internal.sh 成功(默认 Apple Development 签名),codesign --verify --deep --strict 通过、Hardened Runtime、entitlements 仅 audio-input、通用二进制 x86_64 arm64;产物 Release/internal/Scribe-1.0.0-1-internal.dmg(12 MB,sha256 3c1d2238…a7fd,含新应用图标)。待另一台 Mac 安装验证后关闭 G-7。另:首次实跑因全新 DerivedData 拉取 GRDB 子模块失败(代理 127.0.0.1:8889 不可用),复制 build/SourcePackages 后解决,建议后续给脚本加复用 SourcePackages 选项。
+- 2026-12-12 G-7 ✅ 验收关闭:负责人在另一台 Mac / 新用户账户安装 Scribe-1.0.0-1-internal.dmg,首次打开放行、麦克风与录屏与系统录音授权、两路转写、新图标、检查更新禁用均正常。
+- 2026-12-12 派发 G-7 修订(Agent-G,package-internal.sh 默认 -clonedSourcePackagesDirPath 复用 build/SourcePackages,--fresh-packages / --offline / 依赖失败提示)与 F-16(Agent-F,清理 4 条 Swift 6 并发警告并扫描同类模式,不改语言模式与行为),待回复。
+- 2026-12-13 G-7 修订(Agent-G)代码审查通过:package-internal.sh 默认 -clonedSourcePackagesDirPath build/SourcePackages(已含 workspace-state.json 与完整 GRDB SQLiteLib 子模块),新增 --source-packages / --fresh-packages / --offline(互斥校验;--offline 缺缓存直接报错并加 -disableAutomaticPackageResolution),失败时只读提示代理排查;bash -n 通过,build.sh / make-dmg.sh / App / Packages 未改。待负责人断开代理实跑。
+- 2026-12-13 G-7 修订 ✅ 验收关闭:删除 Release/internal/DerivedData 后 `Scripts/package-internal.sh --offline` 成功(复用 build/SourcePackages,不联网),签名 / Hardened Runtime / entitlements / x86_64 arm64 校验通过;产物 Scribe-1.0.0-1-internal.dmg 12 MB,sha256 f7a816f9…2b71。F-16 待回复。
+
+## 5. 2026-12-13 代码丢失与恢复(KI-14)
+
+- 事故:2026-12-10 17:05 运行 git filter-repo(清理 build 产物,提交 5a0a699 已推送 origin)结束时 reset --hard;12-08 ~ 12-10 所有**未提交**的已跟踪文件修改丢失。reflog / fsck / stash / Agent 工具历史 / Time Machine 均无可恢复内容。保留:未跟踪新文件(ASRErrorClassifier、VPIOMicCapture、LeakageAnalyzer、AudioArchiveRecovery、PackageLocalization 及对应测试)与 17:05 之后的修改(应用图标 Assets.xcassets + project.yml、Scripts/package-internal.sh 含 G-7 修订、F-16 三处修改)。
+- 丢失前已验收的工作(重做时以 agent-prompts.md「重做批次 R」为准):C-4 / C-5 / C-6、F-10 ~ F-15(含修订)、B-12、B-13(KI-7)、A-7(含修订 1–3)、F-14 修订 2、D-7 / D-7b(KI-10)、G-6;最后一次全量自检(丢失前)77 pass / 0 fail(SelfCheck/20261210-045732、20261210-164933 报告仍在)。
+- 12-11 / 12-13 打包的 Scribe-1.0.0-1-internal.dmg 基于回退后代码,不含上述功能,**不要分发**;重做完成后重新打包。
+- 规则(写入 AGENTS.md 前先在此记录):每个任务验收后立即 `git add -A && git commit`;任何改写历史 / 丢弃工作区的命令执行前 `git status` 必须干净。
+- 进度:
+| 批次 | 内容 | 状态 |
+|---|---|---|
+| R-C | C-4 → C-5 → C-6 | 待派发 |
+| R-B | B-12 → B-13 | 待派发(可与 R-C 并行) |
+| R-A | A-7 合集 | 待派发(可并行) |
+| R-D | deleteSegment → D-7 | 待派发(可并行) |
+| R-F | F-10 → F-11 → F-12 → F-13 → F-14 → F-15 → D-7b → F-16 复核 | 依赖 R-C / R-A / R-D |
+| R-G | G-6 | 依赖 R-F(F-14) |
+| 回归 | selfcheck.sh --speaker-test --speaker-aec | 全部完成后 |

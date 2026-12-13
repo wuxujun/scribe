@@ -2076,3 +2076,169 @@ CaptureDemo --self-check --duration 15 --out-dir /tmp/cap-test --expect-remote �
 
 验收:xcodebuild Debug build 与 test 通过(基线 112);负责人重跑 Scripts/selfcheck.sh,第 7 步 pass。回复:改动文件与行号、测试数。
 ```
+
+
+---
+
+## G-7 · Agent-G · 内部分发打包模式(无 Developer ID,可在其他 Mac 安装)
+
+```
+你是 Scribe 项目 Agent-G。只改 Scripts/(build.sh、make-dmg.sh,可新增 Scripts/package-internal.sh)及 Docs / README 中的发布说明。先读 AGENTS.md。不改 App/ 与 Packages/。
+
+背景(2026-12-10):负责人需要可在其他 Mac 上运行的安装包,但未加入付费 Developer Program。Scripts/release.env 中 DEVELOPER_ID_APPLICATION / TEAM_ID / NOTARY_PROFILE 等全部为空,build.sh(developer-id 导出)与 make-dmg.sh(强制 DEVELOPER_ID_APPLICATION + 公证)无法运行。现有签名:App/Signing.local.xcconfig 使用 Apple Development(TeamIdentifier NFRY5KY5YV,Automatic);无本地配置时为 ad-hoc。部署目标 macOS 15.0;含 Sparkle.framework。
+
+要做:
+1. 新增一键脚本 Scripts/package-internal.sh(或 build.sh / make-dmg.sh 增加 --internal 模式,二选一并说明):
+   a. Release 构建,默认通用二进制 ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO;任一架构失败时报错并提示 --arch arm64 回退,不静默降级。输出到 Release/internal/(不污染 build/ 与 Release/build/)。
+   b. 签名:优先沿用工程签名(Apple Development);--adhoc 时对 Sparkle.framework 内各组件与 App 由内而外 codesign --force --options runtime --sign -(不得用 --deep 签名);签名后 codesign --verify --deep --strict,检查 Hardened Runtime 与 entitlements 仅含 com.apple.security.device.audio-input。
+   c. lipo -archs 校验,输出架构列表。
+   d. 生成 DMG:卷名 Scribe,含 Scribe.app、/Applications 快捷方式、「安装说明.txt」(中英文:系统要求 macOS 15+;拖入应用程序;首次打开在「系统设置 → 隐私与安全性」点「仍要打开」或 xattr -dr com.apple.quarantine;授权麦克风与录屏与系统录音后需重启 Scribe;macOS 15 首次使用 Whisper 需联网下载 base 模型;未公证、不支持自动更新)。文件名 Scribe-<版本>-<build>-internal.dmg,并输出 sha256。
+   e. --dry-run 打印全部命令。
+2. Sparkle:内部包未配置 SUFeedURL / SUPublicEDKey,确认「检查更新」保持禁用不报错(只读核对 App 现有行为,不改 App);如需在 Info.plist 层面处理,说明并交给 Agent-F。
+3. 不影响现有 developer-id + 公证流程;build.sh / make-dmg.sh 原行为不变(如改动,dry-run 对比说明)。
+4. 文档:Docs 或 README 增加「内部分发」小节:命令、产物、在另一台 Mac 的安装步骤、限制(未公证、TCC 每台机器单独授权、ad-hoc 每次重新打包后需重新授权屏幕录制)。
+
+验收:bash -n 通过(shellcheck 若已安装须无新增警告);负责人执行 `Scripts/package-internal.sh` 生成 DMG,另一台 Mac(或新用户账户)安装后能启动、授权并录制。回复:用法、改动文件与行号、dry-run 输出、产物清单示例。
+```
+
+
+---
+
+## G-7 修订 · Agent-G · 打包复用已下载的 Swift 包依赖
+
+```
+你是 Scribe 项目 Agent-G。只改 Scripts/package-internal.sh 及 README / Release/CHECKLIST.md 内部分发小节。不改 App/ 与 Packages/。
+
+现象(2026-12-10 负责人实跑):package-internal.sh 使用全新 DerivedData(Release/internal/DerivedData,约 L73),每次重新拉取全部依赖;GRDB 子模块 SQLiteLib 下载中断(curl 18),重试时本地代理 127.0.0.1:8889 不可用,构建失败。手工把 build/SourcePackages 复制到 Release/internal/DerivedData/ 后成功。
+
+要做:
+1. xcodebuild 增加 -clonedSourcePackagesDirPath,默认指向仓库 build/SourcePackages(与日常 Release 构建共用;不存在时自动创建并正常拉取)。新增 --source-packages <dir> 覆盖;--fresh-packages 时使用 Release/internal/SourcePackages 全新拉取。
+2. 依赖解析失败时给出明确提示:检查 git 代理(git config --get http.proxy / 环境变量 http_proxy、https_proxy、all_proxy)、可用 --source-packages 指向已有缓存;不要自动修改用户的 git / 代理配置。
+3. 可选 --offline:传 -disableAutomaticPackageResolution(或等价参数),缓存缺失时直接报错而非联网。说明 Package.resolved 版本与缓存不一致时的行为。
+4. --dry-run 打印新增参数;--help 与文档同步。
+
+验收:bash -n 通过;负责人断开代理后执行 `Scripts/package-internal.sh` 成功(复用 build/SourcePackages),产物与校验结果同 2026-12-11 实跑。回复:改动行号、dry-run 输出。
+```
+
+---
+
+## F-16 · Agent-F · 清理 Swift 6 并发警告
+
+```
+你是 Scribe 项目 Agent-F。只改 App/。不切换 Swift 语言模式(仍为 Swift 5),不改行为。
+
+现象(2026-12-10 Release 构建):
+- AppModel.swift(约 L451、L819,行号随近期修改可能偏移):`Task.detached` / `enqueuePersistence` 闭包中 `await MainActor.run { guard let self ... }` 引用捕获的 `var self` → "reference to captured var 'self' in concurrently-executing code"。
+- HotwordStore.swift(约 L458):`enqueueDBOperation { [weak self, logger] in ... await MainActor.run { guard let self ... } }` 同类警告。
+- UpdaterController.swift(约 L175):init 默认参数 `SettingsStore.defaultAutomaticallyChecksForUpdates` 是 main actor 隔离的 static,在 nonisolated 上下文引用。
+
+要做:
+1. 捕获 self 的警告:在进入并发闭包前用不可变绑定(如 `[weak self]` 后在 MainActor 闭包内重新 `[weak self]` 捕获,或先 `let weakSelf = self` 等不可变捕获),确保不再捕获 `var`;不得改为强引用延长生命周期。
+2. UpdaterController:把默认值改为字面常量或把 `defaultAutomaticallyChecksForUpdates` 标为 `nonisolated static let`(值类型常量可安全 nonisolated),二选一并说明。
+3. 全量扫描 App/Sources 同类模式(MainActor.run 内 guard let self 且外层为 weak var 捕获),一并修正,列清单。
+4. 构建零并发警告:`xcodebuild ... -configuration Release build 2>&1 | grep -c "Swift 6 language mode"` 为 0;可选在 Debug 开启 SWIFT_STRICT_CONCURRENCY=complete 试编并列出剩余项(不要求本次清零,只记录)。
+
+验收:xcodebuild Debug test 通过(基线 157);Release 构建无上述警告。回复:改动文件与行号、清单、strict 模式剩余项。
+```
+
+
+---
+
+# 重做批次 R(2026-12-13)
+
+背景:2026-12-10 17:05 运行 git filter-repo(清理 build 产物)结束时执行了 reset --hard,12-08 ~ 12-10 期间**未提交**的已跟踪文件修改全部丢失;未跟踪的新文件保留。以下任务按原验收结果合并修订,重做时**直接按最终版实现**,无需重复踩坑。
+
+通用规则(所有 R 任务):
+- 开工前 `git status` 必须干净;完成并验收后**立即提交**(提交信息含任务号,如 `R-C4: ...`)。
+- 仓库中已存在的未跟踪文件(列在各任务「已存在」中)先读取复用,只补齐缺失的接线,不要重写。
+- 不得运行 git filter-repo / reset --hard / checkout . 等改写或丢弃工作区的命令。
+
+## 依赖顺序
+1. R-C(ScribeSession):C-4 → C-5 → C-6
+2. R-B(ScribeASR):B-12 → B-13
+3. R-A(ScribeCapture):A-7(excludesCurrentProcessAudio、rawCallbackPeak、micSource / VPIO、LeakageAnalyzer、vpioDucking、vpioChannelPeaks 缓存)
+4. R-D(ScribeStorage):F-10 存储部分(SessionRecorder.deleteSegment)→ D-7
+5. R-F(App):F-10 → F-11(含修订 1–3)→ F-12 → F-13 → F-14(含修订 1–2)→ F-15 → D-7b(含修订 1–2)→ F-16 复核
+6. R-G(Scripts):G-6
+7. 全量回归:`Scripts/selfcheck.sh --speaker-test --speaker-aec --include-transcript` 全 PASS 后合并
+
+---
+
+## R-C4 · Agent-C · 串音片段包含匹配(原 C-4)
+只改 Packages/ScribeSession/。CrosstalkFilter:
+1. 常规片段(归一化 ≥ minimumLength=4):时间重叠时先算整段相似度(≥ similarityThreshold 0.8 判串音);未命中且 me 短于 remote 时用半全局编辑距离 TextNormalizer.partialSimilarity(_:in:),新配置 partialSimilarityThreshold 默认 0.55。
+2. 短片段(归一化 2–3 字):remote 归一化 ≥ 4、me 时间完全落入 remote 区间(含 timeOffset)、在 remote 按时间比例取 ±25%(至少 ±4 字)窗口内 me 字符按序紧凑出现(isCompactSubsequence,跨度 ≤ 2×me.count)才判串音;同时比对 remoteFinalsHistory 与 remoteVolatiles;长度 ≤ 1 放行。
+3. maxHoldDuration 默认 5.0 s;remoteProgress 只由 remote final 推进。
+4. Logger(subsystem com.scribe.session, category CrosstalkFilter)记录丢弃 / 超时 / 溢出,文本 .private,数值与 reason .public。
+5. 回归样本(必须全部成为用例):
+   - 会话 A:remote 3.7–17.4「等政治格局的重要力量可以说他们是时代催生的政治新生代未必有元老和红二代的背景或者说背景并不明显」;me 3.9–7.7「政治局」丢弃;me 7.7–16.9「据说他们是时代行的政治新生未必则原」丢弃;me 21.6–29.9「那个工作流程一些转到 EXR以后的话都要到你这里就是」保留。
+   - 会话 B:remote 6.1–15.9「专门卖坦克呀 ，大炮呀 ，这个朋友们应该知道在现在的东北再辽宁。」vs me 6.2–15.0「专门买坦克呀大炮呀这个我们应该知道在现在的东北大赛」丢弃;remote 27.9–42.1「现在基地在黑龙江 ，他动不动原来都是什么上万人的大型兵工厂专门生产炮弹的子弹的是吧很多起名叫和平厂对不对是吧那么这个改制后」vs me 27.6–39.7「黑人动不动原来都是上万人的发型电动场专门是有点炮弹的其他是吧都起比较和平对不对」(partial 0.558)与 me 39.7–44.6「这个改制后」均丢弃;me「喂喂」「好的你好。」保留。
+验收:ScribeSession swift test 全过(原结果 48)。
+
+## R-C5 · Agent-C · 串音事后撤回(原 C-5 + 修订)
+1. 超时 / buffer_overflow 放行的 me final 进 releasedMeFinals 缓存,配置 retractionWindow 默认 40 s;remote final 到达时与缓存 evaluateCrosstalk,命中 → droppedCount+1、输出 .remove(id)、日志 reason=retracted;retractedIDs 去重,同 id 只撤回一次;.remove 与 flushAllPending 同步清理缓存。
+2. 超时放行前与时间重叠的 remoteVolatiles 预判(仅 ≥ 4 字),volatilePartialSimilarityThreshold 默认 0.6,命中丢弃,reason=volatile_partial。
+3. MergedSegmentMutation 文档注明:.remove 可能指向已输出的 final,下游须同时撤回 UI 与持久化。
+4. 回归用例用**实测原文**(禁止「…」省略或自拟补全):
+   - remote1 59.2–80.1:人你都有一个基本常识不管配哪个行业比比方说呃可能在这个古代的某一个时候你知道地球绕着太阳转这基本上是你作为一个公民应该基本如果不知道你就会很很可笑对吧我为什么觉得这个量子力学这事儿可以一聊呢
+   - remote2 95.2–130.3:曹老师一般会说第一句是什么不是这样。就是你可以想起来像我们这个知识结构 ，我们已经形成了大量的谬有物也好或者叫那种偏见。嗯。就是我们自以为的那种东西其实都是错掉的。其实是这样的 ，就这个设及到我们国家的基础教育就是从小学到初中到高中其实我们看一下到我们高中毕业的时候。我们基础教育就是刚好讲到 19世纪末 20世纪初那一会儿的这个科学发现然后把之前的后有这个 200多年的断代对 200多年
+   - me 113.7–124.6「从小学到高毕业的时候基础教育刚好讲到 19世纪」超时放行后撤回(原得分 0.654);me 67.3–76.0「你地着这几位呢是一个应该我觉得对不对」(0.222)、93.6–100.7「有点乱。好的 ，我知道不起。」(0.200)、「喂喂喂喂」「你好」保留。
+   另覆盖:晚 20 s 到达仍可撤回、超出窗口不撤回、同 id 不重复 remove、volatile 预判命中。
+验收:ScribeSession 全过(原结果 53)。
+
+## R-C6 · Agent-C · 丢弃 / 撤回日志 .notice(原 C-6)
+logDropped 与 logRetracted 改 Logger.notice(默认落盘);timeout / buffer_overflow 保持 info;格式不变。
+
+---
+
+## R-B12 · Agent-B · 取消正常结束流(原 B-12)
+已存在:Packages/ScribeASR/Sources/ScribeASR/ASRErrorClassifier.swift、Tests/ASRErrorClassifierTests.swift(先读取复用)。
+1. 统一 ASRErrorClassifier.isCancellation(CancellationError、URLError.cancelled、CocoaError.userCancelled、NSError Swift.CancellationError / NSUserCancelledError / NSURLErrorCancelled / POSIX ECANCELED,递归 NSUnderlyingErrorKey ≤ 4 层;ScribeError 返回 false);wrapAsScribeError / safeErrorDescription 移入 classifier。
+2. AppleSpeechTranscriber(DefaultAppleSpeechRunner.run 两处 catch、coordinateAnalyzerTasks 任务组、processingTask catch、start 外层 catch)与 WhisperEngine(start 两处、processAudioStream)遇取消:info 日志,segments 流 finish() 不 throw、不触发重建;start 阶段透传原始取消错误。任务组子任务真实失败时只上报原始错误一次。
+验收:ScribeASR 全过(原结果 158)。
+
+## R-B13 · Agent-B · Whisper 自适应中间推理(原 B-13 + 修订,KI-7)
+1. WhisperEngineOptions 新增 interimAdaptiveFactor 1.5、maxInterimInterval 4.0、interimEMAAlpha 0.3;effectiveInterimInterval = clamp(EMA(interim 耗时)×k, interimInterval, maxInterimInterval);EMA×k > max 才暂停,暂停中每 maxInterimInterval 音频探测一次,EMA ≤ max/k 自动恢复(不依赖 final)。
+2. interim 改独立 Task:isInterimInFlight 门控单在途;WhisperInferenceGate actor 串行化 backend.transcribe,final 优先唤醒;syncPostProcessAndEmit 统一 postProcessLock;流结束前取消并等待在途 interim。
+3. 防晚到覆盖:windowGeneration(间隙刷新、积压丢弃、VAD 切窗、滑窗、收尾、final 定稿处 +1);interim 结果 generation 不符或 chunkEnd ≤ lastFinalEnd 丢弃;段级(非 wordTimestamps)按 lastFinalEnd 过滤 volatile;syncEmitSegment 记录 emittedFinalIds,拦截同 id final→volatile 回退;计数 staleInterimDropped。锁序:postProcessLock 内短暂持 stateLock,不得反向。
+4. 统计 interimCallCount、averageInterimInferenceSec、averageEffectiveInterimIntervalSec、interimPauseCount、staleInterimDropped;ASRBenchmark --mode realtime 输出;ASRFactoryOptions 可选 whisperEnableInterimResults。
+5. 单测:0.5 s / 1.5 s / 3.0 s→0.6 s 恢复 / final 优先 / interim 晚于 final(wordTimestamps 开 / 关)。
+验收:ScribeASR 全过(原结果 164);4 条素材 `ASRBenchmark --engine whisper --mode realtime --deterministic` CER 不变(原 36.54 / 30.61 / 27.22 / 40.74%)。
+
+---
+
+## R-A7 · Agent-A · ScribeCapture 采集改造合集(原 A-7 修订 1–3)
+已存在:Sources/ScribeCapture/VPIOMicCapture.swift、LeakageAnalyzer.swift、Tests/LeakageAnalyzerTests.swift(先读取,补齐接线)。
+1. Configuration 新增 excludesCurrentProcessAudio(默认 true,CaptureDemo 传 false)、captureMicrophone、micSource: MicSource(.scstream 默认 / .vpio)、vpioDucking: VPIODuckingConfiguration(默认 adv=false, .min)。
+2. .vpio:SCStream captureMicrophone=false,micAudio 由 VPIOMicCapture 产出(静音 AVAudioSourceNode → mainMixer(0) → output;多声道→单声道 channelMap=[0];同 mach 时基);启动失败回退 scstream 并 emitEvent(.error(.deviceUnavailable("VPIO mic capture failed, falling back to scstream: …")));只读 activeMicSource、vpioChannelPeaks(stop 时与 pump 结束时缓存最终峰值,stop 后仍可读)。
+3. 处理 Task 中记录原始 CMSampleBuffer 峰值 rawPeakLevels;CaptureSelfCheck levels.* 在 maxRMS==0 时写 rawCallbackPeak 与说明。
+4. CaptureLeakageAnalyzer(analyze 样本 / PCMBuffer / wav·m4a URL 三个重载,toDBFS 下限 -120)与 CaptureLeakageMetrics.toCheckItem();CaptureDemo --mic-source、--vpio-ducking 等实验参数改调库实现。
+5. 实验结论保留于文档:ducking 只有 Default/Min/Mid/Max,DuckNonVoiceAudio 在 macOS 返回 -10879,.min 仍降 8–10 dB(KI-13)。
+验收:ScribeCapture 全过(原结果 64);CaptureDemo 默认行为不变。
+
+---
+
+## R-D10 · Agent-D · SessionRecorder.deleteSegment(原 F-10 存储部分 + 修订)
+deleteSegment(id:) async:用 flushWaiters(CheckedContinuation)等待在途 flush(不得忙等 Task.yield),清除 pendingSegments 中该 id,再 repository.deleteSegmentAsync;失败只记 error 日志。performEnd 同样用 waitForFlushIfNeeded。单测含「flush 进行中 delete」。
+
+## R-D7 · Agent-D · 崩溃安全录音(原 D-7,KI-10)
+已存在:Sources/ScribeStorage/Audio/AudioArchiveRecovery.swift、Tests/AudioArchiveRecoveryTests.swift(先读取,补齐 AudioArchiveWriter 接线)。
+AudioArchiveWriter 录制期写 me.caf / remote.caf(LPCM 16-bit mono);finish 在 Task.detached(.utility) 转 m4a(.tmp 原子替换)后删 CAF,失败保留 CAF 且仍返回 audioPath;AudioTrackTranscoder 可注入;recoverIfNeeded 幂等(CAF 头 -1 / 脏长度按文件大小帧对齐修复)。
+验收:ScribeStorage 全过(原结果 97)。
+
+---
+
+## R-F · Agent-F · App 合集(按顺序,每项完成即提交)
+已存在:App/Sources/Models/PackageLocalization.swift、App/Tests/PackageLocalizationTests.swift(后者引用 SupportedLanguage.allSupported(in:),F-11 修订 2 恢复后才能编译)。
+- F-10:handleSegmentMutation 收到 .remove 且 mergedFinalSegmentsByID 命中时,经同一 enqueuePersistence 调用 recorder.deleteSegment;SessionRecording 协议、MockSessionRecorder 同步;testSegmentVolatileToFinalInPlaceUpdate 显式 crosstalkConfiguration(isEnabled: false)。
+- F-11:general.appLanguage(system / zh-Hans / en,默认 system);AppLanguageBootstrap 在 ScribeApp.init 首行同步 AppleLanguages(system 时 remove);设置 → 通用 Picker + 「重启 Scribe 后生效」+「立即重启」;project.yml developmentLanguage en、knownRegions zh-Hans/en;xcstrings 全部 key 补 en;术语表:串音去重 Crosstalk Suppression、我在戴耳机 I'm wearing headphones、对方 / 我 Remote / Me、点击穿透 Click-Through、热词 Hotwords。修订 1:包内字符串在 App 映射(引擎决策 Reason、热词提示、AI 进度 PostProcessingProgress / CleaningProgress、包内错误 AppErrorLocalization)。修订 2:SupportedLanguage.allSupported 计算属性 + allSupported(in:),en「Chinese, Simplified (zh-CN)」;会议预设名本地化。修订 3:AppFilterPreset 按 id 映射 localizedName / isVerificationPending / localizedVerificationNote,不再 contains("待确认");AppModel 等待提示用 localizedName。
+- F-12:isCancellation 兜底(含 .underlying 文本以 CancellationError 开头);start / pause / resume 取消不提示;handleTrackError 在用户停止 / 暂停及 finishing/done/idle/paused 时忽略;presentedErrorKeys 会话级去重。
+- F-13:SettingsStore.isSelectedAppsScopeEmpty + 设置页橙色警告;空列表开始录制持续提示「未选择应用,仅录制麦克风」;等待提示「系统声音:等待 %@…(麦克风仍在录制)」。
+- F-14:--self-check --mic-source scstream|vpio;--save-audio 时 mic_remote_leakage(含 vpio_channel_peaks,dBFS 用库值);isMicSourceFallback 前缀判定,handleCaptureEvent 与 handleRuntimeError 共用,回退不提示;修订 2:TimingAudioCaptureService 包装记录 capture 启停,audio.files 仅 vpio 时目标时长加启停耗时。
+- F-15:audio.speakerEchoSuppression(默认 false,快照 = 开关 && !isWearingHeadphones);resolveMicSource(自检覆盖优先);设置页说明(降 8–10 dB)、全部系统声音 / 已选应用橙色提示、戴耳机禁用、回退灰色提示;菜单栏「防回声 / Echo Guard」标签。
+- D-7b:恢复流程与详情页加载时 scheduleAudioRecoveryIfNeeded(幂等去重);「正在修复录音…」;恢复会话判定改用数据库字段 + 恢复结果(兼容旧标题后缀);自检 recover.audio.playable 正式判定 ±0.5 s;修订 2:AppModel.finishingAudioSessionIDs(入队前加入、writer.finish 后移除)同步 HistoryViewModel,保存中会话跳过修复并显示「正在保存录音…」;离开会话清除失败记录可重试一次。
+- F-16:复核 [weak self] 内层捕获与 nonisolated static let 是否仍在(12-13 已修改,保留)。
+验收:App xcodebuild Debug test 全过(原结果 157);Release 无 "Swift 6 language mode" 警告。
+
+## R-G6 · Agent-G · selfcheck.sh 外放对照(原 G-6)
+第 8 步加 --save-audio;--speaker-aec 跑 8b(--mic-source vpio,同素材,间隔 ensure_scribe_stopped);summary 并列 scstream / vpio(me_dbfs、remote_dbfs、quiet_me、ncc_peak、quiet_me 差值,注明 KI-13);--include-transcript 时取 transcript.me 截断 ≤ 80 字。
