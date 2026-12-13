@@ -2298,3 +2298,16 @@ D-7b 录音修复
 要求:每组场景至少一个独立测试方法;测试不得依赖真实 TCC / 网络 / 真实 UserDefaults(KI-8)。
 验收:xcodebuild Debug test 全部通过且测试数 ≥ 157。单独提交 `R-F-tests: ...`。回复:新增测试清单(文件:测试名 → 对应场景)与「已覆盖」对照表、最终测试数。
 ```
+
+
+---
+
+## R-fix · Agent-F / Agent-A · 自检报告缺项(重做后 73 项 vs 丢失前 77 项)
+
+```
+对比 SelfCheck/20261210-045732(丢失前)与 SelfCheck/20261213-065449(重做后)全量回归,功能全 PASS,但报告少 4 项、1 处信息:
+1.(Agent-F,App/)app / speaker / speaker-aec 报告缺 check「mic_source_fallback」(丢失前 F-14:记录 requested_mic_source、实际 mic_source、fallback_reason;未回退时 pass 且说明)。补回该 check 与单测。
+2.(Agent-F,App/)audio.files 的 detail 缺「[实际录制=…s, 启停耗时=<micSource> …s (start=…, stop=…, 计入/不计入目标)]」(F-14 修订 2 要求)。value 中字段若已在,补 detail;补单测断言 detail 含实际录制时长。
+3.(Agent-A,Packages/ScribeCapture/)CaptureDemo --self-check 报告缺「mic_remote_leakage」(丢失前默认输出,用 CaptureLeakageAnalyzer 分析 me.wav / remote.wav)。默认 --self-check 即输出(或说明需 --leakage 并改 selfcheck.sh 第 4 步传入,二选一)。
+验收:App 与 ScribeCapture 测试全过;重跑 `Scripts/selfcheck.sh --speaker-test --speaker-aec --skip-build` 检查项 ≥ 77,含上述 4 项。各自单独提交 `R-fix-F: ...` / `R-fix-A: ...`。
+```
