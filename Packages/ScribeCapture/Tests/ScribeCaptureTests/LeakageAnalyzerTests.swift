@@ -96,4 +96,57 @@ final class LeakageAnalyzerTests: XCTestCase {
         XCTAssertEqual(metrics.nccPeak, 1.0, accuracy: 0.02)
         XCTAssertEqual(metrics.nccLagMs, 20.0, accuracy: 1.0)
     }
+
+    func testAnalyzePCMBufferOverload() throws {
+        let sampleRate = 16_000.0
+        let remoteSamples = makeSine(frequency: 440.0, amplitude: 0.5, sampleRate: sampleRate, durationSec: 2.0)
+        let meSamples = remoteSamples.map { 0.1 * $0 }
+
+        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+        let remoteBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(remoteSamples.count)))
+        let meBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(meSamples.count)))
+        remoteBuf.frameLength = AVAudioFrameCount(remoteSamples.count)
+        meBuf.frameLength = AVAudioFrameCount(meSamples.count)
+        for i in 0..<remoteSamples.count {
+            remoteBuf.floatChannelData![0][i] = remoteSamples[i]
+            meBuf.floatChannelData![0][i] = meSamples[i]
+        }
+
+        let metrics = CaptureLeakageAnalyzer.analyze(
+            meBuffer: meBuf,
+            remoteBuffer: remoteBuf,
+            micSource: "vpio"
+        )
+        XCTAssertEqual(metrics.micSource, "vpio")
+        XCTAssertEqual(try XCTUnwrap(metrics.leakageRatioDB), -20.0, accuracy: 0.05)
+        XCTAssertEqual(metrics.nccPeak, 1.0, accuracy: 0.01)
+    }
+
+    func testAnalyzeWavURLOverloadAndToDBFSFloor() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meURL = dir.appendingPathComponent("me.wav")
+        let remoteURL = dir.appendingPathComponent("remote.wav")
+
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let frameCount = 16_000
+        let silentBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)))
+        silentBuf.frameLength = AVAudioFrameCount(frameCount)
+
+        let meFile = try AVAudioFile(forWriting: meURL, settings: format.settings)
+        try meFile.write(from: silentBuf)
+        let remoteFile = try AVAudioFile(forWriting: remoteURL, settings: format.settings)
+        try remoteFile.write(from: silentBuf)
+
+        let metrics = CaptureLeakageAnalyzer.analyze(
+            meWavURL: meURL,
+            remoteWavURL: remoteURL,
+            micSource: "scstream"
+        )
+        XCTAssertEqual(metrics.meDBFS, -120.0, accuracy: 0.01)
+        XCTAssertEqual(metrics.remoteDBFS, -120.0, accuracy: 0.01)
+        XCTAssertNil(metrics.leakageRatioDB)
+    }
 }

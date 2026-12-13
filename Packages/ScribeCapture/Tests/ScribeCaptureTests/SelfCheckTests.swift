@@ -612,4 +612,35 @@ final class SelfCheckTests: XCTestCase {
 
         XCTAssertEqual(countLock.withLock { $0 }, totalSamples)
     }
+
+    func testLevelsZeroMaxRMSIncludesRawCallbackPeakAndExplanation() throws {
+        let input = CaptureSelfCheckInput(
+            requestedDurationSec: 5,
+            actualElapsedSec: 5.0,
+            expectMic: true,
+            expectRemote: false,
+            permissionStatus: PermissionStatus(screenRecording: .granted, microphone: .granted),
+            micStream: StreamMetrics(bufferCount: 50, totalFrames: 80000, sampleRate: 16000, wavDurationSec: 5.0),
+            remoteStream: StreamMetrics(bufferCount: 50, totalFrames: 80000, sampleRate: 16000, wavDurationSec: 5.0),
+            micLevels: LevelChannelMetrics(sampleCount: 50, maxRMS: 0, nonZeroCount: 0, rawCallbackPeak: 0),
+            remoteLevels: LevelChannelMetrics(sampleCount: 50, maxRMS: 0, nonZeroCount: 0, rawCallbackPeak: 0.125)
+        )
+
+        let report = CaptureSelfCheckEvaluator.evaluate(input)
+        let micItem = try XCTUnwrap(report.checks.first(where: { $0.id == "levels.mic" }))
+        let remoteItem = try XCTUnwrap(report.checks.first(where: { $0.id == "levels.remote" }))
+
+        XCTAssertEqual(micItem.status, .fail)
+        XCTAssertTrue(micItem.detail.contains("rawCallbackPeak=0.000000"))
+        XCTAssertTrue(micItem.detail.contains("原始回调即全零"))
+        if case .object(let obj) = micItem.value, case .double(let peak)? = obj["rawCallbackPeak"] {
+            XCTAssertEqual(peak, 0, accuracy: 1e-6)
+        } else {
+            XCTFail("levels.mic value 应包含 rawCallbackPeak")
+        }
+
+        XCTAssertEqual(remoteItem.status, .pass)
+        XCTAssertTrue(remoteItem.detail.contains("rawCallbackPeak=0.125000"))
+        XCTAssertTrue(remoteItem.detail.contains("原始回调非零"))
+    }
 }

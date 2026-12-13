@@ -77,6 +77,15 @@ struct CaptureDemo {
         return Double(raw)
     }
 
+    static func parseBoolOption(_ flag: String, from args: [String]) -> Bool? {
+        if let raw = parseStringOption(flag, from: args)?.lowercased() {
+            if raw == "true" || raw == "1" || raw == "yes" { return true }
+            if raw == "false" || raw == "0" || raw == "no" { return false }
+        }
+        if args.contains(flag) { return true }
+        return nil
+    }
+
     static func parseAppBundleIDs(from args: [String]) -> [String]? {
         guard let raw = parseStringOption("--apps", from: args) else { return nil }
         let ids = raw
@@ -84,6 +93,43 @@ struct CaptureDemo {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         return ids.isEmpty ? nil : ids
+    }
+
+    static func makeCaptureConfiguration(from args: [String]) -> (config: ScreenCaptureKitCapture.Configuration, analyzeLeakage: Bool) {
+        let micSourceRaw = parseStringOption("--mic-source", from: args)
+        let micSource = micSourceRaw.flatMap(MicSource.init(rawValue:)) ?? .scstream
+        let captureMicrophone = !args.contains("--no-mic")
+
+        let duckingLevel = parseStringOption("--vpio-ducking", from: args)
+            .flatMap(VPIODuckingConfiguration.DuckingLevel.init(rawValue:)) ?? .min
+        let advDucking = parseBoolOption("--vpio-adv-ducking", from: args) ?? false
+        let applyTiming = parseStringOption("--vpio-apply-timing", from: args)
+            .flatMap(VPIODuckingConfiguration.ApplyTiming.init(rawValue:)) ?? .beforePrepare
+        let useDirectAU = args.contains("--vpio-direct-au")
+        let legacyDuckZero = args.contains("--vpio-legacy-duck-zero")
+        let enableAGC = parseBoolOption("--vpio-agc", from: args)
+        let muteOutput = parseBoolOption("--vpio-mute-output", from: args)
+        let bypassVP = parseBoolOption("--vpio-bypass", from: args)
+
+        let vpioDucking = VPIODuckingConfiguration(
+            enableAdvancedDucking: advDucking,
+            duckingLevel: duckingLevel,
+            applyTiming: applyTiming,
+            useDirectAudioUnitAPI: useDirectAU,
+            tryLegacyDuckNonVoiceAudioZero: legacyDuckZero,
+            enableAGC: enableAGC,
+            muteOutput: muteOutput,
+            bypassVoiceProcessing: bypassVP
+        )
+
+        let config = ScreenCaptureKitCapture.Configuration(
+            excludesCurrentProcessAudio: false,
+            captureMicrophone: captureMicrophone,
+            micSource: micSource,
+            vpioDucking: vpioDucking
+        )
+        let analyzeLeakage = args.contains("--leakage") || micSourceRaw != nil
+        return (config, analyzeLeakage)
     }
 
     // MARK: Main Entry
@@ -189,7 +235,8 @@ struct CaptureDemo {
             )
         }
 
-        let capture = ScreenCaptureKitCapture()
+        let (captureConfig, analyzeLeakage) = makeCaptureConfiguration(from: args)
+        let capture = ScreenCaptureKitCapture(configuration: captureConfig)
 
         let rawSamplesLock = OSAllocatedUnfairLock(initialState: (mic: [BufferTimingSample](), remote: [BufferTimingSample]()))
         rawSamplesLock.withLock {
@@ -269,6 +316,20 @@ struct CaptureDemo {
         remoteMetrics.wavDurationSec = remoteWavWriter.durationSeconds
         micMetrics.wavDurationSec = meWavWriter.durationSeconds
 
+        let rawPeaks = capture.rawPeakLevels
+        var micLevels = levelMetrics.mic
+        var remoteLevels = levelMetrics.remote
+        micLevels.rawCallbackPeak = rawPeaks.mic
+        remoteLevels.rawCallbackPeak = rawPeaks.remote
+
+        let leakageMetrics: CaptureLeakageMetrics? = analyzeLeakage
+            ? CaptureLeakageAnalyzer.analyze(
+                meWavURL: meWavURL,
+                remoteWavURL: remoteWavURL,
+                micSource: capture.activeMicSource.rawValue
+            )
+            : nil
+
         // 重新获取结束时的最终权限快照（以防仅麦克风在 start 时首次获权）
         let finalPermissions = permissions.currentStatus()
 
@@ -282,9 +343,10 @@ struct CaptureDemo {
             startError: startErrorString,
             micStream: micMetrics,
             remoteStream: remoteMetrics,
-            micLevels: levelMetrics.mic,
-            remoteLevels: levelMetrics.remote,
-            events: receivedEvents
+            micLevels: micLevels,
+            remoteLevels: remoteLevels,
+            events: receivedEvents,
+            leakageMetrics: leakageMetrics
         ))
 
         return writeAndSummarizeReport(
@@ -381,7 +443,8 @@ struct CaptureDemo {
 
         let sessionOrigin = mach_absolute_time()
         let trackerLock = OSAllocatedUnfairLock(initialState: DeviceRecoveryTracker(sessionOriginHostTime: sessionOrigin))
-        let capture = ScreenCaptureKitCapture()
+        let (captureConfig, _) = makeCaptureConfiguration(from: args)
+        let capture = ScreenCaptureKitCapture(configuration: captureConfig)
 
         let micTask = Task.detached {
             for await _ in capture.micAudio {
@@ -475,7 +538,8 @@ struct CaptureDemo {
             _ = CGRequestScreenCaptureAccess()
         }
 
-        let capture = ScreenCaptureKitCapture()
+        let (captureConfig, _) = makeCaptureConfiguration(from: args)
+        let capture = ScreenCaptureKitCapture(configuration: captureConfig)
         let remoteTask = Task.detached { await consume(capture.remoteAudio, name: "remote(系统声音)") }
         let micTask = Task.detached { await consume(capture.micAudio, name: "mic(麦克风)") }
         let eventsTask = Task.detached { () -> [CaptureEvent] in
@@ -551,6 +615,9 @@ struct CaptureDemo {
             print("首个 buffer hostTime 差 (remote - mic): \(String(format: "%.1f", diff * 1000)) ms（反映两路启动先后，不是时钟偏差）")
         }
         print("原生格式: remote=\(capture.nativeFormats.remote ?? "-")  mic=\(capture.nativeFormats.mic ?? "-")")
+        if capture.activeMicSource != .scstream || !capture.vpioChannelPeaks.isEmpty {
+            print("micSource: \(capture.activeMicSource.rawValue), vpioChannelPeaks: \(capture.vpioChannelPeaks)")
+        }
         print("levels 条数: \(levelCount)（约 \(String(format: "%.1f", Double(levelCount) / max(elapsed, 0.001))) Hz）")
         if !receivedEvents.isEmpty {
             print("接收到的事件: \(receivedEvents)")

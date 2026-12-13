@@ -489,11 +489,14 @@ public struct LevelChannelMetrics: Sendable, Equatable {
     public var maxRMS: Float
     /// 非零（`> 0`）样本数量。
     public var nonZeroCount: Int
+    /// 原始回调峰值（重采样前，0...1），用于在 `maxRMS == 0` 时定位静音发生阶段。
+    public var rawCallbackPeak: Float?
 
-    public init(sampleCount: Int = 0, maxRMS: Float = 0, nonZeroCount: Int = 0) {
+    public init(sampleCount: Int = 0, maxRMS: Float = 0, nonZeroCount: Int = 0, rawCallbackPeak: Float? = nil) {
         self.sampleCount = sampleCount
         self.maxRMS = maxRMS
         self.nonZeroCount = nonZeroCount
+        self.rawCallbackPeak = rawCallbackPeak
     }
 
     /// 非零比例（0...1）。
@@ -570,6 +573,8 @@ public struct CaptureSelfCheckInput: Sendable {
     public var minLevelNonZeroRatio: Double
     /// `--expect-*` 时要求该路电平 `maxRMS >= minLevelMaxRMS`（默认 0.001），低于此值判 fail。
     public var minLevelMaxRMS: Double
+    /// 可选的外放泄漏分析指标（`CaptureLeakageAnalyzer` 结果）。
+    public var leakageMetrics: CaptureLeakageMetrics?
 
     public init(startedAt: Date = Date(),
                 requestedDurationSec: Double,
@@ -586,7 +591,8 @@ public struct CaptureSelfCheckInput: Sendable {
                 gapThresholdMs: Double = CaptureSelfCheck.defaultGapThresholdMs,
                 durationToleranceSec: Double = CaptureSelfCheck.defaultDurationToleranceSec,
                 minLevelNonZeroRatio: Double = CaptureSelfCheck.defaultMinLevelNonZeroRatio,
-                minLevelMaxRMS: Double = CaptureSelfCheck.defaultMinLevelMaxRMS) {
+                minLevelMaxRMS: Double = CaptureSelfCheck.defaultMinLevelMaxRMS,
+                leakageMetrics: CaptureLeakageMetrics? = nil) {
         self.startedAt = startedAt
         self.requestedDurationSec = requestedDurationSec
         self.actualElapsedSec = actualElapsedSec
@@ -603,6 +609,7 @@ public struct CaptureSelfCheckInput: Sendable {
         self.durationToleranceSec = durationToleranceSec
         self.minLevelNonZeroRatio = minLevelNonZeroRatio
         self.minLevelMaxRMS = minLevelMaxRMS
+        self.leakageMetrics = leakageMetrics
     }
 }
 
@@ -878,6 +885,11 @@ public enum CaptureSelfCheckEvaluator {
         // 7. duration.wav (写出文件时长与 --duration 的差，±0.5 s 内 pass)
         checks.append(evaluateWavDuration(input))
 
+        // 8. 可选外放泄漏分析（mic_remote_leakage）
+        if let leakage = input.leakageMetrics {
+            checks.append(leakage.toCheckItem())
+        }
+
         return CaptureSelfCheckReport(
             startedAt: startedAtString,
             durationSec: input.actualElapsedSec,
@@ -1050,12 +1062,16 @@ public enum CaptureSelfCheckEvaluator {
         minNonZeroRatio: Double,
         minMaxRMS: Double
     ) -> CaptureCheckItem {
-        let value: CaptureJSONValue = .object([
+        var valueDict: [String: CaptureJSONValue] = [
             "samples": .int(metrics.sampleCount),
             "maxRMS": .double(Double(metrics.maxRMS)),
             "nonZeroCount": .int(metrics.nonZeroCount),
             "nonZeroRatio": .double(metrics.nonZeroRatio)
-        ])
+        ]
+        if metrics.maxRMS == 0, let rawPeak = metrics.rawCallbackPeak {
+            valueDict["rawCallbackPeak"] = .double(Double(rawPeak))
+        }
+        let value: CaptureJSONValue = .object(valueDict)
         let threshold: CaptureJSONValue = expectNonSilent
             ? .object([
                 "minNonZeroRatio": .double(minNonZeroRatio),
@@ -1063,15 +1079,24 @@ public enum CaptureSelfCheckEvaluator {
             ])
             : .null
 
+        let rawPeakNote: String = {
+            guard metrics.maxRMS == 0, let rawPeak = metrics.rawCallbackPeak else { return "" }
+            if rawPeak == 0 {
+                return String(format: "; rawCallbackPeak=%.6f（原始回调即全零，非重采样导致）", rawPeak)
+            } else {
+                return String(format: "; rawCallbackPeak=%.6f（原始回调非零但重采样/电平窗口为零）", rawPeak)
+            }
+        }()
+
         if metrics.sampleCount == 0 {
             return CaptureCheckItem(
                 id: id,
                 status: expectNonSilent ? .fail : .skip,
                 value: value,
                 threshold: threshold,
-                detail: expectNonSilent
+                detail: (expectNonSilent
                     ? "该路全程静音：未采集到任何 \(label) 电平样本（--expect-\(label)）"
-                    : "No level samples collected for \(label)"
+                    : "No level samples collected for \(label)") + rawPeakNote
             )
         }
 
@@ -1082,14 +1107,15 @@ public enum CaptureSelfCheckEvaluator {
                 value: value,
                 threshold: threshold,
                 detail: String(
-                    format: "该路全程静音：%@ levels maxRMS=%.4f (阈值 >= %.4f), nonZeroRatio=%.2f (%d/%d, 阈值 >= %.2f)",
+                    format: "该路全程静音：%@ levels maxRMS=%.4f (阈值 >= %.4f), nonZeroRatio=%.2f (%d/%d, 阈值 >= %.2f)%@",
                     label,
                     metrics.maxRMS,
                     minMaxRMS,
                     metrics.nonZeroRatio,
                     metrics.nonZeroCount,
                     metrics.sampleCount,
-                    minNonZeroRatio
+                    minNonZeroRatio,
+                    rawPeakNote
                 )
             )
         }
@@ -1100,8 +1126,8 @@ public enum CaptureSelfCheckEvaluator {
             value: value,
             threshold: threshold,
             detail: String(
-                format: "%@ levels: maxRMS=%.4f, nonZeroRatio=%.2f (%d/%d)",
-                label, metrics.maxRMS, metrics.nonZeroRatio, metrics.nonZeroCount, metrics.sampleCount
+                format: "%@ levels: maxRMS=%.4f, nonZeroRatio=%.2f (%d/%d)%@",
+                label, metrics.maxRMS, metrics.nonZeroRatio, metrics.nonZeroCount, metrics.sampleCount, rawPeakNote
             )
         )
     }

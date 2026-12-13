@@ -215,3 +215,11 @@
        - **该值本身（非差值）分布**（`callbackWallClock − PTS`，字段 `delayP50Ms / delayP95Ms / delayMaxMs / delayMinMs` 及 `delayMs`）：直接刻画「回调晚于首帧 PTS 多久」（包含单包帧时长缓冲 + CoreAudio/ScreenCaptureKit IPC 与队列调度延迟），对应第 4 节「`mic` 最大约 `44–48 ms`、`remote` 最大约 `116–149 ms`」的量级来源。
      - `timing.mic.outputJitter` / `timing.remote.outputJitter`：统计重采样与格式统一后公开流 `TimedBuffer.hostTime` 的 `|相邻 hostTime 差 − 帧时长|`，验证交付给下游 ASR 与存储的时间轴连续稳定。
   3. **单元测试验证**：`SelfCheckTests.testCallbackPTSJitterZeroWhileCallbackSchedulingDelayDetects48MsWallClockJitter` 合成「PTS 严格按 512 帧 / 48 kHz 均匀步进、但 `callbackWallClock` 带 `48 ms` 调度抖动」的样本序列，验证 `timing.mic.callbackPTSJitter` 的 `p50 / p95 / max` 均为 `0.00 ms`，而 `timing.mic.callbackSchedulingDelay` 的 `maxMs` 与 `delayMaxMs` 均准确测出 `48.00 ms`。
+
+### 4. VPIO（VoiceProcessingIO）防回声与 Ducking 实验结论（R-A7 / KI-13）
+
+- **架构与时间轴**：`MicSource.vpio` 下 `SCStreamConfiguration.captureMicrophone = false`，由 `VPIOMicCapture` 通过 `AVAudioEngine` + `setVoiceProcessingEnabled(true)` 采集麦克风，并以静音 `AVAudioSourceNode` → `mainMixerNode(outputVolume = 0)` → `outputNode` 驱动 VPIO 输出端渲染；多声道输入通过 `AVAudioConverter.channelMap = [0]` 取第 0 声道重采样为 16 kHz 单声道 Float32，使用 `AVAudioTime.hostTime`（与 `SCStream` 同属 mach absolute time 时基）。若 VPIO 启动失败则自动回退到 `.scstream` 并发出 `CaptureEvent.error(.deviceUnavailable("VPIO mic capture failed, falling back to scstream: …"))`。
+- **Ducking 实测结论（KI-13）**：
+  - macOS 上 `AVAudioVoiceProcessingOtherAudioDuckingConfiguration.Level` / `AUVoiceIOOtherAudioDuckingLevel` 仅提供 `Default / Min / Mid / Max` 四档，无关闭（off）选项。
+  - 尝试通过底层 AudioUnit 调用已废弃的 `kAUVoiceIOProperty_DuckNonVoiceAudio`（property ID `2102`）设为 `0` 时，macOS 返回 `-10879`（`kAudioUnitErr_InvalidProperty`）。
+  - 即使配置 `enableAdvancedDucking = false` 与 `duckingLevel = .min`（默认值），启用 VPIO 仍会将其他应用播放音量压低约 **8–10 dB**，无法关闭；因此 App 默认仍使用 `.scstream`，仅在用户显式开启扬声器防回声时启用 VPIO。

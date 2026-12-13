@@ -88,10 +88,13 @@ final class ScreenCaptureKitCaptureTests: XCTestCase {
 
     // MARK: 有界缓冲与溢出丢弃测试（0-2 修订）
 
-    private func makeTestSampleBuffer(pts: CMTime) throws -> CMSampleBuffer {
+    private func makeTestSampleBuffer(pts: CMTime, sampleValue: Float = 0) throws -> CMSampleBuffer {
         let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
         let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320)!
         pcm.frameLength = 320
+        if sampleValue != 0, let ch = pcm.floatChannelData?[0] {
+            ch[0] = sampleValue
+        }
         var sb: CMSampleBuffer?
         let status = CMAudioSampleBufferCreateWithPacketDescriptions(
             allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false,
@@ -240,6 +243,134 @@ final class ScreenCaptureKitCaptureTests: XCTestCase {
         var remoteCount = 0
         for await _ in capture.remoteAudio { remoteCount += 1 }
         XCTAssertGreaterThanOrEqual(remoteCount, 2)
+    }
+
+    // MARK: - R-A7: Configuration, VPIO, Fallback & RawPeakLevels
+
+    private final class MockVPIOMicCapture: VPIOMicCapturing, @unchecked Sendable {
+        let micAudio: AsyncStream<TimedBuffer>
+        private let micContinuation: AsyncStream<TimedBuffer>.Continuation
+        var nativeFormat: String? = "48000 Hz / 2 ch / Float32"
+        var rawPeak: Float
+        var channelPeaks: [Float]
+        var callbackTimingSamples: [BufferTimingSample] = []
+        var shouldThrowOnStart: Bool
+        var stopCalled = false
+
+        init(rawPeak: Float = 0.25, channelPeaks: [Float] = [0.25, 0.05], shouldThrowOnStart: Bool = false) {
+            self.rawPeak = rawPeak
+            self.channelPeaks = channelPeaks
+            self.shouldThrowOnStart = shouldThrowOnStart
+            var cont: AsyncStream<TimedBuffer>.Continuation!
+            self.micAudio = AsyncStream(bufferingPolicy: .bufferingNewest(16)) { cont = $0 }
+            self.micContinuation = cont
+        }
+
+        func setRawTimingHandler(_ handler: (@Sendable (BufferTimingSample) -> Void)?) {}
+
+        func start() throws {
+            if shouldThrowOnStart {
+                throw ScribeError.deviceUnavailable("mock VPIO failure")
+            }
+            let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+            if let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160) {
+                buf.frameLength = 160
+                if let ch = buf.floatChannelData?[0] {
+                    ch[0] = rawPeak
+                }
+                micContinuation.yield(TimedBuffer(buffer: buf, hostTime: 1_000_000))
+            }
+        }
+
+        func stop() async {
+            stopCalled = true
+            micContinuation.finish()
+        }
+    }
+
+    func testConfigurationDefaults() {
+        let config = ScreenCaptureKitCapture.Configuration()
+        XCTAssertTrue(config.excludesCurrentProcessAudio)
+        XCTAssertTrue(config.captureMicrophone)
+        XCTAssertEqual(config.micSource, .scstream)
+        XCTAssertFalse(config.vpioDucking.enableAdvancedDucking)
+        XCTAssertEqual(config.vpioDucking.duckingLevel, .min)
+        XCTAssertEqual(config.vpioDucking.applyTiming, .beforePrepare)
+    }
+
+    func testVPIOMicSourceProducesMicAudioAndCachesChannelPeaksAfterStop() async throws {
+        let mockVPIO = MockVPIOMicCapture(rawPeak: 0.35, channelPeaks: [0.35, 0.0, 0.12])
+        let config = ScreenCaptureKitCapture.Configuration(
+            excludesCurrentProcessAudio: true,
+            captureMicrophone: true,
+            micSource: .vpio
+        )
+        let capture = ScreenCaptureKitCapture(
+            configuration: config,
+            permissions: FakePermissions(screen: .granted, mic: .granted),
+            streamFactory: { _, _ in MockSCStream() },
+            vpioFactory: { _ in mockVPIO }
+        )
+
+        try await capture.start(filter: .allSystemAudio)
+        XCTAssertEqual(capture.activeMicSource, .vpio)
+        XCTAssertEqual(capture.vpioChannelPeaks, [0.35, 0.0, 0.12])
+
+        try? await Task.sleep(for: .milliseconds(40))
+        await capture.stop()
+
+        XCTAssertTrue(mockVPIO.stopCalled)
+        XCTAssertEqual(capture.vpioChannelPeaks, [0.35, 0.0, 0.12], "stop() 后仍应可读缓存的 vpioChannelPeaks")
+        XCTAssertEqual(capture.rawPeakLevels.mic, 0.35, accuracy: 0.001)
+
+        var micCount = 0
+        for await _ in capture.micAudio { micCount += 1 }
+        XCTAssertEqual(micCount, 1)
+    }
+
+    func testVPIOStartFailureFallsBackToSCStreamAndEmitsEvent() async throws {
+        let failingVPIO = MockVPIOMicCapture(shouldThrowOnStart: true)
+        let config = ScreenCaptureKitCapture.Configuration(micSource: .vpio)
+        let capture = ScreenCaptureKitCapture(
+            configuration: config,
+            permissions: FakePermissions(screen: .granted, mic: .granted),
+            streamFactory: { _, _ in MockSCStream() },
+            vpioFactory: { _ in failingVPIO }
+        )
+
+        try await capture.start(filter: .allSystemAudio)
+        XCTAssertEqual(capture.activeMicSource, .scstream)
+        await capture.stop()
+
+        var received: [CaptureEvent] = []
+        for await event in capture.events {
+            received.append(event)
+        }
+        let hasFallbackEvent = received.contains { event in
+            if case .error(.deviceUnavailable(let msg)) = event {
+                return msg.hasPrefix("VPIO mic capture failed, falling back to scstream: ")
+            }
+            return false
+        }
+        XCTAssertTrue(hasFallbackEvent, "VPIO 启动失败应回退 scstream 并发出对应 deviceUnavailable 事件")
+    }
+
+    func testRawPeakLevelsRecordsPreResamplingPeak() async throws {
+        let capture = ScreenCaptureKitCapture(
+            permissions: FakePermissions(screen: .granted, mic: .granted),
+            streamFactory: { _, _ in MockSCStream() }
+        )
+        try await capture.start(filter: .allSystemAudio)
+
+        let sb = try makeTestSampleBuffer(pts: CMClockMakeHostTimeFromSystemUnits(1_000_000), sampleValue: 0.42)
+        capture.feedRawSample(sb, of: .audio)
+        capture.feedRawSample(sb, of: .microphone)
+
+        try? await Task.sleep(for: .milliseconds(50))
+        await capture.stop()
+
+        XCTAssertEqual(capture.rawPeakLevels.remote, 0.42, accuracy: 0.01)
+        XCTAssertEqual(capture.rawPeakLevels.mic, 0.42, accuracy: 0.01)
     }
 }
 

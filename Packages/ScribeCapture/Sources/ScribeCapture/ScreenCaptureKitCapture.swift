@@ -1,8 +1,30 @@
+import Accelerate
 import AVFoundation
 import CoreMedia
 import ScreenCaptureKit
 import os
 import ScribeCore
+
+/// 麦克风采集源。
+public enum MicSource: String, Sendable, Equatable, CaseIterable {
+    /// 通过 `SCStream` 自带的 `.microphone` 通道采集（默认）。
+    case scstream
+    /// 通过 `AVAudioEngine` + `VoiceProcessingIO`（VPIO）采集，提供系统级 AEC。
+    case vpio
+}
+
+/// 原始 `CMSampleBuffer`（或 VPIO 原始 tap）重采样前的峰值电平（0...1）。
+public struct RawPeakLevels: Sendable, Equatable {
+    /// 系统声音原始回调峰值。
+    public var remote: Float
+    /// 麦克风原始回调峰值。
+    public var mic: Float
+
+    public init(remote: Float = 0, mic: Float = 0) {
+        self.remote = remote
+        self.mic = mic
+    }
+}
 
 /// `SCStream` 实例控制协议（包内内部协议，用于解耦与测试）。
 protocol SCStreamControlling: AnyObject, Sendable {
@@ -51,8 +73,16 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         /// 采用 `.bufferingNewest` 策略，下游消费不及时发生溢出时丢弃最旧数据以保证内存有界。
         public var micAudioBufferLimit: Int
         /// 事件流（events）缓冲区上限，默认 64 个事件。
-        /// 采用 `.bufferingNewest` 策略，下游消费不及时发生溢出时丢弃最旧事件。
+        /// 采用 `.bufferingNewest` 策略，下游消费不及时时丢弃最旧事件。
         public var eventsBufferLimit: Int
+        /// 是否排除当前进程自身的音频，默认 `true`（`CaptureDemo` 可设为 `false`）。
+        public var excludesCurrentProcessAudio: Bool
+        /// 是否采集麦克风，默认 `true`。
+        public var captureMicrophone: Bool
+        /// 麦克风采集源（`.scstream` 默认 / `.vpio`）。
+        public var micSource: MicSource
+        /// 当 `micSource == .vpio` 时的 VPIO ducking 与 AudioUnit 参数配置。
+        public var vpioDucking: VPIODuckingConfiguration
 
         /// 创建采集配置。
         public init(sampleRate: Double = 16_000,
@@ -63,7 +93,11 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
                     permissionCheckInterval: Duration = .seconds(2),
                     remoteAudioBufferLimit: Int = 1500,
                     micAudioBufferLimit: Int = 3000,
-                    eventsBufferLimit: Int = 64) {
+                    eventsBufferLimit: Int = 64,
+                    excludesCurrentProcessAudio: Bool = true,
+                    captureMicrophone: Bool = true,
+                    micSource: MicSource = .scstream,
+                    vpioDucking: VPIODuckingConfiguration = VPIODuckingConfiguration()) {
             self.sampleRate = sampleRate
             self.channelCount = channelCount
             self.microphoneDeviceID = microphoneDeviceID
@@ -73,6 +107,10 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             self.remoteAudioBufferLimit = remoteAudioBufferLimit
             self.micAudioBufferLimit = micAudioBufferLimit
             self.eventsBufferLimit = eventsBufferLimit
+            self.excludesCurrentProcessAudio = excludesCurrentProcessAudio
+            self.captureMicrophone = captureMicrophone
+            self.micSource = micSource
+            self.vpioDucking = vpioDucking
         }
     }
 
@@ -126,6 +164,9 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     private struct State {
         var phase: Phase = .idle
         var stream: SCStreamControlling?
+        var vpio: VPIOMicCapturing?
+        var activeMicSource: MicSource = .scstream
+        var cachedVPIOChannelPeaks: [Float] = []
         var currentFilter: CaptureFilter?
         var matchedBundleIDs: [String] = []
         var pumpTasks: [Task<Void, Never>] = []
@@ -156,6 +197,7 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     public typealias RawSampleTimingHandler = @Sendable (_ isMic: Bool, _ sample: BufferTimingSample) -> Void
 
     typealias StreamFactory = @Sendable (CaptureFilter, ScreenCaptureKitCapture) async throws -> SCStreamControlling
+    typealias VPIOMicFactory = @Sendable (VPIODuckingConfiguration) -> VPIOMicCapturing
 
     private let configuration: Configuration
     private let permissions: CapturePermissionChecking
@@ -164,9 +206,11 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     private let appLifecycleMonitor: AppLifecycleMonitoring
     private let debouncer: Debouncer
     private let streamFactory: StreamFactory
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let vpioFactory: VPIOMicFactory
+    private let state: OSAllocatedUnfairLock<State>
     private let paused = OSAllocatedUnfairLock(initialState: false)
     private let nativeFormatsLock = OSAllocatedUnfairLock(initialState: NativeFormats())
+    private let rawPeakLevelsLock = OSAllocatedUnfairLock(initialState: RawPeakLevels())
     private struct RawSampleTimingHandlerBox: Sendable {
         var handler: RawSampleTimingHandler?
     }
@@ -194,6 +238,23 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     /// 最近一次观察到的两路原生格式（转换前）。
     public var nativeFormats: NativeFormats { nativeFormatsLock.withLock { $0 } }
 
+    /// 实际生效的麦克风采集源（若 `.vpio` 启动失败回退则为 `.scstream`）。
+    public var activeMicSource: MicSource { state.withLock { $0.activeMicSource } }
+
+    /// VPIO 各声道原始峰值（`stop()` 与 pump 结束时缓存最终峰值，`stop()` 后仍可读）。
+    public var vpioChannelPeaks: [Float] {
+        state.withLock { s in
+            if let vpio = s.vpio {
+                let live = vpio.channelPeaks
+                return live.isEmpty ? s.cachedVPIOChannelPeaks : live
+            }
+            return s.cachedVPIOChannelPeaks
+        }
+    }
+
+    /// 处理 Task 中记录的两路原始回调峰值（重采样前）。
+    public var rawPeakLevels: RawPeakLevels { rawPeakLevelsLock.withLock { $0 } }
+
     /// 设置仅在自检时启用的原始 `CMSampleBuffer` 时间戳与回调墙钟时刻只读诊断回调。
     ///
     /// - Parameter handler: 诊断回调；传 `nil` 关闭诊断。
@@ -207,6 +268,15 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             return old
         }
         _ = previous
+        if let vpio = state.withLock({ $0.vpio }) {
+            if let handler {
+                vpio.setRawTimingHandler { sample in
+                    handler(true, sample)
+                }
+            } else {
+                vpio.setRawTimingHandler(nil)
+            }
+        }
     }
 
     /// 内置常见会议软件预设（任务 A-4）。
@@ -250,7 +320,8 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
          deviceMonitor: AudioDeviceMonitoring = CoreAudioDeviceMonitor(),
          applicationProvider: ShareableApplicationProviding = SystemShareableApplicationProvider(),
          appLifecycleMonitor: AppLifecycleMonitoring = WorkspaceAppLifecycleMonitor(),
-         streamFactory: @escaping StreamFactory) {
+         streamFactory: @escaping StreamFactory,
+         vpioFactory: @escaping VPIOMicFactory = { VPIOMicCapture(duckingConfiguration: $0) }) {
         self.configuration = configuration
         self.permissions = permissions
         self.deviceMonitor = deviceMonitor
@@ -258,6 +329,10 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         self.appLifecycleMonitor = appLifecycleMonitor
         self.debouncer = Debouncer(interval: configuration.deviceChangeDebounceInterval)
         self.streamFactory = streamFactory
+        self.vpioFactory = vpioFactory
+        var initialState = State()
+        initialState.activeMicSource = configuration.micSource
+        self.state = OSAllocatedUnfairLock(initialState: initialState)
         (remoteAudio, remoteContinuation) = AsyncStream.makeStream(
             of: TimedBuffer.self,
             bufferingPolicy: .bufferingNewest(configuration.remoteAudioBufferLimit))
@@ -302,14 +377,62 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             throw ScribeError.permissionDenied(.microphone)
         }
 
-        // 2. 解析目标应用过滤（任务 A-4）并创建流
+        // 2. 解析目标应用过滤（任务 A-4）并启动 VPIO（若配置）与流
         let matchedBundleIDs = try await resolveMatchedBundleIDs(for: filter)
-        let stream = try await streamFactory(filter, self)
-        try await stream.startCapture()
+
+        var effectiveMicSource: MicSource = configuration.captureMicrophone ? configuration.micSource : .scstream
+        var startedVPIO: VPIOMicCapturing?
+        if configuration.captureMicrophone && configuration.micSource == .vpio {
+            let vpio = vpioFactory(configuration.vpioDucking)
+            if let rawHandler = rawSampleTimingHandlerLock.withLock({ $0.handler }) {
+                vpio.setRawTimingHandler { sample in
+                    rawHandler(true, sample)
+                }
+            }
+            do {
+                try vpio.start()
+                startedVPIO = vpio
+                if let vpioFormat = vpio.nativeFormat {
+                    nativeFormatsLock.withLock { $0.mic = vpioFormat }
+                }
+            } catch {
+                logger.error("VPIO mic capture failed, falling back to scstream: \(error.localizedDescription, privacy: .public)")
+                effectiveMicSource = .scstream
+                emitEvent(.error(.deviceUnavailable("VPIO mic capture failed, falling back to scstream: \(error.localizedDescription)")))
+            }
+        }
+
+        let resolvedMicSource = effectiveMicSource
+        let resolvedVPIO = startedVPIO
+        state.withLock {
+            $0.activeMicSource = resolvedMicSource
+            $0.vpio = resolvedVPIO
+        }
+
+        let stream: SCStreamControlling
+        do {
+            stream = try await streamFactory(filter, self)
+            try await stream.startCapture()
+        } catch {
+            if let startedVPIO {
+                await startedVPIO.stop()
+                let finalPeaks = startedVPIO.channelPeaks
+                state.withLock {
+                    $0.cachedVPIOChannelPeaks = finalPeaks
+                    $0.vpio = nil
+                }
+            }
+            throw error
+        }
 
         // 3. 处理与电平 Task（启动前到达的 sample 已缓冲在原始流中）
         let remotePump = makePump(raw: rawRemote, output: remoteContinuation, source: .remote)
-        let micPump = makePump(raw: rawMic, output: micContinuation, source: .mic)
+        let micPump: Task<Void, Never>
+        if let startedVPIO {
+            micPump = makeVPIOPump(vpio: startedVPIO, output: micContinuation)
+        } else {
+            micPump = makePump(raw: rawMic, output: micContinuation, source: .mic)
+        }
         let levelTask = makeLevelTask()
 
         // 4. 监听设备热插拔（任务 A-1）
@@ -439,8 +562,8 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         debouncer.cancel()
         deviceMonitor.stopMonitoring()
         appLifecycleMonitor.stopMonitoring()
-        let (stream, pumps, levelTask, monitorTask, appMonitorTask, permissionTask, wasStopped) = state.withLock { s in
-            let result = (s.stream, s.pumpTasks, s.levelTask, s.monitorTask, s.appMonitorTask, s.permissionTask, s.phase == .stopped)
+        let (stream, vpio, pumps, levelTask, monitorTask, appMonitorTask, permissionTask, wasStopped) = state.withLock { s in
+            let result = (s.stream, s.vpio, s.pumpTasks, s.levelTask, s.monitorTask, s.appMonitorTask, s.permissionTask, s.phase == .stopped)
             s.phase = .stopped
             s.stream = nil
             s.matchedBundleIDs = []
@@ -459,6 +582,10 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         appMonitorTask?.cancel()
         permissionTask?.cancel()
 
+        if let vpio {
+            await vpio.stop()
+        }
+
         if let stream {
             do { try await stream.stopCapture() } catch {
                 logger.info("stopCapture error: \(error.localizedDescription, privacy: .public)")
@@ -468,6 +595,16 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         rawRemoteContinuation.finish()
         rawMicContinuation.finish()
         for pump in pumps { await pump.value }
+
+        if let vpio {
+            let finalPeaks = vpio.channelPeaks
+            let finalRawPeak = vpio.rawPeak
+            state.withLock {
+                $0.cachedVPIOChannelPeaks = finalPeaks
+                $0.vpio = nil
+            }
+            rawPeakLevelsLock.withLock { $0.mic = max($0.mic, finalRawPeak) }
+        }
         // 从未启动时没有处理 Task，需要在这里结束公开流（finish 可重复调用）。
         remoteContinuation.finish()
         micContinuation.finish()
@@ -613,6 +750,7 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
                 }
             }
 
+            let shouldCaptureMicInSCStream = configuration.captureMicrophone && capture.activeMicSource == .scstream
             let config = SCStreamConfiguration()
             config.width = 2
             config.height = 2
@@ -622,9 +760,9 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             config.capturesAudio = capturesAudio
             config.sampleRate = Int(configuration.sampleRate)
             config.channelCount = configuration.channelCount
-            config.excludesCurrentProcessAudio = true
-            config.captureMicrophone = true
-            if let deviceID = configuration.microphoneDeviceID {
+            config.excludesCurrentProcessAudio = configuration.excludesCurrentProcessAudio
+            config.captureMicrophone = shouldCaptureMicInSCStream
+            if shouldCaptureMicInSCStream, let deviceID = configuration.microphoneDeviceID {
                 config.microphoneCaptureDeviceID = deviceID
             }
 
@@ -633,7 +771,9 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             if capturesAudio {
                 try stream.addStreamOutput(capture, type: .audio, sampleHandlerQueue: capture.audioQueue)
             }
-            try stream.addStreamOutput(capture, type: .microphone, sampleHandlerQueue: capture.micQueue)
+            if shouldCaptureMicInSCStream {
+                try stream.addStreamOutput(capture, type: .microphone, sampleHandlerQueue: capture.micQueue)
+            }
             return stream
         }
     }
@@ -647,6 +787,7 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         let paused = paused
         let logger = logger
         let nativeFormatsLock = nativeFormatsLock
+        let rawPeakLevelsLock = rawPeakLevelsLock
         let normalizerResetFlags = normalizerResetFlags
         let sampleRate = configuration.sampleRate
         let channels = AVAudioChannelCount(configuration.channelCount)
@@ -692,6 +833,13 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
                 do {
                     let hostTime = SampleBufferConversion.hostTime(of: sample.sampleBuffer)
                     let pcm = try SampleBufferConversion.pcmBuffer(from: sample.sampleBuffer)
+                    let rawPeak = Self.peakAmplitude(of: pcm)
+                    rawPeakLevelsLock.withLock { levels in
+                        switch source {
+                        case .remote: levels.remote = max(levels.remote, rawPeak)
+                        case .mic: levels.mic = max(levels.mic, rawPeak)
+                        }
+                    }
                     if lastFormat.map({ !AudioFormatNormalizer.isSameLayout($0, pcm.format) }) ?? true {
                         lastFormat = pcm.format
                         let text = Self.describe(pcm.format)
@@ -720,6 +868,105 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             }
             output.finish()
         }
+    }
+
+    private func makeVPIOPump(vpio: VPIOMicCapturing,
+                              output: AsyncStream<TimedBuffer>.Continuation) -> Task<Void, Never> {
+        let meter = meter
+        let paused = paused
+        let logger = logger
+        let state = state
+        let nativeFormatsLock = nativeFormatsLock
+        let rawPeakLevelsLock = rawPeakLevelsLock
+        return Task.detached(priority: .userInitiated) {
+            var droppedCount = 0
+
+            for await timedBuffer in vpio.micAudio {
+                if paused.withLock({ $0 }) { continue }
+                meter.add(timedBuffer.buffer, source: .mic)
+                rawPeakLevelsLock.withLock { $0.mic = max($0.mic, vpio.rawPeak) }
+                if case .dropped = output.yield(timedBuffer) {
+                    droppedCount += 1
+                    if droppedCount == 1 || droppedCount % 100 == 0 {
+                        logger.warning("micAudio(vpio) buffer dropped by consumer (count: \(droppedCount, privacy: .public))")
+                    }
+                }
+            }
+
+            let finalPeaks = vpio.channelPeaks
+            let finalRawPeak = vpio.rawPeak
+            state.withLock { $0.cachedVPIOChannelPeaks = finalPeaks }
+            rawPeakLevelsLock.withLock { $0.mic = max($0.mic, finalRawPeak) }
+            if let vpioFormat = vpio.nativeFormat {
+                nativeFormatsLock.withLock { $0.mic = vpioFormat }
+            }
+            output.finish()
+        }
+    }
+
+    private static func peakAmplitude(of buffer: AVAudioPCMBuffer) -> Float {
+        let frames = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        guard frames > 0, channels > 0 else { return 0 }
+
+        var maxPeak: Float = 0
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            if !buffer.format.isInterleaved, let channelData = buffer.floatChannelData {
+                for ch in 0..<channels {
+                    var p: Float = 0
+                    vDSP_maxmgv(channelData[ch], 1, &p, vDSP_Length(frames))
+                    maxPeak = max(maxPeak, p)
+                }
+            } else {
+                let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
+                if let ptr = abl.first?.mData {
+                    let floatPtr = ptr.assumingMemoryBound(to: Float.self)
+                    vDSP_maxmgv(floatPtr, 1, &maxPeak, vDSP_Length(frames * channels))
+                }
+            }
+        case .pcmFormatInt16:
+            let scale = 1.0 / Float(Int16.max)
+            if !buffer.format.isInterleaved, let channelData = buffer.int16ChannelData {
+                for ch in 0..<channels {
+                    for i in 0..<frames {
+                        let v = abs(Float(channelData[ch][i])) * scale
+                        if v > maxPeak { maxPeak = v }
+                    }
+                }
+            } else {
+                let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
+                if let ptr = abl.first?.mData {
+                    let intPtr = ptr.assumingMemoryBound(to: Int16.self)
+                    for i in 0..<(frames * channels) {
+                        let v = abs(Float(intPtr[i])) * scale
+                        if v > maxPeak { maxPeak = v }
+                    }
+                }
+            }
+        case .pcmFormatInt32:
+            let scale = 1.0 / Float(Int32.max)
+            if !buffer.format.isInterleaved, let channelData = buffer.int32ChannelData {
+                for ch in 0..<channels {
+                    for i in 0..<frames {
+                        let v = abs(Float(channelData[ch][i])) * scale
+                        if v > maxPeak { maxPeak = v }
+                    }
+                }
+            } else {
+                let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
+                if let ptr = abl.first?.mData {
+                    let intPtr = ptr.assumingMemoryBound(to: Int32.self)
+                    for i in 0..<(frames * channels) {
+                        let v = abs(Float(intPtr[i])) * scale
+                        if v > maxPeak { maxPeak = v }
+                    }
+                }
+            }
+        default:
+            break
+        }
+        return min(max(maxPeak, 0), 1)
     }
 
     private func makeLevelTask() -> Task<Void, Never> {
