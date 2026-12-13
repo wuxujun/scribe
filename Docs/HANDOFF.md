@@ -116,10 +116,11 @@
 - 进度:
 | 批次 | 内容 | 状态 |
 |---|---|---|
-| R-C | C-4 → C-5 → C-6 | 待派发 |
-| R-B | B-12 → B-13 | 待派发(可与 R-C 并行) |
+| R-C | C-4 → C-5 → C-6 | ✅ 2026-12-13 已提交并推送(ScribeSession 53 测试) |
+| R-B | B-12 → B-13 | ✅ 2026-12-13 已提交并推送(ScribeASR 164 测试;realtime CER 不变) |
 | R-A | A-7 合集 | 待派发(可并行) |
 | R-D | deleteSegment → D-7 | 待派发(可并行) |
 | R-F | F-10 → F-11 → F-12 → F-13 → F-14 → F-15 → D-7b → F-16 复核 | 依赖 R-C / R-A / R-D |
 | R-G | G-6 | 依赖 R-F(F-14) |
 | 回归 | selfcheck.sh --speaker-test --speaker-aec | 全部完成后 |
+- 2026-12-13 推送事故:手动打包目录 Release/dist/dd(非 DerivedData 名)未被忽略,被 git add -A 提交,含 226 MB 包文件被 GitHub 拒绝。已 reset --soft origin/main 重排提交,.gitignore 增加 Release/dist/ 与 Release/internal/,推送成功(HEAD = origin/main)。规则:打包 / 构建输出目录必须位于已忽略路径;提交前 `git status` 核对无产物。
