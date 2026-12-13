@@ -2242,3 +2242,59 @@ AudioArchiveWriter 录制期写 me.caf / remote.caf(LPCM 16-bit mono);finish 在
 
 ## R-G6 · Agent-G · selfcheck.sh 外放对照(原 G-6)
 第 8 步加 --save-audio;--speaker-aec 跑 8b(--mic-source vpio,同素材,间隔 ensure_scribe_stopped);summary 并列 scstream / vpio(me_dbfs、remote_dbfs、quiet_me、ncc_peak、quiet_me 差值,注明 KI-13);--include-transcript 时取 transcript.me 截断 ≤ 80 字。
+
+
+---
+
+## R-F-tests · Agent-F · 补回 App 回归测试(134 → ≥ 157)
+
+```
+你是 Scribe 项目 Agent-F。只改 App/Tests/(必要时为可测性在 App/Sources 增加 internal 注入点,不改行为)。先读本文件「重做批次 R」通用规则。
+
+背景:R-F 已恢复全部功能代码(8 个提交),但 App 测试 134 个,丢失前 157 个。以下为丢失前各任务验收要求的回归场景,逐条补回;已被现有用例覆盖的,在回复对照表中写明「已覆盖于 <文件>:<测试名>」。
+
+F-10 撤回同步删库
+- record 后 .remove → 库中不存在
+- remove 早于 record 的 save 完成 → 最终不存在
+- remove 命中 SessionRecorder 未冲刷缓冲(batchSize > 1)→ end() 后不存在
+- volatile 撤回 / 未知 id → deleteSegmentAsync 调用 0 次
+- 删除抛错不影响后续片段落盘
+F-11 界面语言
+- appLanguage 默认 .system;写入 zh-Hans / en / system 时隔离 UserDefaults 的 AppleLanguages 正确(system 为移除)
+- Localizable.xcstrings 每个 key 同时含 zh-Hans 与 en(缺失即 fail)
+- ASRFactoryDecision.Reason 6 个 case 英文无 CJK;热词提示、AI 进度、包内错误英文无 CJK
+- SupportedLanguage.allSupported(in: enBundle) 无 CJK,zh-CN 为 "Chinese, Simplified (zh-CN)"
+- meetingPresets 英文 localizedName / localizedVerificationNote 无 CJK;已知预设 isVerificationPending=false,未映射预设为 true
+F-12 取消与去重
+- 取消不产生 meTrackErrorMessage / remoteTrackErrorMessage / errorMessage
+- 用户停止时单路以普通错误结束也不提示
+- 真实错误同一会话只提示一次(单路 + 运行期同根因),新会话重新提示
+- isCancellation 覆盖 CancellationError、NSError 各取消码、.underlying 文本前缀;deduplicationKey 同根因相同、异根因不同
+F-13 空选 / 等待提示
+- isSelectedAppsScopeEmpty:allSystemAudio / selectedApps 空 / 勾选后
+- selectedApps 空列表开始录制 → 持续提示「未选择应用,仅录制麦克风」,deviceChanged 不清除
+- 已选未运行 → 等待提示含麦克风说明;allSystemAudio 无提示;deviceChanged 清除
+F-14 自检 micSource
+- --mic-source 解析:默认 / scstream / vpio / 大小写 / 非法值 / 缺值
+- --save-audio 时报告含 mic_remote_leakage(含 vpio_channel_peaks);未开时 skip
+- VPIO 回退事件:不弹 errorMessage / permissionAlertKind / 等待提示 / 单路错误;按前缀匹配,其他 deviceUnavailable 仍提示
+- audio.files:vpio 启停 0.70 s 时通过、偏离有效目标 > 0.50 s 失败;scstream 超 0.50 s 仍失败
+- TimingAudioCaptureService 记录 start / stop 时刻与耗时
+F-15 扬声器防回声
+- speakerEchoSuppression 默认 false、持久化、重载、损坏 JSON 回退 false
+- 戴耳机时快照为 false 但原值不变
+- resolveMicSource:开启 → .vpio,关闭 → .scstream,自检覆盖优先
+- 回退时 didFallbackFromVPIOInLastSession 为 true 且不提示
+D-7b 录音修复
+- 崩溃恢复时 recoverIfNeeded 只调用一次,不阻塞启动检测;恢复中 isSelectedSessionRecoveringAudio,完成后详情可播放
+- 修复失败仅记录,不影响会话恢复,详情 .unavailable
+- 正常结束只有 .caf → 打开详情触发一次修复并变为可播放;已有 m4a 不触发;hasPlayableAudio=false 保持不可用
+- finish 进行中打开详情 → 不调用修复、显示保存中,finish 后刷新可播放;finish 后仍只有 CAF → 再打开才触发
+- 失败后离开再进入详情可重试一次
+- 无「(已恢复)」标题后缀时按数据库字段 + recoveryResult 识别恢复会话
+- AppModel 在 writer.finish 前后正确增删 finishingAudioSessionIDs
+- recover.audio.playable:可播放且时长误差 ≤ 0.5 s 通过,超差或不可播放失败
+
+要求:每组场景至少一个独立测试方法;测试不得依赖真实 TCC / 网络 / 真实 UserDefaults(KI-8)。
+验收:xcodebuild Debug test 全部通过且测试数 ≥ 157。单独提交 `R-F-tests: ...`。回复:新增测试清单(文件:测试名 → 对应场景)与「已覆盖」对照表、最终测试数。
+```
