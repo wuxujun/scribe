@@ -392,6 +392,62 @@ final class AppModelTests: XCTestCase {
             model.sessionState == .idle
         }
     }
+
+    /// F-12: start 遇到 CancellationError（含 .underlying("CancellationError...")）时不提示 errorMessage。
+    func testStartCancellationDoesNotPresentError() async {
+        let capture = MockCaptureService(startError: ScribeError.underlying("CancellationError()"))
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
+
+        await model.start()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.sessionState, .idle)
+    }
+
+    /// F-12: 同一会话中相同根因的错误（如 runtime error 与 track error）去重，只提示一次；
+    /// 且暂停或用户停止期间的单路异常被忽略。
+    func testSessionErrorDeduplicationAndPausedTrackErrorIgnored() async throws {
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
+
+        await model.start()
+        try await waitForCondition { model.sessionState == .recording }
+
+        // 1. 先通过 errors 流或 capture 事件触发一次设备不可用错误，再由 meTrack 抛出同一根因错误应被去重
+        capture.push(.event(.error(.deviceUnavailable("Built-in Mic"))))
+        try await waitForCondition { model.errorMessage != nil }
+
+        me.fail(ScribeError.deviceUnavailable("Built-in Mic"))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(model.meTrackErrorMessage, "同会话内相同根因错误应去重，不再重复写入 trackErrorMessage")
+
+        // 2. 暂停后 remote 抛出不同错误也应被忽略
+        await model.pause()
+        try await waitForCondition { model.sessionState == .paused }
+        remote.fail(ScribeError.engineUnavailable(.whisper))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(model.remoteTrackErrorMessage, "暂停期间的单路异常应被忽略")
+
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+    }
 }
 
 private struct EmptyMicrophoneDeviceProvider: MicrophoneDeviceProviding {

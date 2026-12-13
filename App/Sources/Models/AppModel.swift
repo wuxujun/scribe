@@ -133,6 +133,8 @@ public final class AppModel {
     private var streamTasks: [Task<Void, Never>] = []
     private var durationTimerTask: Task<Void, Never>?
     private var isSessionRecordingEnded: Bool = false
+    private var isUserInitiatedStopOrPause: Bool = false
+    private var presentedErrorKeys: Set<String> = []
     private var persistenceTail: Task<Void, Never>?
     private let logger = Logger(subsystem: "com.scribe.app", category: "AppModel")
     /// 当前会话的合并片段消费任务;会话结束时等待它消费完再 end 落盘(KI-6)。
@@ -361,6 +363,8 @@ public final class AppModel {
         remoteTrackErrorMessage = nil
         errorMessage = nil
         waitingForTargetAppsNotice = nil
+        isUserInitiatedStopOrPause = false
+        presentedErrorKeys.removeAll()
         recentSegments.removeAll()
         mergedFinalSegmentsByID.removeAll()
         subtitleViewModel.clear()
@@ -408,13 +412,17 @@ public final class AppModel {
             manager = result.manager
             decision = result.decision
         } catch let scribeError as ScribeError {
-            logger.error("Failed to create session manager: \(scribeError.localizedDescription)")
-            handleScribeError(scribeError)
+            if !isCancellation(scribeError), shouldPresentError(scribeError) {
+                logger.error("Failed to create session manager: \(scribeError.localizedDescription)")
+                handleScribeError(scribeError)
+            }
             await cleanupManager(forFailedSessionId: sessionID)
             return
         } catch {
-            logger.error("Failed to create session manager with unknown error: \(error.localizedDescription)")
-            self.errorMessage = error.localizedDescription
+            if !isCancellation(error), shouldPresentError(error) {
+                logger.error("Failed to create session manager with unknown error: \(error.localizedDescription)")
+                self.errorMessage = AppErrorLocalization.message(for: error)
+            }
             await cleanupManager(forFailedSessionId: sessionID)
             return
         }
@@ -464,16 +472,21 @@ public final class AppModel {
                 )
             }
         } catch let scribeError as ScribeError {
-            logger.error("Failed to start session: \(scribeError.localizedDescription)")
-            handleScribeError(scribeError)
+            if !isCancellation(scribeError), shouldPresentError(scribeError) {
+                logger.error("Failed to start session: \(scribeError.localizedDescription)")
+                handleScribeError(scribeError)
+            }
             await cleanupManager(forFailedSessionId: sessionID)
         } catch {
             let nsErr = error as NSError
             if nsErr.domain.contains("ScribeError") && nsErr.code == 0 {
-                handleScribeError(.permissionDenied(.screenRecording))
-            } else {
+                let err = ScribeError.permissionDenied(.screenRecording)
+                if shouldPresentError(err) {
+                    handleScribeError(err)
+                }
+            } else if !isCancellation(error), shouldPresentError(error) {
                 logger.error("Failed to start session with unknown error: \(error.localizedDescription)")
-                self.errorMessage = error.localizedDescription
+                self.errorMessage = AppErrorLocalization.message(for: error)
             }
             await cleanupManager(forFailedSessionId: sessionID)
         }
@@ -482,25 +495,30 @@ public final class AppModel {
     /// 暂停录制。
     public func pause() async {
         guard sessionState == .recording else { return }
+        isUserInitiatedStopOrPause = true
         do {
             try await currentSessionManager?.pause()
         } catch {
+            guard !isCancellation(error), shouldPresentError(error) else { return }
             logger.error("Failed to pause: \(error.localizedDescription)")
-            self.errorMessage = error.localizedDescription
+            self.errorMessage = AppErrorLocalization.message(for: error)
         }
     }
 
     /// 继续录制。
     public func resume() async {
         guard sessionState == .paused else { return }
+        isUserInitiatedStopOrPause = false
         do {
             try await currentSessionManager?.resume()
         } catch let scribeError as ScribeError {
+            guard !isCancellation(scribeError), shouldPresentError(scribeError) else { return }
             logger.error("Failed to resume: \(scribeError.localizedDescription)")
             handleScribeError(scribeError)
         } catch {
+            guard !isCancellation(error), shouldPresentError(error) else { return }
             logger.error("Failed to resume: \(error.localizedDescription)")
-            self.errorMessage = error.localizedDescription
+            self.errorMessage = AppErrorLocalization.message(for: error)
         }
     }
 
@@ -513,6 +531,7 @@ public final class AppModel {
     ///   紧随其后的 `waitForPendingPersistence()` 必然等待合并流排空、`writer.finish` 与 `recorder.end` 全部完成。
     public func stop() async {
         guard sessionState == .recording || sessionState == .paused else { return }
+        isUserInitiatedStopOrPause = true
         // KI-6:不能在这里先 end。停止时 SessionManager 会冲刷尾部 final 片段(C-1 / C-2),
         // 这些片段要在 end 之前交给 recorder;end 改由 .done 时在合并流消费完之后执行。
         guard let manager = currentSessionManager else {
@@ -529,8 +548,10 @@ public final class AppModel {
                 self.handleStateChange(.done)
             }
         } catch {
-            logger.error("Failed to stop session: \(error.localizedDescription)")
-            self.errorMessage = error.localizedDescription
+            if !isCancellation(error), shouldPresentError(error) {
+                logger.error("Failed to stop session: \(error.localizedDescription)")
+                self.errorMessage = AppErrorLocalization.message(for: error)
+            }
             // 停止失败时同样不会进入 .done:直接收尾,避免会话永远不结束
             endSessionRecording()
         }
@@ -707,8 +728,7 @@ public final class AppModel {
                 for try await _ in meStream {}
             } catch {
                 guard let self else { return }
-                self.meTrackErrorMessage = error.localizedDescription
-                self.logger.warning("Me track stopped: \(error.localizedDescription)")
+                self.handleTrackError(error, speaker: .me)
             }
         }
         streamTasks.append(meTrackTask)
@@ -720,8 +740,7 @@ public final class AppModel {
                 for try await _ in remoteStream {}
             } catch {
                 guard let self else { return }
-                self.remoteTrackErrorMessage = error.localizedDescription
-                self.logger.warning("Remote track stopped: \(error.localizedDescription)")
+                self.handleTrackError(error, speaker: .remote)
             }
         }
         streamTasks.append(remoteTrackTask)
@@ -941,7 +960,39 @@ public final class AppModel {
         )
     }
 
+    private func shouldPresentError(_ error: Error) -> Bool {
+        if isCancellation(error) {
+            return false
+        }
+        let key = AppErrorLocalization.deduplicationKey(for: error)
+        return presentedErrorKeys.insert(key).inserted
+    }
+
+    private func handleTrackError(_ error: Error, speaker: Speaker) {
+        if isCancellation(error) || isUserInitiatedStopOrPause {
+            return
+        }
+        switch sessionState {
+        case .finishing, .done, .idle, .paused:
+            return
+        case .preparing, .recording:
+            break
+        }
+        guard shouldPresentError(error) else { return }
+
+        let localized = AppErrorLocalization.message(for: error)
+        switch speaker {
+        case .me:
+            self.meTrackErrorMessage = localized
+            self.logger.warning("Me track stopped: \(error.localizedDescription, privacy: .public)")
+        case .remote:
+            self.remoteTrackErrorMessage = localized
+            self.logger.warning("Remote track stopped: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     private func handleRuntimeError(_ error: Error) {
+        guard shouldPresentError(error) else { return }
         if let scribeError = error as? ScribeError {
             handleScribeError(scribeError)
         } else {
