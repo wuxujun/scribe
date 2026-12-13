@@ -129,22 +129,47 @@ public struct SessionDetailView: View {
 
     @ViewBuilder
     private var audioPlayerBar: some View {
-        switch viewModel.audioAvailability {
-        case .none:
-            EmptyView()
-        case let .unavailable(reason):
+        if viewModel.isSelectedSessionFinishingAudio {
             HStack(spacing: 8) {
-                Image(systemName: "waveform.slash")
-                    .foregroundColor(.orange)
-                Text(reason)
+                ProgressView()
+                    .controlSize(.small)
+                Text(NSLocalizedString("正在保存录音…", comment: ""))
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Spacer()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(Color.orange.opacity(0.08))
-        case let .playable(hasMeTrack, hasRemoteTrack, warningMessage):
+            .background(Color.secondary.opacity(0.08))
+        } else if viewModel.isSelectedSessionRecoveringAudio {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(NSLocalizedString("正在修复录音…", comment: ""))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color.secondary.opacity(0.08))
+        } else {
+            switch viewModel.audioAvailability {
+            case .none:
+                EmptyView()
+            case let .unavailable(reason):
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.slash")
+                        .foregroundColor(.orange)
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+            case let .playable(hasMeTrack, hasRemoteTrack, warningMessage):
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 12) {
                     Button {
@@ -213,6 +238,7 @@ public struct SessionDetailView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+            }
         }
     }
 

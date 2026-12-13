@@ -29,6 +29,7 @@ public final class HistoryViewModel {
     private let searchDebounceDuration: Duration
     private let undoDeleteDuration: Duration
     private let audioPlayerController: SessionAudioPlayerController
+    private let audioRecoveryRunner: @Sendable (URL) async throws -> AudioArchiveRecoveryResult
     private let logger = Logger(subsystem: "com.scribe.app", category: "HistoryViewModel")
 
     // MARK: - 数据库与会话列表状态
@@ -54,6 +55,9 @@ public final class HistoryViewModel {
     public var selectedSessionID: UUID? {
         didSet {
             guard oldValue != selectedSessionID else { return }
+            if let oldID = oldValue {
+                failedAudioRecoverySessionIDs.remove(oldID)
+            }
             handleSelectionChanged()
         }
     }
@@ -124,6 +128,43 @@ public final class HistoryViewModel {
     /// 当前会话是否具有可播放的录音。
     public var isAudioPlayable: Bool {
         audioAvailability.isPlayable
+    }
+
+    /// 正在后台执行 `AudioArchiveWriter.finish` 保存录音的会话 ID 集合（D-7b 修订 2）。
+    public private(set) var finishingAudioSessionIDs: Set<UUID> = []
+
+    /// 正在后台执行 `.caf` 修复转码的会话 ID 集合（D-7b）。
+    public private(set) var recoveringAudioSessionIDs: Set<UUID> = []
+
+    /// 当前选中会话是否正在后台保存录音。
+    public var isSelectedSessionFinishingAudio: Bool {
+        selectedSessionID.map { finishingAudioSessionIDs.contains($0) } ?? false
+    }
+
+    /// 当前选中会话是否正在后台修复录音。
+    public var isSelectedSessionRecoveringAudio: Bool {
+        selectedSessionID.map { recoveringAudioSessionIDs.contains($0) } ?? false
+    }
+
+    /// 指定会话是否曾通过 `AudioArchiveRecovery` 从 `.caf` 恢复过音频（D-7b）。
+    public func didRecoverAudio(for sessionID: UUID) -> Bool {
+        recoveredAudioSessionIDs.contains(sessionID)
+    }
+
+    /// 由 `AppModel` 同步正在保存录音的会话 ID 集合（D-7b 修订 2）。
+    public func updateFinishingAudioSessionIDs(_ ids: Set<UUID>) {
+        let removedIDs = finishingAudioSessionIDs.subtracting(ids)
+        finishingAudioSessionIDs = ids
+        if let selectedID = selectedSessionID {
+            if ids.contains(selectedID) {
+                stopAudioPlaybackAndUnload()
+            } else if removedIDs.contains(selectedID) {
+                reloadAudioPlayerForSelectedSession()
+                if let session = selectedSession {
+                    scheduleAudioRecoveryIfNeeded(for: session)
+                }
+            }
+        }
     }
 
     /// 录音是否正在播放中。
@@ -247,6 +288,10 @@ public final class HistoryViewModel {
     private var aiTask: Task<Void, Never>?
     private var audioProgressTimerTask: Task<Void, Never>?
     private var pendingScrollSegmentIDAfterLoad: UUID?
+    private var audioRecoveryTasks: [UUID: Task<Void, Never>] = [:]
+    private var recoveredAudioSessionIDs: Set<UUID> = []
+    private var completedAudioRecoveryCheckSessionIDs: Set<UUID> = []
+    private var failedAudioRecoverySessionIDs: Set<UUID> = []
 
     // MARK: - 初始化
 
@@ -279,6 +324,9 @@ public final class HistoryViewModel {
         searchDebounceDuration: Duration = .milliseconds(300),
         undoDeleteDuration: Duration = .seconds(5),
         audioPlayerController: SessionAudioPlayerController? = nil,
+        audioRecoveryRunner: @escaping @Sendable (URL) async throws -> AudioArchiveRecoveryResult = {
+            try await AudioArchiveRecovery.recoverIfNeeded(sessionDirectory: $0)
+        },
         autoStartObserving: Bool = true
     ) {
         self.repository = repository
@@ -291,6 +339,7 @@ public final class HistoryViewModel {
         self.searchDebounceDuration = searchDebounceDuration
         self.undoDeleteDuration = undoDeleteDuration
         self.audioPlayerController = audioPlayerController ?? SessionAudioPlayerController()
+        self.audioRecoveryRunner = audioRecoveryRunner
 
         if repository == nil {
             self.databaseErrorMessage = databaseErrorMessage
@@ -484,9 +533,11 @@ public final class HistoryViewModel {
         guard let repository else { return }
         do {
             let updated = try await repository.recover(sessionId: id)
+            await scheduleAudioRecoveryIfNeeded(for: updated)?.value
+            let latest = (try? await repository.fetchSessionAsync(id: id)) ?? updated
             unfinishedSessions.removeAll { $0.id == id }
             if let index = allSessions.firstIndex(where: { $0.id == id }) {
-                allSessions[index] = updated
+                allSessions[index] = latest
             }
             if selectedSessionID == id {
                 reloadAudioPlayerForSelectedSession()
@@ -512,9 +563,11 @@ public final class HistoryViewModel {
         do {
             for item in targets {
                 let updated = try await repository.recover(sessionId: item.id)
+                await scheduleAudioRecoveryIfNeeded(for: updated)?.value
+                let latest = (try? await repository.fetchSessionAsync(id: item.id)) ?? updated
                 unfinishedSessions.removeAll { $0.id == item.id }
                 if let index = allSessions.firstIndex(where: { $0.id == item.id }) {
-                    allSessions[index] = updated
+                    allSessions[index] = latest
                 }
             }
             recoveryErrorMessage = nil
@@ -689,6 +742,9 @@ public final class HistoryViewModel {
         }
 
         reloadAudioPlayerForSelectedSession()
+        if let session = selectedSession {
+            scheduleAudioRecoveryIfNeeded(for: session)
+        }
 
         isLoadingSegments = true
         let targetAfterLoad = pendingScrollSegmentIDAfterLoad
@@ -859,11 +915,99 @@ public final class HistoryViewModel {
             return nil
         }()
 
-        audioPlayerController.load(session: session, expectedDuration: expectedDur)
+        if let session, (finishingAudioSessionIDs.contains(session.id) || recoveringAudioSessionIDs.contains(session.id)) {
+            stopAudioPlaybackAndUnload()
+            return
+        }
+
+        let didRecover = session.map { recoveredAudioSessionIDs.contains($0.id) } ?? false
+        audioPlayerController.load(
+            session: session,
+            expectedDuration: expectedDur,
+            didRecoverAudio: didRecover
+        )
         if wasPlaying && audioPlayerController.availability.isPlayable {
             _ = audioPlayerController.seek(to: previousTime, autoPlay: true)
         }
         syncStateFromAudioPlayer()
+    }
+
+    /// 幂等调度会话残留 `.caf` 录音修复（D-7b）：
+    /// - 保存中（`finishingAudioSessionIDs`）、正在修复、已完成或本次停留已失败的会话均跳过；
+    /// - 仅当磁盘存在 `me.caf` 或 `remote.caf` 时才进入修复状态并执行转码。
+    @discardableResult
+    public func scheduleAudioRecoveryIfNeeded(for session: SessionRecord) -> Task<Void, Never>? {
+        let sessionID = session.id
+        if let existingTask = audioRecoveryTasks[sessionID] {
+            return existingTask
+        }
+        guard !finishingAudioSessionIDs.contains(sessionID),
+              !completedAudioRecoveryCheckSessionIDs.contains(sessionID),
+              !failedAudioRecoverySessionIDs.contains(sessionID),
+              sessionID != activeSessionId else {
+            return nil
+        }
+
+        let baseDir = audioPlayerController.baseDirectoryURLProvider()
+        let sessionDir = AudioArchiveWriter.sessionDirectoryURL(for: sessionID, baseDirectoryURL: baseDir)
+        let fm = FileManager.default
+        let hasCAF = fm.fileExists(atPath: sessionDir.appendingPathComponent("me.caf", isDirectory: false).path)
+            || fm.fileExists(atPath: sessionDir.appendingPathComponent("remote.caf", isDirectory: false).path)
+        guard hasCAF else {
+            completedAudioRecoveryCheckSessionIDs.insert(sessionID)
+            return nil
+        }
+
+        recoveringAudioSessionIDs.insert(sessionID)
+        if selectedSessionID == sessionID {
+            stopAudioPlaybackAndUnload()
+        }
+
+        let runner = audioRecoveryRunner
+        let repo = repository
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.recoveringAudioSessionIDs.remove(sessionID)
+                    self.audioRecoveryTasks[sessionID] = nil
+                }
+            }
+            do {
+                let result = try await Task.detached(priority: .utility) {
+                    try await runner(sessionDir)
+                }.value
+                guard let self else { return }
+                if result.didRecoverAnyTrack {
+                    self.recoveredAudioSessionIDs.insert(sessionID)
+                }
+                if result.hasPlayableAudio,
+                   let repo,
+                   var current = (try? await repo.fetchSessionAsync(id: sessionID)),
+                   current.audioPath == nil {
+                    let relPath = AudioArchiveWriter.relativeAudioPath(for: sessionID)
+                    current.audioPath = relPath
+                    try? await repo.updateSessionAsync(current)
+                    if let idx = self.allSessions.firstIndex(where: { $0.id == sessionID }) {
+                        self.allSessions[idx].audioPath = relPath
+                    }
+                }
+                self.completedAudioRecoveryCheckSessionIDs.insert(sessionID)
+                if self.selectedSessionID == sessionID {
+                    self.reloadAudioPlayerForSelectedSession()
+                }
+            } catch {
+                guard let self else { return }
+                self.failedAudioRecoverySessionIDs.insert(sessionID)
+                self.logger.warning(
+                    "Audio archive recovery failed for session \(sessionID.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                if self.selectedSessionID == sessionID {
+                    self.reloadAudioPlayerForSelectedSession()
+                }
+            }
+        }
+        audioRecoveryTasks[sessionID] = task
+        return task
     }
 
     private func stopAudioPlaybackAndUnload() {

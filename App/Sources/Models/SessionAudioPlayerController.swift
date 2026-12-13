@@ -142,7 +142,7 @@ public enum SessionAudioAvailability: Equatable, Sendable {
 @MainActor
 public final class SessionAudioPlayerController {
     private let playerFactory: SingleTrackAudioPlayerFactory
-    private let baseDirectoryURLProvider: @Sendable () -> URL
+    public let baseDirectoryURLProvider: @Sendable () -> URL
     private let logger = Logger(subsystem: "com.scribe.app", category: "SessionAudioPlayerController")
 
     private var mePlayer: (any SingleTrackAudioPlaying)?
@@ -180,14 +180,22 @@ public final class SessionAudioPlayerController {
     /// - Parameters:
     ///   - session: 当前选中的会话记录（`nil` 时卸载并停止播放）。
     ///   - expectedDuration: 会话根据 `endedAt - startedAt` 或最后一条片段估算的预期时长（用于检测 D-5 恢复会话音频是否被截断）。
-    public func load(session: SessionRecord?, expectedDuration: TimeInterval? = nil) {
+    ///   - didRecoverAudio: 本次或此前是否通过 `AudioArchiveRecovery` 从残留 `.caf` 恢复过音频（D-7b）。
+    public func load(
+        session: SessionRecord?,
+        expectedDuration: TimeInterval? = nil,
+        didRecoverAudio: Bool = false
+    ) {
         stopAndUnload()
 
         guard let session else { return }
 
         let baseDir = baseDirectoryURLProvider()
         let fm = FileManager.default
-        let isRecoveredSession = session.title.hasSuffix("(已恢复)") || session.endedAt == nil
+        let isRecoveredSession = didRecoverAudio
+            || session.endedAt == nil
+            || (session.endedAt != nil && session.audioPath == nil)
+            || session.title.hasSuffix("(已恢复)")
 
         // 解析会话音频目录：优先使用 session.audioPath，若为 D-5 崩溃未执行 finish() 的会话则探测默认目录
         let sessionDir: URL

@@ -412,6 +412,9 @@ final class AppSelfCheckTests: XCTestCase {
             XCTAssertTrue(didTriggerCrash, "应当触发 crashHandler")
         }
 
+        // 等待第一阶段后台任务释放 SQLite 句柄
+        try await Task.sleep(nanoseconds: 200_000_000)
+
         // 第二阶段：全新上下文启动 `--self-check-recover --work-dir <workDir>`
         let context2 = try AppSelfCheckIsolatedContext(
             workDirectoryURL: workDir,

@@ -129,6 +129,9 @@ public final class AppModel {
     /// 历史记录与会话详情视图模型。
     public private(set) var historyViewModel: HistoryViewModel
 
+    /// 正在后台执行 `AudioArchiveWriter.finish` 转码保存的会话 ID 集合（D-7b 修订 2）。
+    public private(set) var finishingAudioSessionIDs: Set<UUID> = []
+
     /// 全局快捷键管理器（支持注入 Mock 后端进行单元测试）。
     public let shortcutManager: GlobalShortcutManager
 
@@ -693,6 +696,7 @@ public final class AppModel {
         self.historyViewModel.stopObserving()
         self.historyViewModel = newHistoryViewModel
         syncHistoryActiveSessionId()
+        newHistoryViewModel.updateFinishingAudioSessionIDs(finishingAudioSessionIDs)
     }
 
     // MARK: - 内部流订阅与调度
@@ -834,6 +838,11 @@ public final class AppModel {
         syncHistoryActiveSessionId()
         let endedAt = Date()
         let sessionSnapshot = self.currentSessionRecord
+        let finishingSessionID = writer.map { sessionSnapshot?.id ?? $0.sessionId }
+        if let finishingSessionID {
+            finishingAudioSessionIDs.insert(finishingSessionID)
+            historyViewModel.updateFinishingAudioSessionIDs(finishingAudioSessionIDs)
+        }
         let sessionIDStr = sessionSnapshot?.id.uuidString ?? "unknown"
         let inMemoryFinalCount = self.mergedFinalSegmentsByID.count
         let repo = self.audioRepository
@@ -852,12 +861,22 @@ public final class AppModel {
                 )
                 updatingRecord.endedAt = endedAt
                 audioPath = await writer.finish(updating: &updatingRecord, in: repo)
-                if let audioPath {
-                    let updatedID = updatingRecord.id
-                    await MainActor.run { [weak self] in
-                        guard let self, self.currentSessionRecord?.id == updatedID else { return }
+                let updatedID = updatingRecord.id
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if let finishingSessionID {
+                        self.finishingAudioSessionIDs.remove(finishingSessionID)
+                        self.historyViewModel.updateFinishingAudioSessionIDs(self.finishingAudioSessionIDs)
+                    }
+                    if let audioPath, self.currentSessionRecord?.id == updatedID {
                         self.currentSessionRecord?.audioPath = audioPath
                     }
+                }
+            } else if let finishingSessionID {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.finishingAudioSessionIDs.remove(finishingSessionID)
+                    self.historyViewModel.updateFinishingAudioSessionIDs(self.finishingAudioSessionIDs)
                 }
             }
             if let recorder {

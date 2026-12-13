@@ -942,7 +942,10 @@ final class HistoryViewModelTests: XCTestCase {
 
         XCTAssertTrue(vm.hasUnfinishedSessions)
         XCTAssertEqual(vm.visibleUnfinishedSessions.count, 2)
-        XCTAssertEqual(vm.unfinishedSessionsBannerTitle, "发现 2 个未正常结束的会话")
+        XCTAssertEqual(
+            vm.unfinishedSessionsBannerTitle,
+            String(format: NSLocalizedString("发现 %d 个未正常结束的会话", comment: ""), 2)
+        )
 
         // 逐个查看：选中首个未完成会话
         vm.inspectFirstUnfinishedSession()
@@ -953,7 +956,10 @@ final class HistoryViewModelTests: XCTestCase {
         await vm.recoverSession(id: u2.id)
         XCTAssertEqual(spy.recoverCalls, [u2.id])
         XCTAssertEqual(vm.visibleUnfinishedSessions.count, 1)
-        XCTAssertEqual(vm.unfinishedSessionsBannerTitle, "发现 1 个未正常结束的会话")
+        XCTAssertEqual(
+            vm.unfinishedSessionsBannerTitle,
+            String(format: NSLocalizedString("发现 %d 个未正常结束的会话", comment: ""), 1)
+        )
 
         // 恢复全部（剩余 u1）
         await vm.recoverAllUnfinishedSessions()
@@ -1176,6 +1182,86 @@ final class HistoryViewModelTests: XCTestCase {
         XCTAssertTrue(vm.isRecoverableUnfinishedSession(crashed))
         let activeInDB = try await db.repository.fetchSessionAsync(id: active.id)
         XCTAssertNotNil(activeInDB)
+    }
+
+    func testScheduleAudioRecoveryIdempotentSkipsFinishingAndRetriesAfterLeavingSession() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let tempBaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScribeD7bTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBaseDir) }
+
+        let sessionID = UUID()
+        let session = SessionRecord(
+            id: sessionID,
+            title: "崩溃录音会话",
+            startedAt: Date().addingTimeInterval(-30),
+            endedAt: Date(),
+            engine: .whisper,
+            audioPath: nil
+        )
+        try await db.repository.insertSessionAsync(session)
+
+        // 创建 me.caf 占位以触发修复逻辑
+        let sessionDir = AudioArchiveWriter.sessionDirectoryURL(for: sessionID, baseDirectoryURL: tempBaseDir)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: sessionDir.appendingPathComponent("me.caf").path, contents: Data([1, 2, 3]))
+
+        let counterLock = NSLock()
+        var runCount = 0
+        var shouldFail = true
+
+        let playerController = SessionAudioPlayerController(baseDirectoryURLProvider: { tempBaseDir })
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            audioPlayerController: playerController,
+            audioRecoveryRunner: { dir in
+                let failNow = counterLock.withLock { () -> Bool in
+                    runCount += 1
+                    return shouldFail
+                }
+                if failNow {
+                    throw StorageError.invalidData("simulated caf error")
+                }
+                return AudioArchiveRecoveryResult(
+                    sessionDirectory: dir,
+                    meStatus: .recoveredFromCAF,
+                    remoteStatus: .missing
+                )
+            }
+        )
+        defer { vm.stopObserving() }
+
+        // 1. 保存中会话跳过修复且标记 isSelectedSessionFinishingAudio
+        vm.updateFinishingAudioSessionIDs([sessionID])
+        vm.selectedSessionID = sessionID
+        XCTAssertTrue(vm.isSelectedSessionFinishingAudio)
+        XCTAssertNil(vm.scheduleAudioRecoveryIfNeeded(for: session))
+        XCTAssertEqual(counterLock.withLock { runCount }, 0)
+
+        // 2. 保存完成后触发一次修复（本次模拟失败）
+        vm.updateFinishingAudioSessionIDs([])
+        XCTAssertFalse(vm.isSelectedSessionFinishingAudio)
+        await vm.scheduleAudioRecoveryIfNeeded(for: session)?.value
+        XCTAssertEqual(counterLock.withLock { runCount }, 1)
+
+        // 3. 停留在同一会话上再次调度，因失败记录未清除而不再重复执行
+        XCTAssertNil(vm.scheduleAudioRecoveryIfNeeded(for: session))
+        XCTAssertEqual(counterLock.withLock { runCount }, 1)
+
+        // 4. 离开会话后清除失败记录，再次选中并模拟成功，可重试一次并更新 audioPath
+        counterLock.withLock { shouldFail = false }
+        vm.selectedSessionID = nil
+        vm.selectedSessionID = sessionID
+        await vm.scheduleAudioRecoveryIfNeeded(for: session)?.value
+        XCTAssertEqual(counterLock.withLock { runCount }, 2)
+        XCTAssertTrue(vm.didRecoverAudio(for: sessionID))
+
+        let updated = try await db.repository.fetchSessionAsync(id: sessionID)
+        XCTAssertEqual(updated?.audioPath, AudioArchiveWriter.relativeAudioPath(for: sessionID))
     }
 }
 

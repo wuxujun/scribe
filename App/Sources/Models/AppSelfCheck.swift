@@ -1028,6 +1028,9 @@ public enum AppSelfCheckEvaluator {
         recoveredSession: SessionRecord?,
         hasAudioArtifactsOnDisk: Bool,
         audioAvailability: SessionAudioAvailability,
+        audioDurationSec: TimeInterval? = nil,
+        expectedAudioDurationSec: TimeInterval? = nil,
+        durationToleranceSec: TimeInterval = AppSelfCheckAudioInspector.defaultDurationToleranceSec,
         cascadeSessionDeletedFromDB: Bool,
         cascadeAudioDirectoryExistsAfterDelete: Bool
     ) -> [SelfCheckItem] {
@@ -1075,37 +1078,69 @@ public enum AppSelfCheckEvaluator {
                 : "recover 后会话 ended_at 仍为空或会话不存在"
         ))
 
-        // 4) recover.audio.playable (KI-10: 有音频时只记录实际可播放结果，不判 fail；无音频时 skip)
+        // 4) recover.audio.playable (D-7b: 有音频时正式判定可播放，且若已知强杀前时长则校验 ±0.5 s)
         if hasAudioArtifactsOnDisk {
             let playableValue: SelfCheckJSONValue
             let detailText: String
+            let isPass: Bool
             switch audioAvailability {
             case let .playable(hasMe, hasRemote, warning):
-                playableValue = .object([
+                let durationDiff = (audioDurationSec != nil && expectedAudioDurationSec != nil)
+                    ? abs(audioDurationSec! - expectedAudioDurationSec!)
+                    : nil
+                let durationOK = durationDiff.map { $0 <= durationToleranceSec } ?? true
+                isPass = durationOK
+                var obj: [String: SelfCheckJSONValue] = [
                     "isPlayable": .bool(true),
                     "hasMeTrack": .bool(hasMe),
                     "hasRemoteTrack": .bool(hasRemote),
                     "warning": warning.map { .string($0) } ?? .null
-                ])
-                detailText = "强杀恢复会话音频可播放 (hasMe=\(hasMe), hasRemote=\(hasRemote), warning=\(warning ?? "none"); KI-10 仅记录)"
+                ]
+                if let audioDurationSec {
+                    obj["durationSec"] = .double(roundMillis(audioDurationSec))
+                }
+                if let expectedAudioDurationSec {
+                    obj["expectedDurationSec"] = .double(roundMillis(expectedAudioDurationSec))
+                }
+                if let durationDiff {
+                    obj["diffSec"] = .double(roundMillis(durationDiff))
+                }
+                playableValue = .object(obj)
+                if let audioDurationSec, let expectedAudioDurationSec, let durationDiff {
+                    detailText = String(
+                        format: "强杀恢复会话音频可播放 (hasMe=%@, hasRemote=%@, dur=%.2fs, expected=%.2fs, Δ=%.2fs <= %.2fs)",
+                        String(hasMe),
+                        String(hasRemote),
+                        audioDurationSec,
+                        expectedAudioDurationSec,
+                        durationDiff,
+                        durationToleranceSec
+                    )
+                } else {
+                    detailText = "强杀恢复会话音频可播放 (hasMe=\(hasMe), hasRemote=\(hasRemote), warning=\(warning ?? "none"))"
+                }
             case let .unavailable(reason):
+                isPass = false
                 playableValue = .object([
                     "isPlayable": .bool(false),
                     "reason": .string(reason)
                 ])
-                detailText = "强杀恢复会话音频不可播放: \(reason) (符合 KI-10 m4a 未写入 moov 预期，仅记录)"
+                detailText = "强杀恢复会话音频不可播放: \(reason)"
             case .none:
+                isPass = false
                 playableValue = .object([
                     "isPlayable": .bool(false),
                     "reason": .string("none")
                 ])
-                detailText = "强杀恢复会话未加载到可用音轨 (KI-10 仅记录)"
+                detailText = "强杀恢复会话未加载到可用音轨"
             }
             items.append(SelfCheckItem(
                 id: "recover.audio.playable",
-                status: .pass,
+                status: isPass ? .pass : .fail,
                 value: playableValue,
-                threshold: .null,
+                threshold: expectedAudioDurationSec != nil
+                    ? .object(["isPlayable": .bool(true), "maxAbsDurationDiffSec": .double(durationToleranceSec)])
+                    : .object(["isPlayable": .bool(true)]),
                 detail: detailText
             ))
         } else {
@@ -1842,6 +1877,7 @@ public final class AppSelfCheckRunner {
         var recoveredSession: SessionRecord? = nil
         var hasAudioOnDisk = false
         var audioAvailability: SessionAudioAvailability = .none
+        var audioDurationSec: TimeInterval? = nil
         var cascadeDeletedFromDB = false
         var cascadeAudioExistsAfter = false
 
@@ -1867,12 +1903,17 @@ public final class AppSelfCheckRunner {
             await historyVM.recoverSession(id: sessionID)
             recoveredSession = try? await repo.fetchSessionAsync(id: sessionID)
 
-            // 3. 检查音频可播放性（KI-10，使用 SessionAudioPlayerController 实测）
+            // 3. 检查音频可播放性（D-7b，使用 SessionAudioPlayerController 实测）
             let playerController = SessionAudioPlayerController(
                 baseDirectoryURLProvider: { [workDir = configuration.workDirectoryURL] in workDir }
             )
-            playerController.load(session: recoveredSession, expectedDuration: target.lastSegmentEnd)
+            playerController.load(
+                session: recoveredSession,
+                expectedDuration: target.lastSegmentEnd,
+                didRecoverAudio: historyVM.didRecoverAudio(for: sessionID)
+            )
             audioAvailability = playerController.availability
+            audioDurationSec = playerController.duration
             playerController.stopAndUnload()
 
             // 4. 自检末尾删除该会话，验证音频目录被级联删除
@@ -1887,16 +1928,27 @@ public final class AppSelfCheckRunner {
             cascadeAudioExistsAfter = FileManager.default.fileExists(atPath: sessionAudioDir.path)
         }
 
+        let phase1CrashItem = loadPhase1CrashTriggerItem()
+        let expectedAudioDurationSec: TimeInterval? = {
+            if let crashObj = phase1CrashItem?.value.objectValue,
+               let crashAt = crashObj["crashAtSec"]?.doubleValue {
+                return crashAt
+            }
+            return nil
+        }()
+
         var checks = AppSelfCheckEvaluator.evaluateRecoveryChecks(
             unfinishedCount: unfinishedCount,
             segmentCount: segmentCount,
             recoveredSession: recoveredSession,
             hasAudioArtifactsOnDisk: hasAudioOnDisk,
             audioAvailability: audioAvailability,
+            audioDurationSec: audioDurationSec,
+            expectedAudioDurationSec: expectedAudioDurationSec,
             cascadeSessionDeletedFromDB: cascadeDeletedFromDB,
             cascadeAudioDirectoryExistsAfterDelete: cascadeAudioExistsAfter
         )
-        if let phase1CrashItem = loadPhase1CrashTriggerItem() {
+        if let phase1CrashItem {
             checks.insert(phase1CrashItem, at: 0)
         }
 

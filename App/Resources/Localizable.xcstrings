@@ -4523,6 +4523,40 @@
         }
       }
     },
+    "正在保存录音…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving audio recording…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在保存录音…"
+          }
+        }
+      }
+    },
+    "正在修复录音…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recovering audio recording…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在修复录音…"
+          }
+        }
+      }
+    },
     "正在加载转写片段…": {
       "extractionState": "manual",
       "localizations": {
