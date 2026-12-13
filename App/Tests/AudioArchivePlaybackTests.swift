@@ -867,4 +867,164 @@ final class AudioArchivePlaybackTests: XCTestCase {
         XCTAssertEqual(Double(metrics.meWrittenFrames), 8800.0, accuracy: 2.0)
         XCTAssertEqual(Double(metrics.remoteWrittenFrames), 8800.0, accuracy: 2.0)
     }
+
+    // MARK: - 7. D-7b finishingAudioSessionIDs 与无「(已恢复)」后缀识别
+
+    func testAppModelTracksFinishingAudioSessionIDsAroundWriterFinish() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = SettingsStore(
+            repository: db.repository,
+            keychain: InMemoryKeychainStore(),
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        store.saveAudioRecording = true
+
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+        let recorder = MockSessionRecorder()
+
+        let gate = AsyncGate()
+        let writerLock = NSLock()
+        var createdWriter: GatedAudioArchiveWriter?
+
+        let model = AppModel(
+            tapAwareSessionManagerFactory: { _, audioTap, machTimeProvider in
+                let manager = SessionManager(
+                    captureService: capture,
+                    meTranscriber: me,
+                    remoteTranscriber: remote,
+                    machTimeProvider: machTimeProvider,
+                    audioTap: audioTap
+                )
+                return (manager, nil)
+            },
+            audioArchiveWriterFactory: { sessionID, _ in
+                let writer = GatedAudioArchiveWriter(sessionId: sessionID, gate: gate)
+                writerLock.withLock { createdWriter = writer }
+                return writer
+            },
+            audioRepository: db.repository,
+            settingsStore: store,
+            permissionChecker: checker,
+            sessionRecorder: recorder
+        )
+
+        await model.start()
+        try await waitUntil { model.sessionState == .recording }
+        let writer = try XCTUnwrap(writerLock.withLock { createdWriter })
+        let sessionID = writer.sessionId
+
+        let stopTask = Task { @MainActor in
+            await model.stop()
+        }
+
+        // 等待 writer.finish 开始执行并被 gate 阻塞
+        await gate.waitUntilEntered()
+        XCTAssertTrue(model.finishingAudioSessionIDs.contains(sessionID))
+        XCTAssertTrue(model.historyViewModel.finishingAudioSessionIDs.contains(sessionID))
+
+        // 放行 writer.finish 并等待落盘完成
+        await gate.release()
+        await stopTask.value
+        await model.waitForPendingPersistence()
+
+        XCTAssertFalse(model.finishingAudioSessionIDs.contains(sessionID))
+        XCTAssertFalse(model.historyViewModel.finishingAudioSessionIDs.contains(sessionID))
+    }
+
+    func testRecoveredSessionIdentifiedByDatabaseFieldsWithoutTitleSuffix() async throws {
+        let baseDir = self.tempBaseDir!
+        let sessionID = UUID()
+        let sessionDir = AudioArchiveWriter.sessionDirectoryURL(for: sessionID, baseDirectoryURL: baseDir)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        try Data("ok-me".utf8).write(to: sessionDir.appendingPathComponent("me.m4a"))
+
+        // 1. 无「(已恢复)」标题后缀，但 endedAt != nil 且 audioPath == nil
+        let sessionByDBFields = SessionRecord(
+            id: sessionID,
+            title: "常规会议记录",
+            startedAt: Date(timeIntervalSince1970: 1_700_005_000),
+            endedAt: Date(timeIntervalSince1970: 1_700_005_040),
+            engine: .whisper,
+            audioPath: nil
+        )
+
+        let controller = SessionAudioPlayerController(
+            playerFactory: { url in StubSingleTrackAudioPlayer(url: url, duration: 15.0) },
+            baseDirectoryURLProvider: { baseDir }
+        )
+
+        controller.load(session: sessionByDBFields, expectedDuration: 40.0, didRecoverAudio: false)
+        if case let .playable(hasMe, hasRemote, warning) = controller.availability {
+            XCTAssertTrue(hasMe)
+            XCTAssertFalse(hasRemote)
+            XCTAssertNotNil(warning, "无标题后缀时应通过 endedAt != nil && audioPath == nil 识别为恢复会话并提示截断")
+        } else {
+            XCTFail("Expected .playable, got \(controller.availability)")
+        }
+
+        // 2. audioPath 已回写但传入 didRecoverAudio: true
+        var sessionWithAudioPath = sessionByDBFields
+        sessionWithAudioPath.audioPath = AudioArchiveWriter.relativeAudioPath(for: sessionID)
+        controller.load(session: sessionWithAudioPath, expectedDuration: 40.0, didRecoverAudio: true)
+        if case let .playable(_, _, warning) = controller.availability {
+            XCTAssertNotNil(warning, "didRecoverAudio == true 时也应识别为恢复会话")
+        } else {
+            XCTFail("Expected .playable, got \(controller.availability)")
+        }
+    }
+}
+
+private actor AsyncGate {
+    private var entered = false
+    private var released = false
+    private var enterContinuations: [CheckedContinuation<Void, Never>] = []
+    private var releaseContinuations: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        entered = true
+        for cont in enterContinuations { cont.resume() }
+        enterContinuations.removeAll()
+        if !released {
+            await withCheckedContinuation { cont in
+                releaseContinuations.append(cont)
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enterContinuations.append(cont)
+        }
+    }
+
+    func release() {
+        released = true
+        for cont in releaseContinuations { cont.resume() }
+        releaseContinuations.removeAll()
+    }
+}
+
+private final class GatedAudioArchiveWriter: AudioArchiveWriting, @unchecked Sendable {
+    let sessionId: UUID
+    private let gate: AsyncGate
+
+    init(sessionId: UUID, gate: AsyncGate) {
+        self.sessionId = sessionId
+        self.gate = gate
+    }
+
+    var audioTap: SessionManager.AudioTap { { _, _ in } }
+    func setSessionOrigin(_ sessionOrigin: UInt64) {}
+
+    func finish(updating session: inout SessionRecord, in repository: (any ScribeRepository)?) async -> String? {
+        await gate.enterAndWait()
+        let relPath = AudioArchiveWriter.relativeAudioPath(for: sessionId)
+        session.audioPath = relPath
+        return relPath
+    }
 }

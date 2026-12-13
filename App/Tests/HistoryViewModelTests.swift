@@ -1263,6 +1263,328 @@ final class HistoryViewModelTests: XCTestCase {
         let updated = try await db.repository.fetchSessionAsync(id: sessionID)
         XCTAssertEqual(updated?.audioPath, AudioArchiveWriter.relativeAudioPath(for: sessionID))
     }
+
+    func testCrashRecoveryRunsAudioRecoveryOnceWithoutBlockingStartupCheck() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let tempBaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScribeD7bCrash-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBaseDir) }
+
+        let sessionID = UUID()
+        let crashed = SessionRecord(
+            id: sessionID,
+            title: "崩溃待恢复",
+            startedAt: Date().addingTimeInterval(-30),
+            endedAt: nil,
+            engine: .whisper,
+            audioPath: nil
+        )
+        try await db.repository.insertSessionAsync(crashed)
+        try await db.repository.saveSegmentAsync(
+            Segment(speaker: .me, start: 0, end: 2, text: "崩溃前片段", isFinal: true),
+            forSession: sessionID
+        )
+
+        let sessionDir = AudioArchiveWriter.sessionDirectoryURL(for: sessionID, baseDirectoryURL: tempBaseDir)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        let cafURL = sessionDir.appendingPathComponent("me.caf")
+        FileManager.default.createFile(atPath: cafURL.path, contents: Data([1, 2, 3]))
+
+        let gate = RecoveryAsyncGate()
+        let runCounter = LockedCounter()
+        let playerController = SessionAudioPlayerController(
+            playerFactory: { url in StubHistoryAudioPlayer(url: url, duration: 5.0) },
+            baseDirectoryURLProvider: { tempBaseDir }
+        )
+
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            audioPlayerController: playerController,
+            audioRecoveryRunner: { dir in
+                runCounter.increment()
+                await gate.enterAndWait()
+                let m4aURL = dir.appendingPathComponent("me.m4a")
+                FileManager.default.createFile(atPath: m4aURL.path, contents: Data("m4a".utf8))
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent("me.caf"))
+                return AudioArchiveRecoveryResult(
+                    sessionDirectory: dir,
+                    meStatus: .recoveredFromCAF,
+                    remoteStatus: .missing
+                )
+            }
+        )
+        defer { vm.stopObserving() }
+
+        // 启动检测不阻塞，也不触发 audioRecoveryRunner
+        await vm.checkUnfinishedSessions()
+        XCTAssertEqual(runCounter.value, 0)
+        XCTAssertEqual(vm.visibleUnfinishedSessions.map(\.id), [sessionID])
+
+        // 选中并恢复会话：恢复期间 isSelectedSessionRecoveringAudio == true
+        vm.selectedSessionID = sessionID
+        let recoverTask = Task { @MainActor in
+            await vm.recoverSession(id: sessionID)
+        }
+        await gate.waitUntilEntered()
+        XCTAssertTrue(vm.isSelectedSessionRecoveringAudio)
+        XCTAssertEqual(runCounter.value, 1)
+
+        await gate.release()
+        await recoverTask.value
+
+        XCTAssertFalse(vm.isSelectedSessionRecoveringAudio)
+        XCTAssertEqual(runCounter.value, 1)
+        XCTAssertTrue(vm.isAudioPlayable)
+        XCTAssertTrue(vm.didRecoverAudio(for: sessionID))
+    }
+
+    func testCrashRecoveryAudioFailureLogsOnlyAndSessionStillRecoversUnavailable() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let tempBaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScribeD7bFail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBaseDir) }
+
+        let sessionID = UUID()
+        let crashed = SessionRecord(
+            id: sessionID,
+            title: "修复失败会话",
+            startedAt: Date().addingTimeInterval(-30),
+            endedAt: nil,
+            engine: .whisper,
+            audioPath: AudioArchiveWriter.relativeAudioPath(for: sessionID)
+        )
+        try await db.repository.insertSessionAsync(crashed)
+        try await db.repository.saveSegmentAsync(
+            Segment(speaker: .remote, start: 0, end: 2, text: "内容", isFinal: true),
+            forSession: sessionID
+        )
+
+        let sessionDir = AudioArchiveWriter.sessionDirectoryURL(for: sessionID, baseDirectoryURL: tempBaseDir)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: sessionDir.appendingPathComponent("me.caf").path, contents: Data([1, 2]))
+
+        let playerController = SessionAudioPlayerController(baseDirectoryURLProvider: { tempBaseDir })
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            audioPlayerController: playerController,
+            audioRecoveryRunner: { _ in
+                throw StorageError.invalidData("corrupt caf")
+            }
+        )
+        defer { vm.stopObserving() }
+
+        vm.selectedSessionID = sessionID
+        await vm.recoverSession(id: sessionID)
+
+        XCTAssertNil(vm.recoveryErrorMessage)
+        XCTAssertTrue(vm.unfinishedSessions.isEmpty)
+        let recoveredInDB = try await db.repository.fetchSessionAsync(id: sessionID)
+        XCTAssertNotNil(recoveredInDB?.endedAt)
+        if case .unavailable = vm.audioAvailability {
+            // pass
+        } else {
+            XCTFail("Expected .unavailable when recovery fails and no m4a exists, got \(vm.audioAvailability)")
+        }
+    }
+
+    func testNormalSessionWithExistingM4aSkipsRecoveryAndNoPlayableTracksRemainsUnavailable() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let tempBaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScribeD7bSkip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBaseDir) }
+
+        // 1. 已有 m4a 无 caf -> 不触发修复
+        let m4aID = UUID()
+        let m4aDir = AudioArchiveWriter.sessionDirectoryURL(for: m4aID, baseDirectoryURL: tempBaseDir)
+        try FileManager.default.createDirectory(at: m4aDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: m4aDir.appendingPathComponent("me.m4a").path, contents: Data("m4a".utf8))
+        let m4aSession = SessionRecord(
+            id: m4aID,
+            title: "正常完成有m4a",
+            startedAt: Date().addingTimeInterval(-10),
+            endedAt: Date(),
+            engine: .whisper,
+            audioPath: AudioArchiveWriter.relativeAudioPath(for: m4aID)
+        )
+        try await db.repository.insertSessionAsync(m4aSession)
+
+        // 2. 只有 caf 且修复返回 hasPlayableAudio == false -> 保持不可用
+        let emptyCafID = UUID()
+        let emptyCafDir = AudioArchiveWriter.sessionDirectoryURL(for: emptyCafID, baseDirectoryURL: tempBaseDir)
+        try FileManager.default.createDirectory(at: emptyCafDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: emptyCafDir.appendingPathComponent("me.caf").path, contents: Data([0]))
+        let emptyCafSession = SessionRecord(
+            id: emptyCafID,
+            title: "空caf",
+            startedAt: Date().addingTimeInterval(-10),
+            endedAt: Date(),
+            engine: .whisper,
+            audioPath: nil
+        )
+        try await db.repository.insertSessionAsync(emptyCafSession)
+
+        let runCounter = LockedCounter()
+        let playerController = SessionAudioPlayerController(
+            playerFactory: { url in StubHistoryAudioPlayer(url: url, duration: 5.0) },
+            baseDirectoryURLProvider: { tempBaseDir }
+        )
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            audioPlayerController: playerController,
+            audioRecoveryRunner: { dir in
+                runCounter.increment()
+                return AudioArchiveRecoveryResult(
+                    sessionDirectory: dir,
+                    meStatus: .missing,
+                    remoteStatus: .missing
+                )
+            }
+        )
+        defer { vm.stopObserving() }
+
+        XCTAssertNil(vm.scheduleAudioRecoveryIfNeeded(for: m4aSession))
+        XCTAssertEqual(runCounter.value, 0)
+
+        vm.selectedSessionID = emptyCafID
+        await vm.scheduleAudioRecoveryIfNeeded(for: emptyCafSession)?.value
+        XCTAssertEqual(runCounter.value, 1)
+        XCTAssertFalse(vm.isAudioPlayable)
+        let fetchedEmpty = try await db.repository.fetchSessionAsync(id: emptyCafID)
+        XCTAssertNil(fetchedEmpty?.audioPath)
+    }
+
+    func testFinishingSessionSkipsRecoveryThenPlayableOrRecoversCAFOnReopen() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let tempBaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScribeD7bFinish-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBaseDir) }
+
+        let sessionID = UUID()
+        let sessionDir = AudioArchiveWriter.sessionDirectoryURL(for: sessionID, baseDirectoryURL: tempBaseDir)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: sessionDir.appendingPathComponent("me.caf").path, contents: Data([1, 2]))
+
+        let session = SessionRecord(
+            id: sessionID,
+            title: "保存中会话",
+            startedAt: Date().addingTimeInterval(-10),
+            endedAt: Date(),
+            engine: .whisper,
+            audioPath: nil
+        )
+        try await db.repository.insertSessionAsync(session)
+
+        let runCounter = LockedCounter()
+        let playerController = SessionAudioPlayerController(
+            playerFactory: { url in StubHistoryAudioPlayer(url: url, duration: 5.0) },
+            baseDirectoryURLProvider: { tempBaseDir }
+        )
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store,
+            audioPlayerController: playerController,
+            audioRecoveryRunner: { dir in
+                runCounter.increment()
+                FileManager.default.createFile(atPath: dir.appendingPathComponent("me.m4a").path, contents: Data("m4a".utf8))
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent("me.caf"))
+                return AudioArchiveRecoveryResult(
+                    sessionDirectory: dir,
+                    meStatus: .recoveredFromCAF,
+                    remoteStatus: .missing
+                )
+            }
+        )
+        defer { vm.stopObserving() }
+        await waitUntil { vm.visibleSessions.count == 1 }
+
+        // A. finish 进行中打开详情：不调用修复、显示保存中
+        vm.updateFinishingAudioSessionIDs([sessionID])
+        vm.selectedSessionID = sessionID
+        XCTAssertTrue(vm.isSelectedSessionFinishingAudio)
+        XCTAssertNil(vm.scheduleAudioRecoveryIfNeeded(for: session))
+        XCTAssertEqual(runCounter.value, 0)
+
+        // B. finish 后仍只有 CAF -> 离开再打开（或调用 schedule）才触发一次修复并变为可播放
+        vm.updateFinishingAudioSessionIDs([])
+        XCTAssertFalse(vm.isSelectedSessionFinishingAudio)
+        vm.selectedSessionID = nil
+        vm.selectedSessionID = sessionID
+        await vm.scheduleAudioRecoveryIfNeeded(for: session)?.value
+        XCTAssertEqual(runCounter.value, 1)
+        XCTAssertTrue(vm.isAudioPlayable)
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
+}
+
+private actor RecoveryAsyncGate {
+    private var entered = false
+    private var released = false
+    private var enterContinuations: [CheckedContinuation<Void, Never>] = []
+    private var releaseContinuations: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        entered = true
+        for cont in enterContinuations { cont.resume() }
+        enterContinuations.removeAll()
+        if !released {
+            await withCheckedContinuation { cont in
+                releaseContinuations.append(cont)
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enterContinuations.append(cont)
+        }
+    }
+
+    func release() {
+        released = true
+        for cont in releaseContinuations { cont.resume() }
+        releaseContinuations.removeAll()
+    }
+}
+
+private final class StubHistoryAudioPlayer: SingleTrackAudioPlaying {
+    let url: URL
+    let duration: TimeInterval
+    var currentTime: TimeInterval = 0
+    var isPlaying: Bool = false
+    var volume: Float = 1.0
+    init(url: URL, duration: TimeInterval) {
+        self.url = url
+        self.duration = duration
+    }
+    @discardableResult
+    func prepareToPlay() -> Bool { true }
+    @discardableResult
+    func play() -> Bool { isPlaying = true; return true }
+    func pause() { isPlaying = false }
+    func stop() { isPlaying = false; currentTime = 0 }
+    func seek(to time: TimeInterval) { currentTime = min(max(0, time), duration) }
 }
 
 /// 崩溃恢复仓储间谍：转发真实内存库操作，同时记录 D-5 接口调用参数。

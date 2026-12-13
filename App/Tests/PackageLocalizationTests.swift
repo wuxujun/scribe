@@ -276,4 +276,33 @@ final class PackageLocalizationTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: SettingKey.appLanguage.rawValue), "system")
         XCTAssertNil(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"])
     }
+
+    func testLocalizableXcstringsContainsBothZhHansAndEnForEveryKey() throws {
+        let xcstringsURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Localizable.xcstrings")
+        let data = try Data(contentsOf: xcstringsURL)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let strings = try XCTUnwrap(root["strings"] as? [String: Any])
+        XCTAssertFalse(strings.isEmpty)
+
+        var missing: [String] = []
+        for (key, rawEntry) in strings {
+            guard let entry = rawEntry as? [String: Any],
+                  let localizations = entry["localizations"] as? [String: Any] else {
+                missing.append("\(key) (missing localizations)")
+                continue
+            }
+            for lang in ["zh-Hans", "en"] {
+                guard let langDict = localizations[lang] as? [String: Any],
+                      let unit = langDict["stringUnit"] as? [String: Any],
+                      unit["value"] is String else {
+                    missing.append("\(key) [\(lang)]")
+                    continue
+                }
+            }
+        }
+        XCTAssertTrue(missing.isEmpty, "Localizable.xcstrings missing translations: \(missing.prefix(10))")
+    }
 }

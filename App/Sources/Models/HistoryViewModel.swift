@@ -992,12 +992,14 @@ public final class HistoryViewModel {
                     }
                 }
                 self.completedAudioRecoveryCheckSessionIDs.insert(sessionID)
+                self.recoveringAudioSessionIDs.remove(sessionID)
                 if self.selectedSessionID == sessionID {
                     self.reloadAudioPlayerForSelectedSession()
                 }
             } catch {
                 guard let self else { return }
                 self.failedAudioRecoverySessionIDs.insert(sessionID)
+                self.recoveringAudioSessionIDs.remove(sessionID)
                 self.logger.warning(
                     "Audio archive recovery failed for session \(sessionID.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)"
                 )

@@ -614,6 +614,67 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.makeSessionConfiguration().whisperModelName, "openai_whisper-tiny")
     }
 
+    /// F-13: isSelectedAppsScopeEmpty 在 allSystemAudio / selectedApps 空 / 勾选应用后的状态切换。
+    func testIsSelectedAppsScopeEmptyStates() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = SettingsStore(
+            repository: db.repository,
+            keychain: InMemoryKeychainStore(),
+            microphoneProvider: MockMicrophoneDeviceProvider(devices: []),
+            runningApplicationProvider: MockRunningApplicationProvider(),
+            userDefaults: makeIsolatedUserDefaults(),
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+
+        store.captureScopeMode = .allSystemAudio
+        store.captureTargetBundleIDs = []
+        XCTAssertFalse(store.isSelectedAppsScopeEmpty)
+
+        store.captureScopeMode = .selectedApps
+        XCTAssertTrue(store.isSelectedAppsScopeEmpty)
+
+        store.setBundleID("com.tencent.meeting", selected: true)
+        XCTAssertFalse(store.isSelectedAppsScopeEmpty)
+    }
+
+    /// F-15: speakerEchoSuppression 默认 false、持久化、重载及损坏值回退 false。
+    func testSpeakerEchoSuppressionPersistenceReloadAndCorruptedFallback() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let defaults = makeIsolatedUserDefaults()
+        let keychain = InMemoryKeychainStore()
+
+        let store = SettingsStore(
+            repository: db.repository,
+            keychain: keychain,
+            microphoneProvider: MockMicrophoneDeviceProvider(devices: []),
+            runningApplicationProvider: MockRunningApplicationProvider(),
+            userDefaults: defaults,
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        XCTAssertFalse(store.speakerEchoSuppression)
+
+        store.speakerEchoSuppression = true
+        await store.flushPendingWrites()
+
+        let reloaded = SettingsStore(
+            repository: db.repository,
+            keychain: keychain,
+            microphoneProvider: MockMicrophoneDeviceProvider(devices: []),
+            runningApplicationProvider: MockRunningApplicationProvider(),
+            userDefaults: defaults,
+            autoLoad: false,
+            observeDeviceNotifications: false
+        )
+        await reloaded.reload()
+        XCTAssertTrue(reloaded.speakerEchoSuppression)
+
+        try db.repository.setSettingValue("{corrupted-json", forKey: SettingKey.speakerEchoSuppression.rawValue)
+        await reloaded.reload()
+        XCTAssertFalse(reloaded.speakerEchoSuppression)
+    }
+
     // MARK: - 辅助方法
 
     private func makeIsolatedUserDefaults() -> UserDefaults {

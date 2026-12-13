@@ -907,7 +907,7 @@ public final class AppModel {
         await persistenceTail?.value
     }
 
-    private func handleSegmentMutation(_ mutation: MergedSegmentMutation) {
+    func handleSegmentMutation(_ mutation: MergedSegmentMutation) {
         // 1. 更新菜单栏简要预览
         switch mutation {
         case let .upsert(segment):

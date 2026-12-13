@@ -537,12 +537,230 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(AppModel.resolveMicSource(snapshot: snapOn, override: nil), .vpio)
         XCTAssertEqual(AppModel.resolveMicSource(snapshot: snapOn, override: .scstream), .scstream)
 
-        // 戴耳机时快照关闭 speakerEchoSuppression，但自检覆盖仍优先
+        // 戴耳机时快照关闭 speakerEchoSuppression，但原值保持不变且自检覆盖仍优先
         store.isWearingHeadphones = true
         let snapHeadphones = store.makeSessionConfiguration()
+        XCTAssertTrue(store.speakerEchoSuppression)
         XCTAssertFalse(snapHeadphones.speakerEchoSuppression)
         XCTAssertEqual(AppModel.resolveMicSource(snapshot: snapHeadphones, override: nil), .scstream)
         XCTAssertEqual(AppModel.resolveMicSource(snapshot: snapHeadphones, override: .vpio), .vpio)
+    }
+
+    /// F-14 / F-15: VPIO 回退事件不弹任何用户错误/权限/等待/单路提示，标记 isMicSourceFallbackActive，
+    /// 但非回退前缀的 deviceUnavailable 仍正常提示。
+    func testMicSourceFallbackSetsFallbackFlagSuppressesAlertsAndOtherDeviceUnavailableStillPresents() async throws {
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+        let settings = SettingsStore(repository: nil)
+        settings.speakerEchoSuppression = true
+        settings.isWearingHeadphones = false
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            settingsStore: settings,
+            permissionChecker: checker
+        )
+
+        await model.start()
+        try await waitForCondition { model.sessionState == .recording }
+        XCTAssertTrue(model.isSpeakerEchoSuppressionActive)
+        XCTAssertFalse(model.isMicSourceFallbackActive)
+
+        let fallbackError = ScribeError.deviceUnavailable("VPIO mic capture failed, falling back to scstream: -10877")
+        capture.push(.event(.error(fallbackError)))
+        try await waitForCondition { model.isMicSourceFallbackActive }
+
+        XCTAssertFalse(model.isSpeakerEchoSuppressionActive)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.permissionAlertKind)
+        XCTAssertNil(model.waitingForTargetAppsNotice)
+        XCTAssertNil(model.meTrackErrorMessage)
+        XCTAssertNil(model.remoteTrackErrorMessage)
+
+        // 非回退前缀的 deviceUnavailable 仍正常提示
+        capture.push(.event(.error(.deviceUnavailable("Built-in Mic disconnected"))))
+        try await waitForCondition { model.errorMessage != nil }
+
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+    }
+
+    /// F-12: resume 取消以及单路取消错误不产生 meTrackErrorMessage / remoteTrackErrorMessage / errorMessage。
+    func testResumeAndTrackCancellationDoNotPresentErrors() async throws {
+        let baseCapture = MockCaptureService()
+        let resumeCancellingCapture = ResumeThrowingCaptureService(
+            underlying: baseCapture,
+            resumeError: CancellationError()
+        )
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: resumeCancellingCapture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
+
+        await model.start()
+        try await waitForCondition { model.sessionState == .recording }
+
+        // 单路取消不提示
+        me.fail(ScribeError.underlying("CancellationError()"))
+        remote.fail(ScribeError.underlying("CancellationError: remote cancelled"))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertNil(model.meTrackErrorMessage)
+        XCTAssertNil(model.remoteTrackErrorMessage)
+        XCTAssertNil(model.errorMessage)
+
+        // pause -> resume 遇 CancellationError 不提示
+        await model.pause()
+        try await waitForCondition { model.sessionState == .paused }
+        await model.resume()
+        XCTAssertNil(model.errorMessage)
+
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+    }
+
+    /// F-12: 用户主动停止时，单路以普通错误结束也不提示。
+    func testUserStopIgnoresRegularTrackError() async throws {
+        let baseCapture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let capture = ResumeThrowingCaptureService(
+            underlying: baseCapture,
+            onStop: {
+                me.fail(ScribeError.engineUnavailable(.whisper))
+                remote.fail(ScribeError.deviceUnavailable("Built-in Mic"))
+            }
+        )
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            permissionChecker: checker
+        )
+
+        await model.start()
+        try await waitForCondition { model.sessionState == .recording }
+
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+        XCTAssertNil(model.meTrackErrorMessage)
+        XCTAssertNil(model.remoteTrackErrorMessage)
+    }
+
+    /// F-12: 新会话清空去重记录，同一根因错误在新会话可重新提示。
+    func testNewSessionClearsErrorDeduplicationAndRePresentsSameError() async throws {
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+        var captures: [MockCaptureService] = []
+        let model = AppModel(
+            sessionManagerFactory: {
+                let capture = MockCaptureService()
+                captures.append(capture)
+                return SessionManager(
+                    captureService: capture,
+                    meTranscriber: MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me)),
+                    remoteTranscriber: MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+                )
+            },
+            permissionChecker: checker
+        )
+
+        // 会话 1
+        await model.start()
+        try await waitForCondition { model.sessionState == .recording }
+        captures[0].push(.event(.error(.deviceUnavailable("Built-in Mic"))))
+        try await waitForCondition { model.errorMessage != nil }
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+
+        // 会话 2：同根因错误应重新提示
+        await model.start()
+        try await waitForCondition { model.sessionState == .recording }
+        XCTAssertNil(model.errorMessage)
+        captures[1].push(.event(.error(.deviceUnavailable("Built-in Mic"))))
+        try await waitForCondition { model.errorMessage != nil }
+
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+    }
+
+    /// F-13: allSystemAudio 模式下开始录制不显示等待应用或空选提示。
+    func testAllSystemAudioScopeHasNoWaitingNotice() async throws {
+        let capture = MockCaptureService()
+        let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+        let remote = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .remote))
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+        let settings = SettingsStore(repository: nil)
+        settings.captureScopeMode = .allSystemAudio
+        settings.captureTargetBundleIDs = []
+        XCTAssertFalse(settings.isSelectedAppsScopeEmpty)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+            },
+            settingsStore: settings,
+            permissionChecker: checker
+        )
+
+        await model.start()
+        try await waitForCondition { model.sessionState == .recording }
+        XCTAssertNil(model.waitingForTargetAppsNotice)
+        XCTAssertNil(model.subtitleViewModel.waitingForTargetAppsNotice)
+
+        await model.stop()
+        try await waitForCondition { model.sessionState == .idle }
+    }
+}
+
+private final class ResumeThrowingCaptureService: AudioCaptureService, @unchecked Sendable {
+    private let underlying: MockCaptureService
+    private let resumeError: Error?
+    private let onStop: (@Sendable () -> Void)?
+
+    init(
+        underlying: MockCaptureService,
+        resumeError: Error? = nil,
+        onStop: (@Sendable () -> Void)? = nil
+    ) {
+        self.underlying = underlying
+        self.resumeError = resumeError
+        self.onStop = onStop
+    }
+
+    var remoteAudio: AsyncStream<TimedBuffer> { underlying.remoteAudio }
+    var micAudio: AsyncStream<TimedBuffer> { underlying.micAudio }
+    var events: AsyncStream<CaptureEvent> { underlying.events }
+    var levels: AsyncStream<AudioLevels> { underlying.levels }
+
+    func start(filter: CaptureFilter) async throws {
+        try await underlying.start(filter: filter)
+    }
+
+    func pause() async {
+        await underlying.pause()
+    }
+
+    func resume() async throws {
+        if let resumeError {
+            throw resumeError
+        }
+        try await underlying.resume()
+    }
+
+    func stop() async {
+        onStop?()
+        await underlying.stop()
     }
 }
 

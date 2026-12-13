@@ -296,6 +296,8 @@ final class AppSelfCheckTests: XCTestCase {
         XCTAssertEqual(byID["persist.session"]?.status, .pass)
         XCTAssertEqual(byID["crosstalk.droppedCount"]?.status, .pass)
         XCTAssertEqual(byID["audio.files"]?.status, .pass)
+        XCTAssertEqual(byID["mic_remote_leakage"]?.status, .pass)
+        XCTAssertNotNil(byID["mic_remote_leakage"]?.value.objectValue?["vpio_channel_peaks"])
         XCTAssertEqual(byID["audio.alignment"]?.status, .pass)
         XCTAssertEqual(byID["delete.cascade"]?.status, .pass)
 
@@ -913,6 +915,131 @@ final class AppSelfCheckTests: XCTestCase {
         } else {
             XCTFail("Expected vpio_channel_peaks array")
         }
+    }
+
+    func testParseMicSourceMissingValueAndCaseInsensitivity() throws {
+        let lowerVpio = try XCTUnwrap(AppSelfCheckConfiguration.parse(arguments: ["Scribe", "--self-check", "--mic-source", "vpio"]))
+        XCTAssertEqual(lowerVpio.micSource, .vpio)
+
+        let upperScstream = try XCTUnwrap(AppSelfCheckConfiguration.parse(arguments: ["Scribe", "--self-check", "--mic-source", "SCSTREAM"]))
+        XCTAssertEqual(upperScstream.micSource, .scstream)
+
+        XCTAssertThrowsError(try AppSelfCheckConfiguration.parse(arguments: ["Scribe", "--self-check", "--mic-source"])) { error in
+            XCTAssertEqual(error as? AppSelfCheckCLIError, .missingValue(flag: "--mic-source"))
+        }
+    }
+
+    func testSelfCheckWithoutSaveAudioSkipsAudioFilesAndOmitsMicRemoteLeakage() async throws {
+        let context = try AppSelfCheckIsolatedContext(
+            workDirectoryURL: tempWorkDir,
+            permissionChecker: MockPermissionChecker(screenRecording: .granted, microphone: .granted),
+            tapAwareSessionManagerFactory: { _, _, _ in
+                let capture = MockCaptureService(script: [
+                    .remote(TimedBuffer.silence(frames: 1600, hostTime: 100)),
+                ])
+                let me = MockTranscriber(config: ASRConfig(engine: .whisper, speaker: .me))
+                let remote = MockTranscriber(
+                    config: ASRConfig(engine: .whisper, speaker: .remote),
+                    script: [Segment(speaker: .remote, start: 0.1, end: 0.4, text: "测试", isFinal: true)]
+                )
+                return (SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote), nil)
+            }
+        )
+        defer { context.shutdown() }
+
+        let config = AppSelfCheckConfiguration(
+            mode: .record,
+            workDirectoryURL: tempWorkDir,
+            durationSeconds: 0.2,
+            saveAudio: false
+        )
+        let runner = AppSelfCheckRunner(
+            configuration: config,
+            context: context,
+            sleeper: { _ in try? await Task.sleep(nanoseconds: 50_000_000) }
+        )
+        let report = try await runner.run()
+        let byID = Dictionary(uniqueKeysWithValues: report.checks.map { ($0.id, $0) })
+        XCTAssertEqual(byID["audio.files"]?.status, .skip)
+        XCTAssertNil(byID["mic_remote_leakage"])
+    }
+
+    func testEvaluateAudioFilesWithVPIOStartStopOverhead() {
+        let okMe = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.50, errorDescription: nil)
+        let okRemote = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.50, errorDescription: nil)
+
+        // VPIO 启停耗时 0.70 s，基础录制 3.00 s -> 有效目标 3.70 s，误差 0.20 s <= 0.50 s -> pass
+        let vpioPass = AppSelfCheckEvaluator.evaluateAudioFiles(
+            saveAudioEnabled: true,
+            targetDurationSec: 3.00 + 0.70,
+            meResult: okMe,
+            remoteResult: okRemote
+        )
+        XCTAssertEqual(vpioPass.status, .pass)
+
+        // VPIO 偏离有效目标 > 0.50 s (3.00 vs 3.70, Δ=0.70) -> fail
+        let shortMe = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.00, errorDescription: nil)
+        let shortRemote = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.00, errorDescription: nil)
+        let vpioFail = AppSelfCheckEvaluator.evaluateAudioFiles(
+            saveAudioEnabled: true,
+            targetDurationSec: 3.00 + 0.70,
+            meResult: shortMe,
+            remoteResult: shortRemote
+        )
+        XCTAssertEqual(vpioFail.status, .fail)
+
+        // scstream 无启停补偿，目标 3.00 s，文件 3.70 s (Δ=0.70 > 0.50) -> fail
+        let longMe = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.70, errorDescription: nil)
+        let longRemote = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.70, errorDescription: nil)
+        let scstreamFail = AppSelfCheckEvaluator.evaluateAudioFiles(
+            saveAudioEnabled: true,
+            targetDurationSec: 3.00,
+            meResult: longMe,
+            remoteResult: longRemote
+        )
+        XCTAssertEqual(scstreamFail.status, .fail)
+    }
+
+    func testEvaluateCrashRecoveryAudioPlayablePassAndFailureCases() {
+        let sampleSession = SessionRecord(id: UUID(), title: "恢复", startedAt: Date(), endedAt: Date(), engine: .whisper)
+        let passItems = AppSelfCheckEvaluator.evaluateRecoveryChecks(
+            unfinishedCount: 1,
+            segmentCount: 1,
+            recoveredSession: sampleSession,
+            hasAudioArtifactsOnDisk: true,
+            audioAvailability: .playable(hasMeTrack: true, hasRemoteTrack: true, warningMessage: nil),
+            audioDurationSec: 3.20,
+            expectedAudioDurationSec: 3.00,
+            cascadeSessionDeletedFromDB: true,
+            cascadeAudioDirectoryExistsAfterDelete: false
+        )
+        XCTAssertEqual(passItems.first(where: { $0.id == "recover.audio.playable" })?.status, .pass)
+
+        let overDiffItems = AppSelfCheckEvaluator.evaluateRecoveryChecks(
+            unfinishedCount: 1,
+            segmentCount: 1,
+            recoveredSession: sampleSession,
+            hasAudioArtifactsOnDisk: true,
+            audioAvailability: .playable(hasMeTrack: true, hasRemoteTrack: true, warningMessage: nil),
+            audioDurationSec: 1.00,
+            expectedAudioDurationSec: 3.00,
+            cascadeSessionDeletedFromDB: true,
+            cascadeAudioDirectoryExistsAfterDelete: false
+        )
+        XCTAssertEqual(overDiffItems.first(where: { $0.id == "recover.audio.playable" })?.status, .fail)
+
+        let unavailableItems = AppSelfCheckEvaluator.evaluateRecoveryChecks(
+            unfinishedCount: 1,
+            segmentCount: 1,
+            recoveredSession: sampleSession,
+            hasAudioArtifactsOnDisk: true,
+            audioAvailability: .unavailable(reason: "corrupted"),
+            audioDurationSec: nil,
+            expectedAudioDurationSec: 3.00,
+            cascadeSessionDeletedFromDB: true,
+            cascadeAudioDirectoryExistsAfterDelete: false
+        )
+        XCTAssertEqual(unavailableItems.first(where: { $0.id == "recover.audio.playable" })?.status, .fail)
     }
 }
 
