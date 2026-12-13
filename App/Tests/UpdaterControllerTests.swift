@@ -84,9 +84,9 @@ final class UpdaterControllerTests: XCTestCase {
         XCTAssertNil(controller.backend)
         XCTAssertFalse(controller.isUpdaterStarted)
         XCTAssertFalse(controller.canCheckForUpdates)
-        XCTAssertEqual(controller.unconfiguredStatusReason, "未配置更新源")
-        XCTAssertTrue(controller.menuDisplayTitle.contains("检查更新…"))
-        XCTAssertTrue(controller.menuDisplayTitle.contains("未配置更新源"))
+        XCTAssertEqual(controller.unconfiguredStatusReason, NSLocalizedString("未配置更新源", comment: ""))
+        XCTAssertTrue(controller.menuDisplayTitle.contains(NSLocalizedString("检查更新…", comment: "")))
+        XCTAssertTrue(controller.menuDisplayTitle.contains(NSLocalizedString("未配置更新源", comment: "")))
 
         // 调用 checkForUpdates 应安全无副作用
         controller.checkForUpdates()
@@ -116,7 +116,7 @@ final class UpdaterControllerTests: XCTestCase {
             XCTAssertFalse(factoryCalled)
             XCTAssertFalse(controller.isUpdaterStarted)
             XCTAssertFalse(controller.canCheckForUpdates)
-            XCTAssertEqual(controller.unconfiguredStatusReason, "未配置更新源")
+            XCTAssertEqual(controller.unconfiguredStatusReason, NSLocalizedString("未配置更新源", comment: ""))
         }
     }
 
@@ -150,7 +150,7 @@ final class UpdaterControllerTests: XCTestCase {
         XCTAssertFalse(mockBackend.automaticallyChecksForUpdates)
         XCTAssertTrue(controller.canCheckForUpdates)
         XCTAssertNil(controller.unconfiguredStatusReason)
-        XCTAssertEqual(controller.menuDisplayTitle, "检查更新…")
+        XCTAssertEqual(controller.menuDisplayTitle, NSLocalizedString("检查更新…", comment: ""))
 
         // 手动检查更新
         controller.checkForUpdates()
@@ -174,8 +174,8 @@ final class UpdaterControllerTests: XCTestCase {
         )
         XCTAssertFalse(unconfigured.isConfigured)
         XCTAssertFalse(unconfigured.isUpdaterStarted)
-        XCTAssertEqual(unconfigured.unconfiguredStatusReason, "未配置更新源")
-        XCTAssertTrue(unconfigured.menuDisplayTitle.contains("未配置更新源"))
+        XCTAssertEqual(unconfigured.unconfiguredStatusReason, NSLocalizedString("未配置更新源", comment: ""))
+        XCTAssertTrue(unconfigured.menuDisplayTitle.contains(NSLocalizedString("未配置更新源", comment: "")))
 
         // 2. 已配置但启动失败
         let validConfig = UpdaterConfiguration(
@@ -197,8 +197,8 @@ final class UpdaterControllerTests: XCTestCase {
         XCTAssertFalse(failed.isUpdaterStarted)
         XCTAssertFalse(failed.canCheckForUpdates)
         XCTAssertNotNil(failed.startupErrorDescription)
-        XCTAssertEqual(failed.unconfiguredStatusReason, "更新组件启动失败")
-        XCTAssertTrue(failed.menuDisplayTitle.contains("更新组件启动失败"))
+        XCTAssertEqual(failed.unconfiguredStatusReason, NSLocalizedString("更新组件启动失败", comment: ""))
+        XCTAssertTrue(failed.menuDisplayTitle.contains(NSLocalizedString("更新组件启动失败", comment: "")))
 
         // 3. 正常启动
         let started = UpdaterController(
@@ -209,6 +209,6 @@ final class UpdaterControllerTests: XCTestCase {
         XCTAssertTrue(started.isConfigured)
         XCTAssertTrue(started.isUpdaterStarted)
         XCTAssertNil(started.unconfiguredStatusReason)
-        XCTAssertEqual(started.menuDisplayTitle, "检查更新…")
+        XCTAssertEqual(started.menuDisplayTitle, NSLocalizedString("检查更新…", comment: ""))
     }
 }

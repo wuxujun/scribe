@@ -862,14 +862,15 @@ public final class AppModel {
                 updatingRecord.endedAt = endedAt
                 audioPath = await writer.finish(updating: &updatingRecord, in: repo)
                 let updatedID = updatingRecord.id
+                let resolvedAudioPath = audioPath
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     if let finishingSessionID {
                         self.finishingAudioSessionIDs.remove(finishingSessionID)
                         self.historyViewModel.updateFinishingAudioSessionIDs(self.finishingAudioSessionIDs)
                     }
-                    if let audioPath, self.currentSessionRecord?.id == updatedID {
-                        self.currentSessionRecord?.audioPath = audioPath
+                    if let resolvedAudioPath, self.currentSessionRecord?.id == updatedID {
+                        self.currentSessionRecord?.audioPath = resolvedAudioPath
                     }
                 }
             } else if let finishingSessionID {

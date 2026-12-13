@@ -106,7 +106,7 @@ final class HotwordStoreTests: XCTestCase {
         let dup = store.addHotwordInput("  scribecore ")
         XCTAssertEqual(dup.addedCount, 0)
         XCTAssertEqual(dup.duplicateCount, 1)
-        XCTAssertTrue(store.validationMessage?.contains("已存在") ?? false)
+        XCTAssertEqual(store.validationMessage, NSLocalizedString("已存在相同热词（不区分大小写）", comment: ""))
         XCTAssertEqual(store.hotwords.count, 1)
 
         await store.flushPendingWrites()
