@@ -6,11 +6,17 @@ import SwiftUI
 public struct AudioSettingsTab: View {
     @Bindable public var store: SettingsStore
     public let isRecordingActive: Bool
+    public let isMicSourceFallbackActive: Bool
     @State private var appSearchText: String = ""
 
-    public init(store: SettingsStore, isRecordingActive: Bool) {
+    public init(
+        store: SettingsStore,
+        isRecordingActive: Bool,
+        isMicSourceFallbackActive: Bool = false
+    ) {
         self.store = store
         self.isRecordingActive = isRecordingActive
+        self.isMicSourceFallbackActive = isMicSourceFallbackActive
     }
 
     public var body: some View {
@@ -201,6 +207,35 @@ public struct AudioSettingsTab: View {
                 Text(NSLocalizedString("戴耳机时麦克风不会录到扬声器外放的对方声音，开启此项将自动关闭串音去重。", comment: ""))
                     .font(.caption)
                     .foregroundColor(.secondary)
+
+                Divider()
+
+                Toggle(NSLocalizedString("启用外放防回声（VPIO）", comment: ""), isOn: $store.speakerEchoSuppression)
+                    .disabled(store.isWearingHeadphones)
+
+                Text(NSLocalizedString("使用系统级 VoiceProcessingIO 抑制扬声器外放回声（实测约可降低 8–10 dB 泄漏），可能略微影响麦克风音质。", comment: ""))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                if store.speakerEchoSuppression && !store.isWearingHeadphones {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundColor(.orange)
+                        Text(
+                            store.captureScopeMode == .allSystemAudio
+                                ? NSLocalizedString("当前为「全部系统声音」模式，开启防回声后仍建议保持适当音量或配合串音去重使用。", comment: "")
+                                : NSLocalizedString("当前为「只采集指定应用」模式，系统会针对扬声器播放进行回声消除。", comment: "")
+                        )
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                    }
+                }
+
+                if isMicSourceFallbackActive {
+                    Text(NSLocalizedString("VPIO 初始化失败，本次录制已自动回退为标准麦克风采集。", comment: ""))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
 
             Section {

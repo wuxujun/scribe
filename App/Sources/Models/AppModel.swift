@@ -97,6 +97,17 @@ public final class AppModel {
     /// ASRFactory 最近一次构建转写器产生的决策与回退原因。
     public private(set) var lastASRDecision: ASRFactoryDecision?
 
+    /// 本次录制是否发生了 VPIO 防回声初始化失败并自动回退到标准麦克风采集（F-15）。
+    public private(set) var isMicSourceFallbackActive: Bool = false
+
+    /// 当前会话是否实际启用了防回声（VPIO）采集（供菜单栏标签展示）。
+    public var isSpeakerEchoSuppressionActive: Bool {
+        (isRecording || isPaused)
+            && settingsStore.speakerEchoSuppression
+            && !settingsStore.isWearingHeadphones
+            && !isMicSourceFallbackActive
+    }
+
     /// 全局设置存储（所有设置的唯一入口）。
     public let settingsStore: SettingsStore
 
@@ -366,6 +377,7 @@ public final class AppModel {
         waitingForTargetAppsNotice = nil
         isUserInitiatedStopOrPause = false
         isEmptyAppsScopeRecording = false
+        isMicSourceFallbackActive = false
         presentedErrorKeys.removeAll()
         recentSegments.removeAll()
         mergedFinalSegmentsByID.removeAll()
@@ -938,6 +950,7 @@ public final class AppModel {
             break
         case let .error(scribeError):
             if Self.isMicSourceFallback(scribeError) {
+                isMicSourceFallbackActive = true
                 logger.notice("Mic source fell back to scstream: \(scribeError.localizedDescription, privacy: .public)")
             }
         }
@@ -1013,8 +1026,20 @@ public final class AppModel {
         return false
     }
 
+    /// 根据自检覆盖参数与会话配置快照决定麦克风采集源（自检覆盖优先，F-15）。
+    public nonisolated static func resolveMicSource(
+        snapshot: SessionConfigurationSnapshot,
+        override: MicSource? = nil
+    ) -> MicSource {
+        if let override {
+            return override
+        }
+        return snapshot.speakerEchoSuppression ? .vpio : .scstream
+    }
+
     private func handleRuntimeError(_ error: Error) {
         if let scribeError = error as? ScribeError, Self.isMicSourceFallback(scribeError) {
+            isMicSourceFallbackActive = true
             logger.notice("Mic source fell back to scstream: \(scribeError.localizedDescription, privacy: .public)")
             return
         }
@@ -1158,9 +1183,10 @@ public final class AppModel {
         onTranscriberBuilt?(meTranscriber)
         onTranscriberBuilt?(remoteTranscriber)
 
+        let micSource = resolveMicSource(snapshot: snapshot, override: micSourceOverride)
         let captureConfig = ScreenCaptureKitCapture.Configuration(
             microphoneDeviceID: snapshot.microphoneDeviceID,
-            micSource: micSourceOverride ?? .scstream
+            micSource: micSource
         )
         let crosstalkConfig = CrosstalkFilterConfiguration(
             isEnabled: snapshot.crosstalkEnabled,

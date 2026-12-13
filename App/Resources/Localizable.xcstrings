@@ -579,6 +579,23 @@
         }
       }
     },
+    "VPIO 初始化失败，本次录制已自动回退为标准麦克风采集。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VPIO failed to initialize; fell back to standard microphone capture for this session."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VPIO 初始化失败，本次录制已自动回退为标准麦克风采集。"
+          }
+        }
+      }
+    },
     "Whisper 参数": {
       "extractionState": "manual",
       "localizations": {
@@ -966,6 +983,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "会话状态转换无效（%@ → %@）"
+          }
+        }
+      }
+    },
+    "使用系统级 VoiceProcessingIO 抑制扬声器外放回声（实测约可降低 8–10 dB 泄漏），可能略微影响麦克风音质。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses system VoiceProcessingIO to suppress speaker echo (~8–10 dB leakage reduction in testing), which may slightly affect mic quality."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用系统级 VoiceProcessingIO 抑制扬声器外放回声（实测约可降低 8–10 dB 泄漏），可能略微影响麦克风音质。"
           }
         }
       }
@@ -1714,6 +1748,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "启用串音去重"
+          }
+        }
+      }
+    },
+    "启用外放防回声（VPIO）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Speaker Echo Suppression (VPIO)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用外放防回声（VPIO）"
           }
         }
       }
@@ -2581,6 +2632,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前为 ad-hoc 签名，每次重新构建都需要重新授权，见 App/README.md"
+          }
+        }
+      }
+    },
+    "当前为「全部系统声音」模式，开启防回声后仍建议保持适当音量或配合串音去重使用。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In All System Audio mode, keep speaker volume moderate or use alongside Crosstalk Suppression."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前为「全部系统声音」模式，开启防回声后仍建议保持适当音量或配合串音去重使用。"
+          }
+        }
+      }
+    },
+    "当前为「只采集指定应用」模式，系统会针对扬声器播放进行回声消除。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Selected Apps Only mode, echo cancellation targets speaker playback."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前为「只采集指定应用」模式，系统会针对扬声器播放进行回声消除。"
           }
         }
       }
@@ -6508,6 +6593,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "长度变化异常，已保留原文"
+          }
+        }
+      }
+    },
+    "防回声": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Echo Guard"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "防回声"
           }
         }
       }

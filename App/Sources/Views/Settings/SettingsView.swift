@@ -37,7 +37,8 @@ public struct SettingsView: View {
 
             AudioSettingsTab(
                 store: settingsStore,
-                isRecordingActive: appModel.hasActiveSession
+                isRecordingActive: appModel.hasActiveSession,
+                isMicSourceFallbackActive: appModel.isMicSourceFallbackActive
             )
             .tabItem {
                 Label(NSLocalizedString("音频", comment: ""), systemImage: "mic")

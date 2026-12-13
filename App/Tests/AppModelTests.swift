@@ -523,6 +523,27 @@ final class AppModelTests: XCTestCase {
         await model.stop()
         try await waitForCondition { model.sessionState == .idle }
     }
+
+    /// F-15: resolveMicSource（自检覆盖优先）与快照 speakerEchoSuppression && !isWearingHeadphones。
+    func testResolveMicSourceAndSpeakerEchoSuppressionSnapshot() {
+        let store = SettingsStore(repository: nil)
+        XCTAssertFalse(store.speakerEchoSuppression)
+        XCTAssertFalse(store.makeSessionConfiguration().speakerEchoSuppression)
+
+        store.speakerEchoSuppression = true
+        store.isWearingHeadphones = false
+        let snapOn = store.makeSessionConfiguration()
+        XCTAssertTrue(snapOn.speakerEchoSuppression)
+        XCTAssertEqual(AppModel.resolveMicSource(snapshot: snapOn, override: nil), .vpio)
+        XCTAssertEqual(AppModel.resolveMicSource(snapshot: snapOn, override: .scstream), .scstream)
+
+        // 戴耳机时快照关闭 speakerEchoSuppression，但自检覆盖仍优先
+        store.isWearingHeadphones = true
+        let snapHeadphones = store.makeSessionConfiguration()
+        XCTAssertFalse(snapHeadphones.speakerEchoSuppression)
+        XCTAssertEqual(AppModel.resolveMicSource(snapshot: snapHeadphones, override: nil), .scstream)
+        XCTAssertEqual(AppModel.resolveMicSource(snapshot: snapHeadphones, override: .vpio), .vpio)
+    }
 }
 
 private struct EmptyMicrophoneDeviceProvider: MicrophoneDeviceProviding {

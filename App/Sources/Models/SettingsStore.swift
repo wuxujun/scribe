@@ -52,6 +52,7 @@ public final class SettingsStore {
     public static let defaultIsWearingHeadphones: Bool = false
     public static let defaultCrosstalkEnabled: Bool = true
     public static let defaultCrosstalkSimilarityThreshold: Double = 0.8
+    public static let defaultSpeakerEchoSuppression: Bool = false
     public static let defaultCaptureScopeMode: CaptureScopeMode = .allSystemAudio
     public static let defaultCaptureTargetBundleIDs: [String] = []
 
@@ -273,6 +274,14 @@ public final class SettingsStore {
             }
             guard !isApplyingLoadedValues else { return }
             persist(crosstalkSimilarityThreshold, forKey: .crosstalkSimilarityThreshold)
+        }
+    }
+
+    /// 是否启用扬声器外放防回声（VPIO，默认 false；戴耳机时自动失效）。
+    public var speakerEchoSuppression: Bool = defaultSpeakerEchoSuppression {
+        didSet {
+            guard !isApplyingLoadedValues else { return }
+            persist(speakerEchoSuppression, forKey: .speakerEchoSuppression)
         }
     }
 
@@ -584,6 +593,7 @@ public final class SettingsStore {
             captureFilter: effectiveFilter,
             crosstalkEnabled: crosstalkEnabled,
             crosstalkSimilarityThreshold: crosstalkSimilarityThreshold,
+            speakerEchoSuppression: speakerEchoSuppression && !isWearingHeadphones,
             saveAudioRecording: saveAudioRecording,
             hotwords: hotwordStore.orderedWeightedHotwords
         )
@@ -691,6 +701,9 @@ public final class SettingsStore {
         if shouldApply(.crosstalkSimilarityThreshold) {
             let value = decode(Double.self, from: rawSettings[.crosstalkSimilarityThreshold], defaultValue: Self.defaultCrosstalkSimilarityThreshold, key: .crosstalkSimilarityThreshold)
             self.crosstalkSimilarityThreshold = min(max(value, 0.5), 0.95)
+        }
+        if shouldApply(.speakerEchoSuppression) {
+            self.speakerEchoSuppression = decode(Bool.self, from: rawSettings[.speakerEchoSuppression], defaultValue: Self.defaultSpeakerEchoSuppression, key: .speakerEchoSuppression)
         }
 
         if shouldApply(.subtitleMeColor) {

@@ -216,6 +216,8 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
     public var crosstalkEnabled: Bool
     /// 串音去重相似度阈值（0.5 ... 0.95）。
     public var crosstalkSimilarityThreshold: Double
+    /// 是否启用扬声器外放防回声（VPIO，仅在未戴耳机时生效）。
+    public var speakerEchoSuppression: Bool
     /// 是否保存录音文件（.m4a，默认 false）。
     public var saveAudioRecording: Bool
     /// 带权重的热词列表（按 weight 降序、同权重按字母序稳定排列，B-5）。
@@ -231,6 +233,7 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
         captureFilter: CaptureFilter = .allSystemAudio,
         crosstalkEnabled: Bool = true,
         crosstalkSimilarityThreshold: Double = 0.8,
+        speakerEchoSuppression: Bool = false,
         saveAudioRecording: Bool = false,
         hotwords: [WeightedHotword] = []
     ) {
@@ -243,6 +246,7 @@ public struct SessionConfigurationSnapshot: Sendable, Equatable {
         self.captureFilter = captureFilter
         self.crosstalkEnabled = crosstalkEnabled
         self.crosstalkSimilarityThreshold = crosstalkSimilarityThreshold
+        self.speakerEchoSuppression = speakerEchoSuppression
         self.saveAudioRecording = saveAudioRecording
         self.hotwords = HotwordStore.sortWeightedHotwords(hotwords)
     }
@@ -278,6 +282,7 @@ public enum SettingKey: String, CaseIterable, Sendable {
     case isWearingHeadphones = "audio.isWearingHeadphones"
     case crosstalkEnabled = "audio.crosstalkEnabled"
     case crosstalkSimilarityThreshold = "audio.crosstalkSimilarityThreshold"
+    case speakerEchoSuppression = "audio.speakerEchoSuppression"
 
     // 字幕
     case subtitleMeColor = "subtitle.meColor"

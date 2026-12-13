@@ -94,6 +94,15 @@ public struct MenuBarView: View {
 
                 Text(stateDisplayText(model.sessionState))
                     .font(.subheadline.bold())
+
+                if model.isSpeakerEchoSuppressionActive {
+                    Text(NSLocalizedString("防回声", comment: ""))
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                        .foregroundColor(.accentColor)
+                }
             }
 
             Spacer()
