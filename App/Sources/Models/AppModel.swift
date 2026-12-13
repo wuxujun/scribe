@@ -876,6 +876,11 @@ public final class AppModel {
                 logger.info(
                     "Removed retracted final segment from in-memory map (id=\(removedID.uuidString, privacy: .public), remainingCount=\(self.mergedFinalSegmentsByID.count, privacy: .public))"
                 )
+                if let recorder = self.sessionRecorder {
+                    enqueuePersistence {
+                        await recorder.deleteSegment(id: removedID)
+                    }
+                }
             }
         } else if mutation.isFinal, let segment = mutation.segment {
             mergedFinalSegmentsByID[segment.id] = segment

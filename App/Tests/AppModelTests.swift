@@ -144,7 +144,12 @@ final class AppModelTests: XCTestCase {
 
         let model = AppModel(
             sessionManagerFactory: {
-                SessionManager(captureService: capture, meTranscriber: me, remoteTranscriber: remote)
+                SessionManager(
+                    captureService: capture,
+                    meTranscriber: me,
+                    remoteTranscriber: remote,
+                    crosstalkConfiguration: CrosstalkFilterConfiguration(isEnabled: false)
+                )
             },
             permissionChecker: checker
         )

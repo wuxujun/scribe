@@ -135,4 +135,68 @@ final class AppModelRecorderTests: XCTestCase {
             model.sessionState == .idle
         }
     }
+
+    /// F-10: 串音去重事后撤回已落盘的 final 片段时，应从内存映射移除并经同一串行队列调用 recorder.deleteSegment(id:)。
+    func testRetractedFinalSegmentDeletesFromRecorder() async throws {
+        let recorder = MockSessionRecorder()
+        let meID = UUID()
+        let remoteID = UUID()
+
+        let meSegment = Segment(
+            id: meID,
+            speaker: .me,
+            start: 1.0,
+            end: 2.0,
+            text: "今天我们讨论一下项目进度",
+            isFinal: true
+        )
+        let remoteSegment = Segment(
+            id: remoteID,
+            speaker: .remote,
+            start: 1.05,
+            end: 2.05,
+            text: "今天我们讨论一下项目进度",
+            isFinal: true
+        )
+
+        let capture = MockCaptureService(script: [
+            .mic(TimedBuffer.silence(frames: 1600, hostTime: 100)),
+            .remote(TimedBuffer.silence(frames: 1600, hostTime: 200)),
+        ])
+        let me = MockTranscriber(
+            config: ASRConfig(engine: .whisper, speaker: .me),
+            script: [meSegment]
+        )
+        let remote = MockTranscriber(
+            config: ASRConfig(engine: .whisper, speaker: .remote),
+            script: [remoteSegment]
+        )
+        let checker = MockPermissionChecker(screenRecording: .granted, microphone: .granted)
+
+        let model = AppModel(
+            sessionManagerFactory: {
+                SessionManager(
+                    captureService: capture,
+                    meTranscriber: me,
+                    remoteTranscriber: remote,
+                    crosstalkConfiguration: CrosstalkFilterConfiguration(isEnabled: true)
+                )
+            },
+            permissionChecker: checker,
+            sessionRecorder: recorder
+        )
+
+        await model.start()
+        try await waitForCondition(timeoutSeconds: 6.5) {
+            recorder.recordedSegments.contains(where: { $0.id == remoteID })
+        }
+
+        await model.stop()
+        await model.waitForPendingPersistence()
+
+        XCTAssertNil(model.mergedFinalSegmentsByID[meID])
+        XCTAssertNotNil(model.mergedFinalSegmentsByID[remoteID])
+        XCTAssertFalse(recorder.recordedSegments.contains(where: { $0.id == meID }))
+        XCTAssertTrue(recorder.recordedSegments.contains(where: { $0.id == remoteID }))
+    }
 }

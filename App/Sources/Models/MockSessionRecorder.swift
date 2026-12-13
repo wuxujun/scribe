@@ -6,6 +6,7 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
     private let lock = NSLock()
     private var _activeSession: SessionRecord?
     private var _recordedSegments: [Segment] = []
+    private var _deletedSegmentIDs: [UUID] = []
     private var _endedAt: Date?
     private var _lastEndedAudioPath: String?
     private var _beginCount: Int = 0
@@ -20,6 +21,10 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
 
     public var recordedSegments: [Segment] {
         lock.withLock { _recordedSegments }
+    }
+
+    public var deletedSegmentIDs: [UUID] {
+        lock.withLock { _deletedSegmentIDs }
     }
 
     public var endedAt: Date? {
@@ -64,6 +69,16 @@ public final class MockSessionRecorder: SessionRecording, @unchecked Sendable {
             _recordedSegments.append(segment)
             if let last = _sessions.indices.last, !_sessions[last].ended {
                 _sessions[last].segments.append(segment)
+            }
+        }
+    }
+
+    public func deleteSegment(id: UUID) async {
+        lock.withLock {
+            _deletedSegmentIDs.append(id)
+            _recordedSegments.removeAll { $0.id == id }
+            for idx in _sessions.indices {
+                _sessions[idx].segments.removeAll { $0.id == id }
             }
         }
     }
