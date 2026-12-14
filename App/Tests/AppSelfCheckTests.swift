@@ -295,6 +295,7 @@ final class AppSelfCheckTests: XCTestCase {
         XCTAssertEqual(byID["segments.remote.final"]?.status, .pass)
         XCTAssertEqual(byID["persist.session"]?.status, .pass)
         XCTAssertEqual(byID["crosstalk.droppedCount"]?.status, .pass)
+        XCTAssertEqual(byID["mic_source_fallback"]?.status, .pass)
         XCTAssertEqual(byID["audio.files"]?.status, .pass)
         XCTAssertEqual(byID["mic_remote_leakage"]?.status, .pass)
         XCTAssertNotNil(byID["mic_remote_leakage"]?.value.objectValue?["vpio_channel_peaks"])
@@ -964,7 +965,7 @@ final class AppSelfCheckTests: XCTestCase {
         XCTAssertNil(byID["mic_remote_leakage"])
     }
 
-    func testEvaluateAudioFilesWithVPIOStartStopOverhead() {
+    func testEvaluateAudioFilesWithVPIOStartStopOverhead() throws {
         let okMe = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.50, errorDescription: nil)
         let okRemote = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.50, errorDescription: nil)
 
@@ -973,9 +974,42 @@ final class AppSelfCheckTests: XCTestCase {
             saveAudioEnabled: true,
             targetDurationSec: 3.00 + 0.70,
             meResult: okMe,
-            remoteResult: okRemote
+            remoteResult: okRemote,
+            actualRecordingDurationSec: 3.02,
+            micSource: .vpio,
+            captureStartDurationSec: 0.50,
+            captureStopDurationSec: 0.20,
+            captureStartedAt: Date(timeIntervalSince1970: 1000),
+            captureStoppedAt: Date(timeIntervalSince1970: 1003.22),
+            baseTargetDurationSec: 3.00
         )
         XCTAssertEqual(vpioPass.status, .pass)
+        XCTAssertTrue(vpioPass.detail.contains("实际录制=3.02s"))
+        XCTAssertTrue(vpioPass.detail.contains("启停耗时=vpio 0.70s (start=0.50s, stop=0.20s)"))
+        XCTAssertFalse(vpioPass.detail.contains("不计入目标"))
+        let vpioObj = try XCTUnwrap(vpioPass.value.objectValue)
+        XCTAssertEqual(vpioObj["actualRecordingDurationSec"]?.doubleValue ?? -1, 3.02, accuracy: 0.001)
+        XCTAssertEqual(vpioObj["effectiveTargetDurationSec"]?.doubleValue ?? -1, 3.70, accuracy: 0.001)
+        XCTAssertEqual(vpioObj["targetDurationSec"]?.doubleValue ?? -1, 3.00, accuracy: 0.001)
+        XCTAssertEqual(vpioObj["vpioStartStopDurationSec"]?.doubleValue ?? -1, 0.70, accuracy: 0.001)
+
+        // scstream 启停耗时不计入目标，detail 明确标注「不计入目标」
+        let scPass = AppSelfCheckEvaluator.evaluateAudioFiles(
+            saveAudioEnabled: true,
+            targetDurationSec: 3.00,
+            meResult: AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.10, errorDescription: nil),
+            remoteResult: AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.10, errorDescription: nil),
+            actualRecordingDurationSec: 3.01,
+            micSource: .scstream,
+            captureStartDurationSec: 0.20,
+            captureStopDurationSec: 0.05,
+            baseTargetDurationSec: 3.00
+        )
+        XCTAssertEqual(scPass.status, .pass)
+        XCTAssertTrue(scPass.detail.contains("实际录制=3.01s"))
+        XCTAssertTrue(scPass.detail.contains("启停耗时=scstream 0.25s (start=0.20s, stop=0.05s, 不计入目标)"))
+        let scObj = try XCTUnwrap(scPass.value.objectValue)
+        XCTAssertEqual(scObj["vpioStartStopDurationSec"], .null)
 
         // VPIO 偏离有效目标 > 0.50 s (3.00 vs 3.70, Δ=0.70) -> fail
         let shortMe = AudioFileInspectionResult(exists: true, canOpen: true, durationSec: 3.00, errorDescription: nil)
@@ -998,6 +1032,56 @@ final class AppSelfCheckTests: XCTestCase {
             remoteResult: longRemote
         )
         XCTAssertEqual(scstreamFail.status, .fail)
+    }
+
+    func testEvaluateMicSourceFallbackPassAndFallbackCases() throws {
+        let scPass = AppSelfCheckEvaluator.evaluateMicSourceFallback(
+            requestedMicSource: .scstream,
+            activeMicSource: .scstream,
+            fallbackReason: nil,
+            vpioChannelPeaks: []
+        )
+        XCTAssertEqual(scPass.id, "mic_source_fallback")
+        XCTAssertEqual(scPass.status, .pass)
+        XCTAssertTrue(scPass.detail.contains("未触发回退"))
+        let scObj = try XCTUnwrap(scPass.value.objectValue)
+        XCTAssertEqual(scObj["requestedMicSource"]?.stringValue, "scstream")
+        XCTAssertEqual(scObj["activeMicSource"]?.stringValue, "scstream")
+        XCTAssertEqual(scObj["didFallback"]?.boolValue, false)
+        XCTAssertEqual(scObj["fallbackReason"], .null)
+
+        let vpioPass = AppSelfCheckEvaluator.evaluateMicSourceFallback(
+            requestedMicSource: .vpio,
+            activeMicSource: .vpio,
+            fallbackReason: nil,
+            vpioChannelPeaks: [0.0628, 0.0628]
+        )
+        XCTAssertEqual(vpioPass.status, .pass)
+        XCTAssertTrue(vpioPass.detail.contains("VPIO 麦克风采集正常生效"))
+        let vpioObj = try XCTUnwrap(vpioPass.value.objectValue)
+        XCTAssertEqual(vpioObj["didFallback"]?.boolValue, false)
+        if case let .array(peaks)? = vpioObj["vpioChannelPeaks"] {
+            XCTAssertEqual(peaks.count, 2)
+        } else {
+            XCTFail("Expected vpioChannelPeaks array")
+        }
+
+        let fallbackFail = AppSelfCheckEvaluator.evaluateMicSourceFallback(
+            requestedMicSource: .vpio,
+            activeMicSource: .scstream,
+            fallbackReason: "VPIO mic capture failed, falling back to scstream: -10877",
+            vpioChannelPeaks: []
+        )
+        XCTAssertEqual(fallbackFail.status, .fail)
+        XCTAssertTrue(fallbackFail.detail.contains("回退至 scstream"))
+        let failObj = try XCTUnwrap(fallbackFail.value.objectValue)
+        XCTAssertEqual(failObj["requestedMicSource"]?.stringValue, "vpio")
+        XCTAssertEqual(failObj["activeMicSource"]?.stringValue, "scstream")
+        XCTAssertEqual(failObj["didFallback"]?.boolValue, true)
+        XCTAssertEqual(
+            failObj["fallbackReason"]?.stringValue,
+            "VPIO mic capture failed, falling back to scstream: -10877"
+        )
     }
 
     func testEvaluateCrashRecoveryAudioPlayablePassAndFailureCases() {

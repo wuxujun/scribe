@@ -736,7 +736,14 @@ public enum AppSelfCheckEvaluator {
         targetDurationSec: Double,
         meResult: AudioFileInspectionResult?,
         remoteResult: AudioFileInspectionResult?,
-        toleranceSec: Double = AppSelfCheckAudioInspector.defaultDurationToleranceSec
+        toleranceSec: Double = AppSelfCheckAudioInspector.defaultDurationToleranceSec,
+        actualRecordingDurationSec: Double? = nil,
+        micSource: MicSource? = nil,
+        captureStartDurationSec: Double? = nil,
+        captureStopDurationSec: Double? = nil,
+        captureStartedAt: Date? = nil,
+        captureStoppedAt: Date? = nil,
+        baseTargetDurationSec: Double? = nil
     ) -> SelfCheckItem {
         guard saveAudioEnabled else {
             return SelfCheckItem(
@@ -764,8 +771,23 @@ public enum AppSelfCheckEvaluator {
         let remoteOK = remoteResult.exists && remoteResult.canOpen && remoteDiff <= toleranceSec
         let isPass = meOK && remoteOK
 
+        let baseTarget = baseTargetDurationSec ?? targetDurationSec
+        let vpioStartStopDurationSec: Double? = (micSource == .vpio)
+            ? ((captureStartDurationSec ?? 0) + (captureStopDurationSec ?? 0))
+            : nil
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
         let value: SelfCheckJSONValue = .object([
-            "targetDurationSec": .double(roundMillis(targetDurationSec)),
+            "targetDurationSec": .double(roundMillis(baseTarget)),
+            "effectiveTargetDurationSec": .double(roundMillis(targetDurationSec)),
+            "actualRecordingDurationSec": actualRecordingDurationSec.map { .double(roundMillis($0)) } ?? .null,
+            "captureStartDurationSec": captureStartDurationSec.map { .double(roundMillis($0)) } ?? .null,
+            "captureStopDurationSec": captureStopDurationSec.map { .double(roundMillis($0)) } ?? .null,
+            "captureStartedAt": captureStartedAt.map { .string(iso.string(from: $0)) } ?? .null,
+            "captureStoppedAt": captureStoppedAt.map { .string(iso.string(from: $0)) } ?? .null,
+            "micSource": micSource.map { .string($0.rawValue) } ?? .null,
+            "vpioStartStopDurationSec": vpioStartStopDurationSec.map { .double(roundMillis($0)) } ?? .null,
             "me": .object([
                 "exists": .bool(meResult.exists),
                 "canOpen": .bool(meResult.canOpen),
@@ -782,14 +804,34 @@ public enum AppSelfCheckEvaluator {
             ])
         ])
 
+        let timingSuffix: String
+        if let actualRecordingDurationSec {
+            let sourceLabel = micSource?.rawValue ?? "scstream"
+            let startDur = captureStartDurationSec ?? 0
+            let stopDur = captureStopDurationSec ?? 0
+            let totalDur = startDur + stopDur
+            let note = (micSource == .vpio) ? "" : ", 不计入目标"
+            timingSuffix = String(
+                format: " [实际录制=%.2fs, 启停耗时=%@ %.2fs (start=%.2fs, stop=%.2fs%@)]",
+                actualRecordingDurationSec,
+                sourceLabel,
+                totalDur,
+                startDur,
+                stopDur,
+                note
+            )
+        } else {
+            timingSuffix = ""
+        }
+
         return SelfCheckItem(
             id: "audio.files",
             status: isPass ? .pass : .fail,
             value: value,
             threshold: .object(["maxAbsDurationDiffSec": .double(toleranceSec)]),
-            detail: isPass
+            detail: (isPass
                 ? String(
-                    format: "me.m4a (%.2fs, Δ=%.2fs) 与 remote.m4a (%.2fs, Δ=%.2fs) 均存在可读且与录制时长 (%.2fs) 差 ≤ %.2fs",
+                    format: "me.m4a (%.2fs, Δ=%.2fs) 与 remote.m4a (%.2fs, Δ=%.2fs) 均存在可读且与目标时长 (%.2fs) 差 ≤ %.2fs",
                     meResult.durationSec,
                     meDiff,
                     remoteResult.durationSec,
@@ -809,7 +851,7 @@ public enum AppSelfCheckEvaluator {
                     remoteDiff,
                     targetDurationSec,
                     toleranceSec
-                )
+                )) + timingSuffix
         )
     }
 
@@ -1233,6 +1275,47 @@ public enum AppSelfCheckEvaluator {
         }
     }
 
+    /// 评估 `mic_source_fallback`（F-14：记录 `requestedMicSource`、`activeMicSource`、`fallbackReason`、`vpioChannelPeaks`；未回退时 `pass` 且说明）。
+    public static func evaluateMicSourceFallback(
+        requestedMicSource: MicSource,
+        activeMicSource: MicSource,
+        fallbackReason: String?,
+        vpioChannelPeaks: [Float]
+    ) -> SelfCheckItem {
+        let trimmedReason = fallbackReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveReason = (trimmedReason?.isEmpty == false) ? trimmedReason : nil
+        let didFallback = (requestedMicSource != activeMicSource) || (effectiveReason != nil)
+        let status: SelfCheckStatus = didFallback ? .fail : .pass
+        let peaksValue: SelfCheckJSONValue = vpioChannelPeaks.isEmpty
+            ? .null
+            : .array(vpioChannelPeaks.map { .double(Double($0)) })
+        let value: SelfCheckJSONValue = .object([
+            "requestedMicSource": .string(requestedMicSource.rawValue),
+            "activeMicSource": .string(activeMicSource.rawValue),
+            "didFallback": .bool(didFallback),
+            "fallbackReason": effectiveReason.map { .string($0) } ?? .null,
+            "vpioChannelPeaks": peaksValue
+        ])
+
+        let detail: String
+        if didFallback {
+            detail = "请求麦克风源 \(requestedMicSource.rawValue) 回退至 \(activeMicSource.rawValue): \(effectiveReason ?? "VPIO 启动失败")"
+        } else if activeMicSource == .vpio {
+            let peaksText = vpioChannelPeaks.map { String(format: "%.4f", $0) }.joined(separator: ", ")
+            detail = "VPIO 麦克风采集正常生效 (activeMicSource=\(activeMicSource.rawValue), peaks=[\(peaksText)])"
+        } else {
+            detail = "使用麦克风源 \(activeMicSource.rawValue)，未触发回退"
+        }
+
+        return SelfCheckItem(
+            id: "mic_source_fallback",
+            status: status,
+            value: value,
+            threshold: .null,
+            detail: detail
+        )
+    }
+
     /// 评估 `--save-audio` 时的 `mic_remote_leakage`（使用 `CaptureLeakageAnalyzer` 库值计算 dBFS 并附带 `vpio_channel_peaks`）。
     public static func evaluateMicRemoteLeakage(
         meAudioURL: URL,
@@ -1298,9 +1381,16 @@ public final class TimingAudioCaptureService: AudioCaptureService, @unchecked Se
     private let lock = NSLock()
     private var _startDurationSec: TimeInterval = 0
     private var _stopDurationSec: TimeInterval = 0
+    private var _startMonotonic: ContinuousClock.Instant?
+    private var _startedAt: Date?
+    private var _stoppedAt: Date?
+    private var _actualRecordingDurationSec: TimeInterval?
 
     public var startDurationSec: TimeInterval { lock.withLock { _startDurationSec } }
     public var stopDurationSec: TimeInterval { lock.withLock { _stopDurationSec } }
+    public var startedAt: Date? { lock.withLock { _startedAt } }
+    public var stoppedAt: Date? { lock.withLock { _stoppedAt } }
+    public var actualRecordingDurationSec: TimeInterval? { lock.withLock { _actualRecordingDurationSec } }
     public var totalStartStopOverheadSec: TimeInterval {
         lock.withLock { _startDurationSec + _stopDurationSec }
     }
@@ -1326,9 +1416,15 @@ public final class TimingAudioCaptureService: AudioCaptureService, @unchecked Se
         let startAt = ContinuousClock.now
         do {
             try await underlying.start(filter: filter)
-            let elapsed = startAt.duration(to: .now)
+            let nowMonotonic = ContinuousClock.now
+            let nowDate = Date()
+            let elapsed = startAt.duration(to: nowMonotonic)
             let sec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-            lock.withLock { _startDurationSec = sec }
+            lock.withLock {
+                _startDurationSec = sec
+                _startMonotonic = nowMonotonic
+                _startedAt = nowDate
+            }
         } catch {
             let elapsed = startAt.duration(to: .now)
             let sec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
@@ -1347,10 +1443,23 @@ public final class TimingAudioCaptureService: AudioCaptureService, @unchecked Se
 
     public func stop() async {
         let stopAt = ContinuousClock.now
+        let recordingSec: TimeInterval? = lock.withLock {
+            guard let startMonotonic = _startMonotonic else { return nil }
+            let d = startMonotonic.duration(to: stopAt)
+            return Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+        }
         await underlying.stop()
-        let elapsed = stopAt.duration(to: .now)
+        let endMonotonic = ContinuousClock.now
+        let stoppedDate = Date()
+        let elapsed = stopAt.duration(to: endMonotonic)
         let sec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-        lock.withLock { _stopDurationSec = sec }
+        lock.withLock {
+            _stopDurationSec = sec
+            _stoppedAt = stoppedDate
+            if let recordingSec {
+                _actualRecordingDurationSec = recordingSec
+            }
+        }
     }
 }
 
@@ -1768,6 +1877,22 @@ public final class AppSelfCheckRunner {
         // crosstalk.droppedCount
         checks.append(AppSelfCheckEvaluator.evaluateCrosstalkDroppedCount(model.lastCrosstalkDroppedCount))
 
+        // mic_source_fallback
+        let requestedMicSource = AppModel.resolveMicSource(
+            snapshot: store.makeSessionConfiguration(),
+            override: configuration.micSource
+        )
+        let timingCapture = context.timingCaptureBox.latest
+        let activeMicSource = timingCapture?.activeMicSource
+            ?? (model.isMicSourceFallbackActive ? .scstream : requestedMicSource)
+        let vpioPeaks = timingCapture?.vpioChannelPeaks ?? []
+        checks.append(AppSelfCheckEvaluator.evaluateMicSourceFallback(
+            requestedMicSource: requestedMicSource,
+            activeMicSource: activeMicSource,
+            fallbackReason: model.micSourceFallbackReason,
+            vpioChannelPeaks: vpioPeaks
+        ))
+
         // audio.files & audio.alignment
         let sessionAudioDir = AudioArchiveWriter.sessionDirectoryURL(
             for: sessionID,
@@ -1779,19 +1904,24 @@ public final class AppSelfCheckRunner {
         if configuration.saveAudio {
             let meInspect = AppSelfCheckAudioInspector.inspectAudioFile(at: meAudioURL)
             let remoteInspect = AppSelfCheckAudioInspector.inspectAudioFile(at: remoteAudioURL)
-            let activeMicSource = context.timingCaptureBox.latest?.activeMicSource ?? configuration.micSource ?? .scstream
             let startStopOverhead = (activeMicSource == .vpio)
-                ? (context.timingCaptureBox.latest?.totalStartStopOverheadSec ?? 0)
+                ? (timingCapture?.totalStartStopOverheadSec ?? 0)
                 : 0
             let audioFilesTargetDuration = configuration.durationSeconds + startStopOverhead
             checks.append(AppSelfCheckEvaluator.evaluateAudioFiles(
                 saveAudioEnabled: true,
                 targetDurationSec: audioFilesTargetDuration,
                 meResult: meInspect,
-                remoteResult: remoteInspect
+                remoteResult: remoteInspect,
+                actualRecordingDurationSec: timingCapture?.actualRecordingDurationSec,
+                micSource: activeMicSource,
+                captureStartDurationSec: timingCapture?.startDurationSec,
+                captureStopDurationSec: timingCapture?.stopDurationSec,
+                captureStartedAt: timingCapture?.startedAt,
+                captureStoppedAt: timingCapture?.stoppedAt,
+                baseTargetDurationSec: configuration.durationSeconds
             ))
 
-            let vpioPeaks = context.timingCaptureBox.latest?.vpioChannelPeaks ?? []
             checks.append(AppSelfCheckEvaluator.evaluateMicRemoteLeakage(
                 meAudioURL: meAudioURL,
                 remoteAudioURL: remoteAudioURL,

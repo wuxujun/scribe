@@ -99,6 +99,8 @@ public final class AppModel {
 
     /// 本次录制是否发生了 VPIO 防回声初始化失败并自动回退到标准麦克风采集（F-15）。
     public private(set) var isMicSourceFallbackActive: Bool = false
+    /// VPIO 回退至 `scstream` 的原因描述（F-14 自检报告使用）。
+    public private(set) var micSourceFallbackReason: String?
 
     /// 当前会话是否实际启用了防回声（VPIO）采集（供菜单栏标签展示）。
     public var isSpeakerEchoSuppressionActive: Bool {
@@ -381,6 +383,7 @@ public final class AppModel {
         isUserInitiatedStopOrPause = false
         isEmptyAppsScopeRecording = false
         isMicSourceFallbackActive = false
+        micSourceFallbackReason = nil
         presentedErrorKeys.removeAll()
         recentSegments.removeAll()
         mergedFinalSegmentsByID.removeAll()
@@ -969,8 +972,9 @@ public final class AppModel {
         case .permissionLost:
             break
         case let .error(scribeError):
-            if Self.isMicSourceFallback(scribeError) {
+            if let reason = Self.micSourceFallbackReason(from: scribeError) {
                 isMicSourceFallbackActive = true
+                micSourceFallbackReason = reason
                 logger.notice("Mic source fell back to scstream: \(scribeError.localizedDescription, privacy: .public)")
             }
         }
@@ -1038,12 +1042,18 @@ public final class AppModel {
         }
     }
 
+    /// 若 `ScribeError` 为 VPIO 麦克风采集失败并自动回退至 `scstream` 的通知，返回原因描述（F-14）。
+    public static func micSourceFallbackReason(from error: ScribeError) -> String? {
+        if case let .deviceUnavailable(message) = error,
+           message.hasPrefix("VPIO mic capture failed, falling back to scstream") {
+            return message
+        }
+        return nil
+    }
+
     /// 判断 `ScribeError` 是否为 VPIO 麦克风采集失败并自动回退至 `scstream` 的通知（F-14）。
     public static func isMicSourceFallback(_ error: ScribeError) -> Bool {
-        if case let .deviceUnavailable(message) = error {
-            return message.hasPrefix("VPIO mic capture failed, falling back to scstream")
-        }
-        return false
+        micSourceFallbackReason(from: error) != nil
     }
 
     /// 根据自检覆盖参数与会话配置快照决定麦克风采集源（自检覆盖优先，F-15）。
@@ -1058,8 +1068,10 @@ public final class AppModel {
     }
 
     private func handleRuntimeError(_ error: Error) {
-        if let scribeError = error as? ScribeError, Self.isMicSourceFallback(scribeError) {
+        if let scribeError = error as? ScribeError,
+           let reason = Self.micSourceFallbackReason(from: scribeError) {
             isMicSourceFallbackActive = true
+            micSourceFallbackReason = reason
             logger.notice("Mic source fell back to scstream: \(scribeError.localizedDescription, privacy: .public)")
             return
         }
