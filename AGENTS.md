@@ -34,6 +34,12 @@
 16. 生命周期约定:`SessionManager`、采集与转写实例一次性使用(每次录制新建);`SessionRecorder` 可复用
     (begin → record* → end → begin …)。App 在会话 `.done` 且合并流消费完之后才调用 recorder.end。
 17. 日志中的错误描述使用 `privacy: .public`(不含转写文本),便于现场诊断;丢弃类日志须限频或汇总。
+18. 版本控制与防丢(KI-14,2026-12-10 事故后新增):
+    - 开工前 `git status` 必须干净;有他人未提交改动时先停下说明,不得覆盖或丢弃。
+    - 每个任务(含修订)验收通过后立即 `git add` 本任务文件并提交,提交信息以任务号开头(如 `R-C4: …`、`F-17: …`);不得多个任务攒到一起再提交。
+    - 禁止在工作区不干净时执行任何改写历史或丢弃改动的命令:`git filter-repo`、`git filter-branch`、`git reset --hard`、`git checkout .` / `git restore .`、`git clean -fd`、`git stash drop` 等;确需执行时先提交或备份,并在回复中说明。
+    - 构建 / 打包 / 自检输出只能放在已被 .gitignore 忽略的路径(`build/`、`DerivedData/`、`Release/internal/`、`Release/dist/`、`Release/build/`、`SelfCheck/`、`Packages/*/.build/`);新增输出目录必须先加入 .gitignore。提交前核对 `git status` 中无构建产物,不得对整个仓库盲目 `git add -A`。
+    - 单个文件 > 5 MB 不得提交(GitHub 上限 100 MB);素材与模型放已忽略目录。
 
 ## 2. 目录结构与归属
 
@@ -265,6 +271,7 @@ CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
 - 公共 API 有文档注释。
 - 无音频线程阻塞(用 Instruments 或日志耗时验证)。
 - PR 描述包含:做了什么、怎么验证、已知限制。
+- 已按第 1 节第 18 条单独提交(回复中给出 commit hash),`git status` 干净,无构建产物入库。
 
 ## 8. 手测场景(集成阶段)
 
@@ -297,6 +304,6 @@ CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
 输入:{依赖产物}
 输出:{文件/类型}
 验收:{验收标准}
-要求:遵守第 1 节全局约束;完成后运行 swift build && swift test,并在回复中列出变更文件、验证结果、已知限制。
+要求:遵守第 1 节全局约束(尤其第 18 条:开工前 git status 干净、验收后立即单独提交、构建输出只放已忽略路径);完成后运行 swift build && swift test,并在回复中列出变更文件、验证结果、已知限制与 commit hash。
 遇到接口不符合需要变更 ScribeCore 时,不要自行修改,提出变更请求说明原因。
 ```
