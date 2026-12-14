@@ -128,7 +128,7 @@ struct CaptureDemo {
             micSource: micSource,
             vpioDucking: vpioDucking
         )
-        let analyzeLeakage = args.contains("--leakage") || micSourceRaw != nil
+        let analyzeLeakage = args.contains("--self-check") || args.contains("--leakage") || micSourceRaw != nil
         return (config, analyzeLeakage)
     }
 

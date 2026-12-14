@@ -643,4 +643,29 @@ final class SelfCheckTests: XCTestCase {
         XCTAssertTrue(remoteItem.detail.contains("rawCallbackPeak=0.125000"))
         XCTAssertTrue(remoteItem.detail.contains("原始回调非零"))
     }
+
+    func testEvaluatorAppendsMicRemoteLeakageWhenProvided() throws {
+        let leakage = CaptureLeakageAnalyzer.analyze(
+            meSamples: [Float](repeating: 0.01, count: 16_000),
+            remoteSamples: [Float](repeating: 0.1, count: 16_000),
+            sampleRate: 16_000,
+            micSource: "scstream"
+        )
+        let input = CaptureSelfCheckInput(
+            requestedDurationSec: 1,
+            actualElapsedSec: 1.0,
+            expectMic: true,
+            expectRemote: true,
+            permissionStatus: PermissionStatus(screenRecording: .granted, microphone: .granted),
+            micStream: StreamMetrics(bufferCount: 10, totalFrames: 16000, sampleRate: 16000, wavDurationSec: 1.0),
+            remoteStream: StreamMetrics(bufferCount: 10, totalFrames: 16000, sampleRate: 16000, wavDurationSec: 1.0),
+            micLevels: LevelChannelMetrics(sampleCount: 10, maxRMS: 0.01, nonZeroCount: 10),
+            remoteLevels: LevelChannelMetrics(sampleCount: 10, maxRMS: 0.1, nonZeroCount: 10),
+            leakageMetrics: leakage
+        )
+        let report = CaptureSelfCheckEvaluator.evaluate(input)
+        let item = try XCTUnwrap(report.checks.first(where: { $0.id == "mic_remote_leakage" }))
+        XCTAssertEqual(item.status, .pass)
+        XCTAssertTrue(item.detail.contains("source=scstream"))
+    }
 }
