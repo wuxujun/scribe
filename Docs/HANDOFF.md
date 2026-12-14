@@ -131,3 +131,4 @@
 - 2026-12-13 R-fix ✅(R-fix-A 14b0b05、R-fix-F 630924d):CaptureDemo 自检默认输出 mic_remote_leakage;App 补 mic_source_fallback 与 audio.files 实际录制 / 启停耗时 detail(App 158、ScribeCapture 65 测试)。全量自检 77 pass / 0 fail,恢复至丢失前水平,**KI-14 关闭**。待重新打内部包。
 - 2026-12-13 重做后内部包 ✅:Scripts/package-internal.sh --offline,签名 / Hardened Runtime / entitlements 仅 audio-input / x86_64 arm64 校验通过;Release/internal/Scribe-1.0.0-1-internal.dmg 12 MB,sha256 21918bfd…e322(含 12-08 ~ 12-10 全部功能)。注意:与 12-11 / 12-13 早先作废包同名同版本(1.0.0 build 1),分发时以 sha256 区分;建议后续发布前递增 CFBundleVersion。
 - 2026-12-13 Info.plist CFBundleVersion 1 → 2(Agent-0),下次内部包为 Scribe-1.0.0-2-internal.dmg;派发 G-8(Agent-G,--bump-build / --version / 同名检查 / --clean / --keep-archive / 构建信息 txt),待回复。
+- 2026-12-13 G-8 ✅ 验收关闭(b0de86e):`--offline --clean` 生成 Scribe-1.0.0-2-internal.dmg(sha256 0bbebff0…4096,Commit 8a6f350 无 -dirty,释放 1.26 GB,Release/internal 仅剩 dmg / sha256 / txt);同名重复打包报错 exit=1。**build 2 为当前可分发内部包**(含 12-08 ~ 12-10 全部功能)。
