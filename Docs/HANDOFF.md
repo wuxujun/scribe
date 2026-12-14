@@ -122,9 +122,10 @@
 | R-D | deleteSegment → D-7 | ✅ 2026-12-13 已提交(ScribeStorage 98 测试) |
 | R-F | F-10 → F-11 → F-12 → F-13 → F-14 → F-15 → D-7b → F-16 复核 | ✅ 2026-12-13 8 个提交 + R-F-tests(884039f),App 157 测试恢复至丢失前水平 |
 | R-G | G-6 | ✅ 2026-12-13 已提交(c9bf4c7) |
-| 回归 | selfcheck.sh --speaker-test --speaker-aec | 全部完成后 |
+| 回归 | selfcheck.sh --speaker-test --speaker-aec | ✅ 2026-12-13 77 pass / 0 fail(SelfCheck/20261213-172308) |
 - 2026-12-13 推送事故:手动打包目录 Release/dist/dd(非 DerivedData 名)未被忽略,被 git add -A 提交,含 226 MB 包文件被 GitHub 拒绝。已 reset --soft origin/main 重排提交,.gitignore 增加 Release/dist/ 与 Release/internal/,推送成功(HEAD = origin/main)。规则:打包 / 构建输出目录必须位于已忽略路径;提交前 `git status` 核对无产物。
 - 2026-12-13 派发 R-F-tests(Agent-F,补回 App 回归测试至 ≥ 157)与 R-G6(Agent-G,selfcheck.sh 外放对照),可并行;完成后全量回归。
 - 2026-12-13 R-F-tests ✅(Agent-F,884039f):补回 23 个回归测试,App 157 测试全过;附带改动:handleSegmentMutation 改 internal(可测性)、scheduleAudioRecoveryIfNeeded 在刷新播放器前移除 recovering 标记(修复完成后详情立即可播放)。待 R-G6 后全量回归。
 - 2026-12-13 R-G6 ✅(Agent-G,c9bf4c7):selfcheck.sh 第 8 步 --save-audio,--speaker-aec 跑 8b(vpio),summary 并列 scstream / vpio 与 quiet_me 差值(KI-13),--include-transcript 截断 me ≤ 80 字。重做批次代码全部完成,待全量回归。
 - 2026-12-13 重做后全量回归 ✅ 功能全 PASS(SelfCheck/20261213-065449,73 pass / 0 fail / 2 skip):capture levels.remote maxRMS 0.194;app audio.files 通过;recover.audio.playable Δ 0.34 s;8 / 8b quiet_me -56.6 / -74.0(Δ -17.4 dB),remote -18.0 / -26.4(KI-13)。与丢失前 77 项相比缺 4 项报告(app / speaker / speaker-aec 的 mic_source_fallback、capture 的 mic_remote_leakage)及 audio.files 启停耗时 detail,已派 R-fix;补齐后关闭 KI-14 并重新打包。
+- 2026-12-13 R-fix ✅(R-fix-A 14b0b05、R-fix-F 630924d):CaptureDemo 自检默认输出 mic_remote_leakage;App 补 mic_source_fallback 与 audio.files 实际录制 / 启停耗时 detail(App 158、ScribeCapture 65 测试)。全量自检 77 pass / 0 fail,恢复至丢失前水平,**KI-14 关闭**。待重新打内部包。
