@@ -147,8 +147,21 @@ Scripts/package-internal.sh --fresh-packages
 
 # 离线模式（传递 -disableAutomaticPackageResolution，缓存缺失时直接报错而非联网）
 Scripts/package-internal.sh --offline
+
+# 递增 build 号、离线构建并在校验后清理中间产物（仅保留 dmg / sha256 / txt，不删 build/SourcePackages）
+Scripts/package-internal.sh --bump-build --offline --clean
+
+# 指定版本号并清理，同时保留 Scribe.xcarchive（保留 dSYM 便于符号化崩溃日志）
+Scripts/package-internal.sh --version 1.0.1 --bump-build --clean --keep-archive
+
+# 同名 DMG 已存在时强制覆盖
+Scripts/package-internal.sh --force --offline --clean
 ```
 
+- **版本号与防重名**：
+  - `--bump-build`：打包前将 `App/Resources/Info.plist` 的 `CFBundleVersion` 加 1（仅接受纯整数），不自动提交 git；结束时提示单独提交并输出 `git diff --stat App/Resources/Info.plist`。
+  - `--version <x.y.z>`：可选，同时设置 `CFBundleShortVersionString`。
+  - 开始构建前会检查 `Release/internal/` 是否已存在同名 `Scribe-<version>-<build>-internal.dmg`，存在则报错退出，需使用 `--bump-build` 或 `--force` 覆盖。
 - **依赖缓存与离线说明**：
   - 脚本默认通过 `-clonedSourcePackagesDirPath` 复用仓库 `build/SourcePackages`（不存在时自动创建并拉取），避免每次在 `Release/internal/DerivedData` 重新下载全部依赖。
   - 若需验证从零拉取，可加 `--fresh-packages`（使用 `Release/internal/SourcePackages`）。
@@ -158,7 +171,8 @@ Scripts/package-internal.sh --offline
 - **产物**（位于 `Release/internal/`）：
   - `Scribe-<version>-<build>-internal.dmg`（卷名 `Scribe`，内含 `Scribe.app`、`/Applications` 快捷方式与中英文 `安装说明.txt`）
   - `Scribe-<version>-<build>-internal.dmg.sha256`
-  - `Scribe.app`、`Scribe.xcarchive`
+  - `Scribe-<version>-<build>-internal.txt`（记录版本、build、git commit hash、构建时间与 sha256；工作区不干净时 commit 追加 `-dirty` 并警告）
+  - 默认保留 `DerivedData`、`Scribe.xcarchive`、`Scribe.app`；加上 `--clean` 在 DMG 与 sha256 生成并校验后删除上述中间产物并打印释放空间（`--keep-archive` 可保留 `Scribe.xcarchive`；构建失败不清理以保留现场；`build/SourcePackages` 不会被删除）
 - **另一台 Mac 安装步骤**：
   1. 双击挂载 DMG，将 `Scribe.app` 拖入 `/Applications`。
   2. 首次打开因未公证会被 Gatekeeper 拦截：打开「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/Scribe.app`。

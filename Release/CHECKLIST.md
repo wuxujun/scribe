@@ -133,7 +133,20 @@ Scripts/appcast.sh
 
   # 离线模式（传递 -disableAutomaticPackageResolution，缓存缺失时直接报错）
   Scripts/package-internal.sh --offline
+
+  # 递增 build 号、离线构建并在校验后清理中间产物（仅保留 dmg / sha256 / txt）
+  Scripts/package-internal.sh --bump-build --offline --clean
+
+  # 指定版本号并清理，同时保留 Scribe.xcarchive（保留 dSYM）
+  Scripts/package-internal.sh --version 1.0.1 --bump-build --clean --keep-archive
+
+  # 同名 DMG 已存在时强制覆盖
+  Scripts/package-internal.sh --force --offline --clean
   ```
+- **版本号与防重名**：
+  - `--bump-build`：打包前将 `App/Resources/Info.plist` 的 `CFBundleVersion` 加 1（仅接受纯整数），不自动 git 提交；结束后提示单独提交并显示 `git diff --stat App/Resources/Info.plist`。
+  - `--version <x.y.z>`：可选，同时设置 `CFBundleShortVersionString`（校验格式）。
+  - 开始时检查 `Release/internal/` 下是否已存在同名 `Scribe-<version>-<build>-internal.dmg`，存在则报错退出，需使用 `--bump-build` 或 `--force` 覆盖。
 - **依赖缓存与离线行为**：
   - 默认通过 `-clonedSourcePackagesDirPath` 共用仓库 `build/SourcePackages`（不存在时自动创建并拉取），避免每次重建 `Release/internal/DerivedData` 重复拉取依赖。
   - `--offline` 会传递 `-disableAutomaticPackageResolution`：若缓存缺失直接报错不联网；若 `Package.resolved` 版本与本地缓存不一致，`xcodebuild` 会报依赖解析失败而非自动联网更新（需在联网环境去掉 `--offline` 或用 `--fresh-packages` 刷新，或用 `--source-packages` 指定匹配缓存）。
@@ -141,7 +154,8 @@ Scripts/appcast.sh
 - **产物目录**：`Release/internal/`（不污染 `build/` 与 `Release/build/`）
   - `Scribe-<version>-<build>-internal.dmg`（卷名 `Scribe`，内含 `Scribe.app`、`/Applications` 快捷方式、中英文 `安装说明.txt`）
   - `Scribe-<version>-<build>-internal.dmg.sha256`
-  - `Scribe.app`、`Scribe.xcarchive`
+  - `Scribe-<version>-<build>-internal.txt`（版本、build、git commit hash、构建时间、sha256；工作区不干净时追加 `-dirty` 并警告）
+  - 默认保留 `DerivedData`、`Scribe.xcarchive`、`Scribe.app`；加上 `--clean` 在 DMG 与 sha256 生成并校验后删除上述中间产物并打印释放空间（`--keep-archive` 可保留 `Scribe.xcarchive`；打包失败不清理以保留现场；`build/SourcePackages` 不受影响）
 - **另一台 Mac 安装步骤**：
   1. 挂载 DMG 并将 `Scribe.app` 拖入 `/Applications`。
   2. 首次启动在「系统设置 → 隐私与安全性」点击「仍要打开」，或执行 `xattr -dr com.apple.quarantine /Applications/Scribe.app`。

@@ -11,6 +11,12 @@ DRY_RUN=false
 SOURCE_PACKAGES_DIR=""
 FRESH_PACKAGES=false
 OFFLINE=false
+TARGET_VERSION=""
+BUMP_BUILD=false
+FORCE=false
+CLEAN=false
+KEEP_ARCHIVE=false
+PLIST_MODIFIED=false
 
 usage() {
   cat <<'EOF'
@@ -22,6 +28,11 @@ usage() {
 选项:
   --arch <archs>            指定构建架构（默认: "arm64 x86_64"；若某架构失败可回退为 --arch arm64）
   --adhoc                   强制使用 ad-hoc 签名（由内而外对 Sparkle.framework 与 App 签名，不使用 --deep）
+  --version <x.y.z>         设置 App/Resources/Info.plist 的 CFBundleShortVersionString（格式须为 x.y.z）
+  --bump-build              打包前将 App/Resources/Info.plist 的 CFBundleVersion 加 1（仅接受纯整数）
+  --force                   若目标 DMG 已存在，允许覆盖（默认报错退出）
+  --clean                   DMG 与 sha256 生成并校验后，删除 DerivedData、Scribe.xcarchive 与 Scribe.app，仅保留分发产物
+  --keep-archive            与 --clean 同用时保留 Scribe.xcarchive（保留 dSYM 便于符号化崩溃日志）
   --output <dir>            指定输出目录（默认: Release/internal）
   --source-packages <dir>   指定 SwiftPM 依赖缓存目录（默认: 仓库 build/SourcePackages，不存在时自动创建并拉取）
   --fresh-packages          清空并使用 Release/internal/SourcePackages 全新拉取依赖（不可与 --source-packages / --offline 同用）
@@ -44,6 +55,34 @@ while [[ $# -gt 0 ]]; do
       ;;
     --adhoc)
       ADHOC=true
+      shift
+      ;;
+    --version)
+      if [[ $# -lt 2 ]]; then
+        printf '错误: --version 缺少参数\n' >&2
+        exit 1
+      fi
+      if [[ ! "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '错误: --version 格式无效（应为 x.y.z，如 1.0.0），实际为: %s\n' "$2" >&2
+        exit 1
+      fi
+      TARGET_VERSION="$2"
+      shift 2
+      ;;
+    --bump-build)
+      BUMP_BUILD=true
+      shift
+      ;;
+    --force)
+      FORCE=true
+      shift
+      ;;
+    --clean)
+      CLEAN=true
+      shift
+      ;;
+    --keep-archive)
+      KEEP_ARCHIVE=true
       shift
       ;;
     --output)
@@ -131,6 +170,44 @@ read_plist_value() {
   else
     printf '%s' "${fallback}"
   fi
+}
+
+format_kb() {
+  local kb="$1"
+  if (( kb >= 1048576 )); then
+    awk -v kb="${kb}" 'BEGIN { printf "%.2f GB", kb / 1048576 }'
+  elif (( kb >= 1024 )); then
+    awk -v kb="${kb}" 'BEGIN { printf "%.1f MB", kb / 1024 }'
+  else
+    printf '%d KB' "${kb}"
+  fi
+}
+
+write_build_info_txt() {
+  local info_file="$1"
+  local version="$2"
+  local build_num="$3"
+  local dmg_name="$4"
+  local dmg_sha256="$5"
+  local git_commit built_at
+
+  git_commit="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
+  if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain 2>/dev/null || true)" ]]; then
+    git_commit="${git_commit}-dirty"
+    printf '警告: Git 工作区存在未提交改动，构建信息 commit hash 已标记为 %s\n' "${git_commit}" >&2
+  fi
+  built_at="$(date '+%Y-%m-%d %H:%M:%S %z')"
+
+  cat > "${info_file}" <<EOF
+Product: Scribe (internal)
+Version: ${version}
+Build: ${build_num}
+Commit: ${git_commit}
+Built-At: ${built_at}
+Archs: ${ARCHS}
+DMG: ${dmg_name}
+SHA256: ${dmg_sha256}
+EOF
 }
 
 sign_adhoc_inside_out() {
@@ -328,6 +405,69 @@ print_package_resolution_hints() {
 EOF
 }
 
+if [[ ! -f "${INFO_PLIST_FALLBACK}" ]]; then
+  printf '错误: 未找到 Info.plist: %s\n' "${INFO_PLIST_FALLBACK}" >&2
+  exit 1
+fi
+
+CURRENT_VERSION="$(read_plist_value "${INFO_PLIST_FALLBACK}" "CFBundleShortVersionString" "")"
+CURRENT_BUILD="$(read_plist_value "${INFO_PLIST_FALLBACK}" "CFBundleVersion" "")"
+
+if [[ -z "${CURRENT_VERSION}" ]]; then
+  printf '错误: 无法读取 %s 中的 CFBundleShortVersionString\n' "${INFO_PLIST_FALLBACK}" >&2
+  exit 1
+fi
+
+if [[ ! "${CURRENT_BUILD}" =~ ^[0-9]+$ ]]; then
+  printf '错误: %s 中的 CFBundleVersion 必须是纯整数，实际为: %s\n' "${INFO_PLIST_FALLBACK}" "${CURRENT_BUILD:-<空>}" >&2
+  exit 1
+fi
+
+PLANNED_VERSION="${CURRENT_VERSION}"
+if [[ -n "${TARGET_VERSION}" ]]; then
+  PLANNED_VERSION="${TARGET_VERSION}"
+fi
+
+PLANNED_BUILD="${CURRENT_BUILD}"
+if [[ "${BUMP_BUILD}" == "true" ]]; then
+  PLANNED_BUILD="$(( 10#${CURRENT_BUILD} + 1 ))"
+fi
+
+PLANNED_DMG="${OUTPUT_DIR}/Scribe-${PLANNED_VERSION}-${PLANNED_BUILD}-internal.dmg"
+if [[ -f "${PLANNED_DMG}" && "${FORCE}" != "true" ]]; then
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    printf '[dry-run] 注意: 目标 DMG 已存在: %s（正式执行时将报错退出，需使用 --bump-build 或 --force）\n' "${PLANNED_DMG}"
+  else
+    printf '错误: 目标 DMG 已存在: %s\n' "${PLANNED_DMG}" >&2
+    printf '提示: 请使用 --bump-build 递增 build 号，或使用 --force 覆盖现有产物。\n' >&2
+    exit 1
+  fi
+fi
+
+if [[ -n "${TARGET_VERSION}" ]]; then
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    printf '[dry-run] /usr/libexec/PlistBuddy -c %q %q  # CFBundleShortVersionString: %s -> %s\n' \
+      "Set :CFBundleShortVersionString ${PLANNED_VERSION}" "${INFO_PLIST_FALLBACK}" "${CURRENT_VERSION}" "${PLANNED_VERSION}"
+  else
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${PLANNED_VERSION}" "${INFO_PLIST_FALLBACK}"
+    printf '==> 更新 CFBundleShortVersionString: %s → %s\n' "${CURRENT_VERSION}" "${PLANNED_VERSION}"
+    if [[ "${PLANNED_VERSION}" != "${CURRENT_VERSION}" ]]; then
+      PLIST_MODIFIED=true
+    fi
+  fi
+fi
+
+if [[ "${BUMP_BUILD}" == "true" ]]; then
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    printf '[dry-run] /usr/libexec/PlistBuddy -c %q %q  # CFBundleVersion: %s -> %s\n' \
+      "Set :CFBundleVersion ${PLANNED_BUILD}" "${INFO_PLIST_FALLBACK}" "${CURRENT_BUILD}" "${PLANNED_BUILD}"
+  else
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${PLANNED_BUILD}" "${INFO_PLIST_FALLBACK}"
+    printf '==> 更新 CFBundleVersion: %s → %s\n' "${CURRENT_BUILD}" "${PLANNED_BUILD}"
+    PLIST_MODIFIED=true
+  fi
+fi
+
 printf '==> 步骤 1/4: Release 构建 (ARCHS=%s, ONLY_ACTIVE_ARCH=NO, adhoc=%s, sourcePackages=%s, freshPackages=%s, offline=%s)\n' \
   "${ARCHS}" "${ADHOC}" "${SOURCE_PACKAGES_DIR}" "${FRESH_PACKAGES}" "${OFFLINE}"
 run_cmd mkdir -p "${OUTPUT_DIR}"
@@ -401,15 +541,16 @@ fi
 verify_app_signature_and_archs "${APP_PATH}"
 
 if [[ "${DRY_RUN}" == "true" ]]; then
-  VERSION="$(read_plist_value "${INFO_PLIST_FALLBACK}" "CFBundleShortVersionString" "1.0.0")"
-  BUILD_NUM="$(read_plist_value "${INFO_PLIST_FALLBACK}" "CFBundleVersion" "1")"
+  VERSION="${PLANNED_VERSION}"
+  BUILD_NUM="${PLANNED_BUILD}"
 else
-  VERSION="$(read_plist_value "${APP_PATH}/Contents/Info.plist" "CFBundleShortVersionString" "1.0.0")"
-  BUILD_NUM="$(read_plist_value "${APP_PATH}/Contents/Info.plist" "CFBundleVersion" "1")"
+  VERSION="$(read_plist_value "${APP_PATH}/Contents/Info.plist" "CFBundleShortVersionString" "${PLANNED_VERSION}")"
+  BUILD_NUM="$(read_plist_value "${APP_PATH}/Contents/Info.plist" "CFBundleVersion" "${PLANNED_BUILD}")"
 fi
 
 OUTPUT_DMG="${OUTPUT_DIR}/Scribe-${VERSION}-${BUILD_NUM}-internal.dmg"
 SHA256_FILE="${OUTPUT_DMG}.sha256"
+INFO_TXT="${OUTPUT_DIR}/Scribe-${VERSION}-${BUILD_NUM}-internal.txt"
 
 printf '==> 步骤 3/4: 生成内部分发 DMG (%s)\n' "${OUTPUT_DMG}"
 if [[ "${DRY_RUN}" == "true" ]]; then
@@ -437,13 +578,67 @@ else
     "${OUTPUT_DMG}"
 fi
 
-printf '==> 步骤 4/4: 计算 SHA-256\n'
+printf '==> 步骤 4/4: 计算与校验 SHA-256 并生成构建信息\n'
 if [[ "${DRY_RUN}" == "true" ]]; then
   printf '[dry-run] (cd %q && shasum -a 256 %q) > %q\n' "$(dirname "${OUTPUT_DMG}")" "$(basename "${OUTPUT_DMG}")" "${SHA256_FILE}"
   printf '[dry-run] cat %q\n' "${SHA256_FILE}"
+  printf '[dry-run] (cd %q && shasum -a 256 -c %q)\n' "$(dirname "${OUTPUT_DMG}")" "$(basename "${SHA256_FILE}")"
+  printf '[dry-run] 写入构建信息: %s (Version=%s, Build=%s, Commit=<git rev-parse --short HEAD[-dirty]>, Built-At=<timestamp>, SHA256=<hash>)\n' \
+    "${INFO_TXT}" "${VERSION}" "${BUILD_NUM}"
 else
   (cd "$(dirname "${OUTPUT_DMG}")" && shasum -a 256 "$(basename "${OUTPUT_DMG}")") > "${SHA256_FILE}"
   cat "${SHA256_FILE}"
+  (cd "$(dirname "${OUTPUT_DMG}")" && shasum -a 256 -c "$(basename "${SHA256_FILE}")")
+  DMG_SHA256="$(awk '{print $1}' "${SHA256_FILE}")"
+  write_build_info_txt "${INFO_TXT}" "${VERSION}" "${BUILD_NUM}" "$(basename "${OUTPUT_DMG}")" "${DMG_SHA256}"
+  printf '✓ 构建信息已写入: %s\n' "${INFO_TXT}"
+fi
+
+if [[ "${CLEAN}" == "true" ]]; then
+  printf '==> 清理构建中间产物 (--clean)\n'
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    if [[ "${KEEP_ARCHIVE}" == "true" ]]; then
+      printf '[dry-run] rm -rf %q %q\n' "${DERIVED_DATA_PATH}" "${APP_PATH}"
+      printf '[dry-run] # 保留 xcarchive (--keep-archive): %s\n' "${ARCHIVE_PATH}"
+    else
+      printf '[dry-run] rm -rf %q %q %q\n' "${DERIVED_DATA_PATH}" "${ARCHIVE_PATH}" "${APP_PATH}"
+    fi
+    printf '[dry-run] # 保留 SwiftPM 依赖缓存: %s\n' "${SOURCE_PACKAGES_DIR}"
+  else
+    if [[ ! -s "${OUTPUT_DMG}" || ! -s "${SHA256_FILE}" || ! -s "${INFO_TXT}" ]]; then
+      printf '错误: 分发产物不完整，跳过清理以保留现场\n' >&2
+      exit 1
+    fi
+
+    CLEAN_TARGETS=("${DERIVED_DATA_PATH}" "${APP_PATH}")
+    if [[ "${KEEP_ARCHIVE}" != "true" ]]; then
+      CLEAN_TARGETS+=("${ARCHIVE_PATH}")
+    fi
+
+    TOTAL_KB=0
+    for target in "${CLEAN_TARGETS[@]}"; do
+      if [[ -e "${target}" ]]; then
+        target_kb="$(du -sk "${target}" | awk '{print $1}')"
+        TOTAL_KB=$(( TOTAL_KB + target_kb ))
+        rm -rf "${target}"
+      fi
+    done
+
+    printf '✓ 清理完成，释放空间: %s\n' "$(format_kb "${TOTAL_KB}")"
+    if [[ "${KEEP_ARCHIVE}" == "true" ]]; then
+      printf '✓ 已保留 Scribe.xcarchive (--keep-archive): %s\n' "${ARCHIVE_PATH}"
+    fi
+  fi
 fi
 
 printf '==> 内部分发打包完成: %s\n' "${OUTPUT_DMG}"
+
+if [[ "${DRY_RUN}" == "true" ]]; then
+  if [[ "${BUMP_BUILD}" == "true" || -n "${TARGET_VERSION}" ]]; then
+    printf '[dry-run] 提示: Info.plist 版本已改,请单独提交\n'
+    printf '[dry-run] git -C %q diff --stat App/Resources/Info.plist\n' "${REPO_ROOT}"
+  fi
+elif [[ "${PLIST_MODIFIED}" == "true" ]]; then
+  printf '\n提示: Info.plist 版本已改,请单独提交\n'
+  git -C "${REPO_ROOT}" diff --stat App/Resources/Info.plist
+fi
