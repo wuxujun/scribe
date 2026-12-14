@@ -2311,3 +2311,30 @@ D-7b 录音修复
 3.(Agent-A,Packages/ScribeCapture/)CaptureDemo --self-check 报告缺「mic_remote_leakage」(丢失前默认输出,用 CaptureLeakageAnalyzer 分析 me.wav / remote.wav)。默认 --self-check 即输出(或说明需 --leakage 并改 selfcheck.sh 第 4 步传入,二选一)。
 验收:App 与 ScribeCapture 测试全过;重跑 `Scripts/selfcheck.sh --speaker-test --speaker-aec --skip-build` 检查项 ≥ 77,含上述 4 项。各自单独提交 `R-fix-F: ...` / `R-fix-A: ...`。
 ```
+
+
+---
+
+## G-8 · Agent-G · 打包版本号递增与中间产物清理
+
+```
+你是 Scribe 项目 Agent-G。只改 Scripts/package-internal.sh 及 README / Release/CHECKLIST.md 内部分发小节。先读 AGENTS.md(第 1 节第 18 条)。不改 App/ 与 Packages/。
+
+背景(2026-12-13):三次内部包均为 Scribe-1.0.0-1-internal.dmg(1.0.0 build 1),前两次基于丢失代码已作废,只能靠 sha256 区分。Agent-0 已把 App/Resources/Info.plist 的 CFBundleVersion 由 1 改为 2(本任务提交时一并纳入,或由负责人单独提交)。Release/internal/ 打包后约 1.4 GB(DerivedData 1.2 GB、xcarchive 144 MB、Scribe.app 26 MB),实际分发只需 DMG 与 sha256。
+
+要做:
+1. 版本号:
+   a. 新增 --bump-build:打包前把 App/Resources/Info.plist 的 CFBundleVersion 加 1(PlistBuddy,只接受纯整数,否则报错退出),并打印旧 → 新;不加此参数时不改 Info.plist。
+   b. 新增 --version <x.y.z>:可选,同时设置 CFBundleShortVersionString(校验格式)。
+   c. 打包开始时检查 Release/internal/ 下是否已存在同名 Scribe-<版本>-<build>-internal.dmg,存在则报错退出并提示使用 --bump-build 或 --force 覆盖(新增 --force)。
+   d. 版本修改不自动 git 提交;结束时提示「Info.plist 版本已改,请单独提交」并显示 git diff --stat App/Resources/Info.plist。
+2. 清理:
+   a. 新增 --clean:DMG 与 sha256 生成并校验后删除 Release/internal/DerivedData、Scribe.xcarchive、Scribe.app,只保留 *.dmg 与 *.sha256;打印释放空间。
+   b. 新增 --keep-archive:与 --clean 同用时保留 xcarchive(保留 dSYM 便于符号化崩溃日志)。
+   c. 打包失败时不清理(保留现场)。
+   d. 依赖缓存在 build/SourcePackages,--clean 不得删除。
+3. 产物附带 Release/internal/Scribe-<版本>-<build>-internal.txt:版本、build、git commit hash(git rev-parse --short HEAD,工作区不干净时追加 -dirty 并警告)、构建时间、sha256。
+4. --dry-run 覆盖新增参数;--help 与文档同步。
+
+验收:bash -n 通过;负责人执行 `Scripts/package-internal.sh --offline --clean` 生成 Scribe-1.0.0-2-internal.dmg,Release/internal/ 只剩 dmg / sha256 / txt;再次执行(不加 --bump-build)应因同名报错;`--bump-build --offline --clean` 生成 build 3。单独提交 `G-8: …`,回复 commit hash、改动行号、dry-run 输出。
+```
