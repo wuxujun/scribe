@@ -2338,3 +2338,29 @@ D-7b 录音修复
 
 验收:bash -n 通过;负责人执行 `Scripts/package-internal.sh --offline --clean` 生成 Scribe-1.0.0-2-internal.dmg,Release/internal/ 只剩 dmg / sha256 / txt;再次执行(不加 --bump-build)应因同名报错;`--bump-build --offline --clean` 生成 build 3。单独提交 `G-8: …`,回复 commit hash、改动行号、dry-run 输出。
 ```
+
+
+---
+
+## F-17 · Agent-F · 打开带摘要的会话后历史窗口布局失效(侧栏空白、详情不能滚动)
+
+```
+你是 Scribe 项目 Agent-F。只改 App/Sources/Views/History/(必要时 HistoryViewModel 只读辅助)。先读 AGENTS.md(第 1 节第 18 条)。
+
+现象(2026-12-14 负责人实测,另一台 Mac / 新装 build 2):历史窗口点选带摘要的会话(summary 2213 / 4032 字)后,左侧栏仍在但完全空白(连「暂无历史会话」空态都不显示);右侧详情只显示固定一部分,无法上下滚动、片段不再加载;缩放窗口不恢复。点选无摘要会话正常。数据库 5 条会话完好,无崩溃、无 Failed observing 日志。
+
+Agent-0 分析:差异只在 SessionDetailView 顶部的 summaryCard(约 L324–):DisclosureGroup(默认展开)内嵌 ScrollView + .frame(maxHeight: 160),与下方 segmentsBody 的 ScrollView / LazyVStack(.frame(maxHeight: .infinity))同处一个无固定高度的 VStack,位于 NavigationSplitView detail 列。疑似嵌套滚动容器 + maxHeight 不确定高度导致布局循环 / 高度协商失败,详情吃掉整窗高度,侧栏 List 得到 0 高度(故空白且无空态)。
+
+要做:
+1. 先复现并确认:写 Preview 或 UI 测试数据(会话含 ≥ 4000 字中文摘要 + 10 条待办 + 200 片段),确认能复现;用 Xcode View Debugger 或在 sidebar / detail 加 GeometryReader 日志(仅 DEBUG)记录各列实际高度,回复中给出复现前后数值。若确认不是布局原因,停止修改并回报证据。
+2. 修复(按确认的原因选择,推荐):
+   - 摘要卡片不再内嵌 ScrollView:摘要正文默认最多显示若干行(lineLimit 约 6)+「展开全文」按钮,全文用 sheet 或 popover 展示(自带滚动);卡片高度由内容决定且有上限,用 .fixedSize(horizontal: false, vertical: true) 保证可计算。
+   - 或把摘要卡片作为 segments 滚动区的首个 section(放进同一个 ScrollView / LazyVStack 头部),整个详情只有一个纵向滚动容器。
+   - 待办 ForEach 同理不得引入第二个滚动容器。
+   - 侧栏 List 不受详情影响:sidebar 列 .frame(minHeight: 0, maxHeight: .infinity),detail 根视图 .frame(maxWidth: .infinity, maxHeight: .infinity);不改 navigationSplitViewColumnWidth 规则。
+3. 长文本安全:摘要中超长无空格行(URL、表格)可换行,不撑宽详情列。
+4. 回归:无摘要会话、短摘要、长摘要(4000 字)、长摘要 + 30 条待办、切换会话、窗口缩放、English 界面均正常;侧栏始终显示列表或空态;详情可滚动到最后一个片段。
+5. 单测 / 快照:若无 UI 测试框架,至少为摘要截断与「展开全文」状态写 ViewModel 级单测;回复附手测截图说明。
+
+验收:xcodebuild Debug test 全过(基线 158);负责人在出问题的机器上用新包复测:点选两条带摘要会话,侧栏正常、详情可滚动到底。单独提交 `F-17: …`,回复 commit hash、原因结论与证据、改动行号。
+```

@@ -132,3 +132,5 @@
 - 2026-12-13 重做后内部包 ✅:Scripts/package-internal.sh --offline,签名 / Hardened Runtime / entitlements 仅 audio-input / x86_64 arm64 校验通过;Release/internal/Scribe-1.0.0-1-internal.dmg 12 MB,sha256 21918bfd…e322(含 12-08 ~ 12-10 全部功能)。注意:与 12-11 / 12-13 早先作废包同名同版本(1.0.0 build 1),分发时以 sha256 区分;建议后续发布前递增 CFBundleVersion。
 - 2026-12-13 Info.plist CFBundleVersion 1 → 2(Agent-0),下次内部包为 Scribe-1.0.0-2-internal.dmg;派发 G-8(Agent-G,--bump-build / --version / 同名检查 / --clean / --keep-archive / 构建信息 txt),待回复。
 - 2026-12-13 G-8 ✅ 验收关闭(b0de86e):`--offline --clean` 生成 Scribe-1.0.0-2-internal.dmg(sha256 0bbebff0…4096,Commit 8a6f350 无 -dirty,释放 1.26 GB,Release/internal 仅剩 dmg / sha256 / txt);同名重复打包报错 exit=1。**build 2 为当前可分发内部包**(含 12-08 ~ 12-10 全部功能)。
+- 2026-12-14 新问题:历史窗口点选带摘要会话后侧栏空白(无空态)、详情不能滚动,数据库完好。疑为 SessionDetailView 摘要卡片 DisclosureGroup 内嵌 ScrollView + maxHeight 与片段 ScrollView 嵌套导致布局失效。派发 F-17(Agent-F),待回复。
+- 2026-12-14 F-17(Agent-F,c700871)代码审查通过:根因经 GeometryReader 实测确认(长摘要时 detail.root 被撑到 3219pt、sidebar 3211pt,超出可视区);修复为摘要卡片去掉内嵌 ScrollView(6 行预览 +「展开全文」sheet),摘要与片段合并为唯一纵向 ScrollView,sidebar / detail 根视图 minHeight 0;App 160 测试。待 build 3 在出问题的机器上复测后关闭。
