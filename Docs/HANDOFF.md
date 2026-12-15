@@ -134,3 +134,4 @@
 - 2026-12-13 G-8 ✅ 验收关闭(b0de86e):`--offline --clean` 生成 Scribe-1.0.0-2-internal.dmg(sha256 0bbebff0…4096,Commit 8a6f350 无 -dirty,释放 1.26 GB,Release/internal 仅剩 dmg / sha256 / txt);同名重复打包报错 exit=1。**build 2 为当前可分发内部包**(含 12-08 ~ 12-10 全部功能)。
 - 2026-12-14 新问题:历史窗口点选带摘要会话后侧栏空白(无空态)、详情不能滚动,数据库完好。疑为 SessionDetailView 摘要卡片 DisclosureGroup 内嵌 ScrollView + maxHeight 与片段 ScrollView 嵌套导致布局失效。派发 F-17(Agent-F),待回复。
 - 2026-12-14 F-17(Agent-F,c700871)代码审查通过:根因经 GeometryReader 实测确认(长摘要时 detail.root 被撑到 3219pt、sidebar 3211pt,超出可视区);修复为摘要卡片去掉内嵌 ScrollView(6 行预览 +「展开全文」sheet),摘要与片段合并为唯一纵向 ScrollView,sidebar / detail 根视图 minHeight 0;App 160 测试。待 build 3 在出问题的机器上复测后关闭。
+- 2026-12-14 F-17 ✅ 验收关闭:负责人在出问题的机器上用 build 3 复测,点选带摘要 / 无摘要会话侧栏始终正常、详情可滚动到底、「展开全文」可用、缩放正常。**build 3 为当前可分发内部包**。
