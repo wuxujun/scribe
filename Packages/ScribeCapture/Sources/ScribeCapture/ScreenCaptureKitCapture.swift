@@ -502,8 +502,10 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
     // MARK: 暂停与恢复 (任务 A-2)
 
     public func pause() async {
-        paused.withLock { $0 = true }
-        _ = meter.drain()
+        paused.withLock { isPaused in
+            isPaused = true
+            _ = meter.drain()
+        }
         logger.info("capture paused")
     }
 
@@ -537,8 +539,10 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
         try await checkDevicesAvailable()
 
         // 3. 恢复推流
-        _ = meter.drain()
-        paused.withLock { $0 = false }
+        paused.withLock { isPaused in
+            _ = meter.drain()
+            isPaused = false
+        }
         logger.info("capture resumed")
     }
 
@@ -799,8 +803,8 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             var droppedCount = 0
             var wasPaused = false
 
-            func yieldToOutput(_ buffer: TimedBuffer) {
-                if case .dropped = output.yield(buffer) {
+            func logIfDropped(_ result: AsyncStream<TimedBuffer>.Continuation.YieldResult?) {
+                if case .some(.dropped) = result {
                     droppedCount += 1
                     if droppedCount == 1 || droppedCount % 100 == 0 {
                         logger.warning("\(sourceName, privacy: .public) buffer dropped by consumer (count: \(droppedCount, privacy: .public))")
@@ -852,8 +856,16 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
                         logger.info("\(source == .remote ? "remote" : "mic", privacy: .public) native format: \(text, privacy: .public)")
                     }
                     guard let normalized = try normalizer.normalize(pcm, hostTime: hostTime) else { continue }
-                    meter.add(normalized.buffer, source: source)
-                    yieldToOutput(normalized)
+                    let emitResult = paused.withLock { isPaused -> AsyncStream<TimedBuffer>.Continuation.YieldResult? in
+                        guard !isPaused else { return nil }
+                        meter.add(normalized.buffer, source: source)
+                        return output.yield(normalized)
+                    }
+                    if emitResult == nil {
+                        wasPaused = true
+                    } else {
+                        logIfDropped(emitResult)
+                    }
                 } catch {
                     errorCount += 1
                     if errorCount <= 5 || errorCount % 100 == 0 {
@@ -862,9 +874,13 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
                 }
             }
             // 冲刷重采样器滞留的尾部音频（约数十毫秒），保证停止时尾句不丢。
-            if let tail = try? normalizer.flush(), !paused.withLock({ $0 }) {
-                meter.add(tail.buffer, source: source)
-                yieldToOutput(tail)
+            if let tail = try? normalizer.flush() {
+                let tailResult = paused.withLock { isPaused -> AsyncStream<TimedBuffer>.Continuation.YieldResult? in
+                    guard !isPaused else { return nil }
+                    meter.add(tail.buffer, source: source)
+                    return output.yield(tail)
+                }
+                logIfDropped(tailResult)
             }
             output.finish()
         }
@@ -882,10 +898,13 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
             var droppedCount = 0
 
             for await timedBuffer in vpio.micAudio {
-                if paused.withLock({ $0 }) { continue }
-                meter.add(timedBuffer.buffer, source: .mic)
-                rawPeakLevelsLock.withLock { $0.mic = max($0.mic, vpio.rawPeak) }
-                if case .dropped = output.yield(timedBuffer) {
+                let emitResult = paused.withLock { isPaused -> AsyncStream<TimedBuffer>.Continuation.YieldResult? in
+                    guard !isPaused else { return nil }
+                    meter.add(timedBuffer.buffer, source: .mic)
+                    rawPeakLevelsLock.withLock { $0.mic = max($0.mic, vpio.rawPeak) }
+                    return output.yield(timedBuffer)
+                }
+                if case .some(.dropped) = emitResult {
                     droppedCount += 1
                     if droppedCount == 1 || droppedCount % 100 == 0 {
                         logger.warning("micAudio(vpio) buffer dropped by consumer (count: \(droppedCount, privacy: .public))")
@@ -983,9 +1002,11 @@ public final class ScreenCaptureKitCapture: NSObject, AudioCaptureService, @unch
                 if deadline < clock.now { deadline = clock.now }
                 try? await Task.sleep(until: deadline, clock: clock)
                 if Task.isCancelled { break }
-                let (remote, mic) = meter.drain()
-                if paused.withLock({ $0 }) { continue }
-                continuation.yield(AudioLevels(remote: remote, mic: mic, hostTime: mach_absolute_time()))
+                paused.withLock { isPaused in
+                    guard !isPaused else { return }
+                    let (remote, mic) = meter.drain()
+                    continuation.yield(AudioLevels(remote: remote, mic: mic, hostTime: mach_absolute_time()))
+                }
             }
         }
     }

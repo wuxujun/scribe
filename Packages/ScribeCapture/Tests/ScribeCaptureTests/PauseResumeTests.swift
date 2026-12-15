@@ -60,7 +60,7 @@ final class PauseResumeTests: XCTestCase {
 
         let remoteReceived = OSAllocatedUnfairLock(initialState: 0)
         let micReceived = OSAllocatedUnfairLock(initialState: 0)
-        let levelsReceived = OSAllocatedUnfairLock(initialState: 0)
+        let levelHostTimes = OSAllocatedUnfairLock(initialState: [UInt64]())
 
         let remoteTask = Task.detached {
             for await _ in capture.remoteAudio {
@@ -73,8 +73,8 @@ final class PauseResumeTests: XCTestCase {
             }
         }
         let levelTask = Task.detached {
-            for await _ in capture.levels {
-                levelsReceived.withLock { $0 += 1 }
+            for await level in capture.levels {
+                levelHostTimes.withLock { $0.append(level.hostTime) }
             }
         }
 
@@ -83,15 +83,16 @@ final class PauseResumeTests: XCTestCase {
         capture.feedRawSample(sb1, of: .audio)
         capture.feedRawSample(sb1, of: .microphone)
 
-        try? await Task.sleep(for: .milliseconds(50))
-        XCTAssertGreaterThanOrEqual(remoteReceived.withLock { $0 }, 1)
-        XCTAssertGreaterThanOrEqual(micReceived.withLock { $0 }, 1)
+        let ready = await waitUntil(timeout: .seconds(2)) {
+            remoteReceived.withLock { $0 } >= 1 && micReceived.withLock { $0 } >= 1
+        }
+        XCTAssertTrue(ready, "运行态应输出 remoteAudio 与 micAudio")
 
-        // 2. 暂停：pause()
+        // 2. 暂停：pause() 返回后不得再有新的 buffer 或 levels 产生
         await capture.pause()
+        let pauseHostTime = mach_absolute_time()
         let remoteBeforePause = remoteReceived.withLock { $0 }
         let micBeforePause = micReceived.withLock { $0 }
-        let levelsBeforePause = levelsReceived.withLock { $0 }
 
         // 在暂停期间继续喂音频数据
         for i in 2...5 {
@@ -101,11 +102,12 @@ final class PauseResumeTests: XCTestCase {
             capture.feedRawSample(sb, of: .microphone)
         }
 
-        // 暂停期间等待一段时间，断言完全没有 buffer 与 levels 输出
-        try? await Task.sleep(for: .milliseconds(80))
+        // 推进调度若干周期，给可能误发的任务留出机会，然后断言暂停期间零增量
+        try? await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(remoteReceived.withLock { $0 }, remoteBeforePause, "暂停期间 remoteAudio 不得输出 buffer")
         XCTAssertEqual(micReceived.withLock { $0 }, micBeforePause, "暂停期间 micAudio 不得输出 buffer")
-        XCTAssertEqual(levelsReceived.withLock { $0 }, levelsBeforePause, "暂停期间 levels 不得输出")
+        let levelsAfterPause = levelHostTimes.withLock { $0.filter { $0 > pauseHostTime } }
+        XCTAssertTrue(levelsAfterPause.isEmpty, "pause() 返回后不得再产生 levels 输出")
 
         // 3. 恢复：resume()
         try await capture.resume()
@@ -114,9 +116,10 @@ final class PauseResumeTests: XCTestCase {
         capture.feedRawSample(sbAfter, of: .audio)
         capture.feedRawSample(sbAfter, of: .microphone)
 
-        try? await Task.sleep(for: .milliseconds(60))
-        XCTAssertGreaterThan(remoteReceived.withLock { $0 }, remoteBeforePause, "恢复后 remoteAudio 应继续输出")
-        XCTAssertGreaterThan(micReceived.withLock { $0 }, micBeforePause, "恢复后 micAudio 应继续输出")
+        let resumed = await waitUntil(timeout: .seconds(2)) {
+            remoteReceived.withLock { $0 } > remoteBeforePause && micReceived.withLock { $0 } > micBeforePause
+        }
+        XCTAssertTrue(resumed, "恢复后 remoteAudio 与 micAudio 应继续输出")
 
         await capture.stop()
         _ = await (remoteTask.value, micTask.value, levelTask.value)
