@@ -224,6 +224,51 @@ public final class HistoryViewModel {
     /// 当前会话解析/生成的待办事项列表（来源时间戳可点击跳转）。
     public private(set) var actionItems: [ActionItem] = []
 
+    /// 摘要详情全文弹窗展示状态（F-17）。
+    public var isShowingFullSummarySheet: Bool = false
+
+    /// 详情页摘要预览默认最大行数（避免嵌套滚动容器导致的布局膨胀）。
+    public static let summaryPreviewLineLimit: Int = 6
+
+    /// 详情页摘要预览触发「展开全文」的字符阈值。
+    public static let summaryPreviewCharacterThreshold: Int = 240
+
+    /// 当前选中会话去除待办部分后的纯摘要正文。
+    public var selectedSummaryBody: String {
+        guard let summary = selectedSession?.summary, !summary.isEmpty else { return "" }
+        return SummaryStorageCodec.summaryBodyWithoutActionItems(from: summary)
+    }
+
+    /// 当前选中会话的摘要是否需要显示「展开全文」按钮。
+    public var shouldShowExpandSummaryButton: Bool {
+        Self.shouldTruncateSummaryPreview(selectedSummaryBody)
+    }
+
+    /// 判断给定摘要正文在详情卡片中是否会被截断，需要提供「展开全文」入口。
+    public static func shouldTruncateSummaryPreview(
+        _ text: String,
+        lineLimit: Int = summaryPreviewLineLimit,
+        characterThreshold: Int = summaryPreviewCharacterThreshold
+    ) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.count > characterThreshold {
+            return true
+        }
+        return trimmed.components(separatedBy: .newlines).count > lineLimit
+    }
+
+    /// 打开完整摘要弹窗（仅当当前会话存在非空摘要时生效）。
+    public func presentFullSummarySheet() {
+        guard !selectedSummaryBody.isEmpty else { return }
+        isShowingFullSummarySheet = true
+    }
+
+    /// 关闭完整摘要弹窗。
+    public func dismissFullSummarySheet() {
+        isShowingFullSummarySheet = false
+    }
+
     /// 逐片段翻译结果（仅展示，不写库）。
     public private(set) var translationResult: TranslationResult?
 
@@ -732,6 +777,7 @@ public final class HistoryViewModel {
         cleaningResult = nil
         cleanedBySegmentID = [:]
         actionItems = []
+        isShowingFullSummarySheet = false
         highlightedSegmentID = nil
         playingSegmentID = nil
 

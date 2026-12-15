@@ -21,30 +21,32 @@ public struct SessionDetailView: View {
     }
 
     public var body: some View {
-        if let session = viewModel.selectedSession {
-            VStack(spacing: 0) {
-                headerBar(for: session)
-                Divider()
-
-                if viewModel.shouldShowAudioPlayerSection {
-                    audioPlayerBar
+        Group {
+            if let session = viewModel.selectedSession {
+                VStack(spacing: 0) {
+                    headerBar(for: session)
                     Divider()
+
+                    if viewModel.shouldShowAudioPlayerSection {
+                        audioPlayerBar
+                        Divider()
+                    }
+
+                    statusBanners
+
+                    comparisonModeBanner
+
+                    detailScrollBody(for: session)
                 }
-
-                statusBanners
-
-                if let summary = session.summary, !summary.isEmpty {
-                    summaryCard(markdown: summary)
-                    Divider()
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                .sheet(isPresented: $viewModel.isShowingFullSummarySheet) {
+                    fullSummarySheet(for: session)
                 }
-
-                comparisonModeBanner
-
-                segmentsBody
+            } else {
+                emptySelectionView
             }
-        } else {
-            emptySelectionView
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
     }
 
     // MARK: - 顶部会话信息栏
@@ -323,16 +325,33 @@ public struct SessionDetailView: View {
 
     private func summaryCard(markdown: String) -> some View {
         let summaryBody = SummaryStorageCodec.summaryBodyWithoutActionItems(from: markdown)
+        let showsExpandButton = HistoryViewModel.shouldTruncateSummaryPreview(summaryBody)
 
         return DisclosureGroup(isExpanded: $isSummaryExpanded) {
             VStack(alignment: .leading, spacing: 10) {
-                ScrollView {
-                    Text(summaryBody)
-                        .font(.callout)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                Text(summaryBody)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .lineLimit(HistoryViewModel.summaryPreviewLineLimit)
+                    .multilineTextAlignment(.leading)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if showsExpandButton {
+                    HStack {
+                        Button(action: {
+                            viewModel.presentFullSummarySheet()
+                        }) {
+                            Label(
+                                NSLocalizedString("展开全文", comment: ""),
+                                systemImage: "arrow.up.left.and.arrow.down.right"
+                            )
+                            .font(.caption)
+                        }
+                        .buttonStyle(.link)
+                        Spacer()
+                    }
                 }
-                .frame(maxHeight: 160)
 
                 if !viewModel.actionItems.isEmpty {
                     Divider()
@@ -365,6 +384,9 @@ public struct SessionDetailView: View {
                                     Text(item.content)
                                         .font(.caption)
                                         .textSelection(.enabled)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
 
                                     if item.assignee != nil || item.dueDate != nil {
                                         HStack(spacing: 8) {
@@ -381,8 +403,6 @@ public struct SessionDetailView: View {
                                         }
                                     }
                                 }
-
-                                Spacer()
                             }
                         }
                     }
@@ -395,7 +415,46 @@ public struct SessionDetailView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
+    }
+
+    private func fullSummarySheet(for session: SessionRecord) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(NSLocalizedString("会议摘要与待办", comment: ""))
+                        .font(.headline)
+                    Text(session.title)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button(NSLocalizedString("关闭", comment: "")) {
+                    viewModel.dismissFullSummarySheet()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            ScrollView {
+                Text(viewModel.selectedSummaryBody)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.leading)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(20)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        }
+        .frame(minWidth: 520, idealWidth: 640, minHeight: 400, idealHeight: 540)
     }
 
     // MARK: - 翻译 / 清理并排对照横幅
@@ -450,6 +509,31 @@ public struct SessionDetailView: View {
         }
     }
 
+    // MARK: - 详情单滚动区（摘要卡片 + 片段列表共享唯一纵向 ScrollView）
+
+    private func detailScrollBody(for session: SessionRecord) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if let summary = session.summary, !summary.isEmpty {
+                        summaryCard(markdown: summary)
+                        Divider()
+                    }
+
+                    segmentsBody
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .onChange(of: viewModel.scrollRequestNonce) { _, _ in
+                guard let targetID = viewModel.scrollTargetSegmentID else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(targetID, anchor: .center)
+                }
+            }
+        }
+    }
+
     // MARK: - 片段列表（LazyVStack 按需渲染，支持 1 万条流畅滚动）
 
     @ViewBuilder
@@ -461,7 +545,8 @@ public struct SessionDetailView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 220)
+            .padding(24)
         } else if viewModel.segments.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "text.bubble")
@@ -470,46 +555,37 @@ public struct SessionDetailView: View {
                 Text(NSLocalizedString("该会话暂无转写片段", comment: ""))
                     .font(.headline)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 220)
+            .padding(24)
         } else {
             let meColor = viewModel.settingsStore.subtitleMeColor.swiftUIColor
             let remoteColor = viewModel.settingsStore.subtitleRemoteColor.swiftUIColor
             let isComparingTranslation = viewModel.translationResult != nil
             let isComparingCleaning = viewModel.cleaningResult != nil
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(viewModel.segments) { segment in
-                            HistorySegmentRowView(
-                                segment: segment,
-                                isHighlighted: viewModel.isSegmentHighlighted(segment),
-                                isPlayingSegment: viewModel.isAudioPlaying && viewModel.playingSegmentID == segment.id,
-                                isAudioPlayable: viewModel.isAudioPlayable,
-                                meColor: meColor,
-                                remoteColor: remoteColor,
-                                translatedSegment: isComparingTranslation
-                                    ? viewModel.translatedBySegmentID[segment.id]
-                                    : nil,
-                                cleanedSegment: isComparingCleaning
-                                    ? viewModel.cleanedBySegmentID[segment.id]
-                                    : nil,
-                                onTapTimestamp: {
-                                    viewModel.selectSegmentTimestamp(segment)
-                                }
-                            )
-                            .id(segment.id)
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(viewModel.segments) { segment in
+                    HistorySegmentRowView(
+                        segment: segment,
+                        isHighlighted: viewModel.isSegmentHighlighted(segment),
+                        isPlayingSegment: viewModel.isAudioPlaying && viewModel.playingSegmentID == segment.id,
+                        isAudioPlayable: viewModel.isAudioPlayable,
+                        meColor: meColor,
+                        remoteColor: remoteColor,
+                        translatedSegment: isComparingTranslation
+                            ? viewModel.translatedBySegmentID[segment.id]
+                            : nil,
+                        cleanedSegment: isComparingCleaning
+                            ? viewModel.cleanedBySegmentID[segment.id]
+                            : nil,
+                        onTapTimestamp: {
+                            viewModel.selectSegmentTimestamp(segment)
                         }
-                    }
-                    .padding(14)
-                }
-                .onChange(of: viewModel.scrollRequestNonce) { _, _ in
-                    guard let targetID = viewModel.scrollTargetSegmentID else { return }
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo(targetID, anchor: .center)
-                    }
+                    )
+                    .id(segment.id)
                 }
             }
+            .padding(14)
         }
     }
 

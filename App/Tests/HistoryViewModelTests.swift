@@ -1528,6 +1528,179 @@ final class HistoryViewModelTests: XCTestCase {
         XCTAssertEqual(runCounter.value, 1)
         XCTAssertTrue(vm.isAudioPlayable)
     }
+
+    func testSummaryPreviewTruncationAndFullSummarySheetState() async throws {
+        XCTAssertFalse(HistoryViewModel.shouldTruncateSummaryPreview(""))
+        XCTAssertFalse(HistoryViewModel.shouldTruncateSummaryPreview("   \n  "))
+        XCTAssertFalse(HistoryViewModel.shouldTruncateSummaryPreview("短摘要：本次会议确认下周发布计划。"))
+        XCTAssertFalse(HistoryViewModel.shouldTruncateSummaryPreview("1\n2\n3\n4\n5\n6"))
+        XCTAssertTrue(HistoryViewModel.shouldTruncateSummaryPreview("1\n2\n3\n4\n5\n6\n7"))
+        XCTAssertTrue(HistoryViewModel.shouldTruncateSummaryPreview(String(repeating: "a", count: 241)))
+
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store
+        )
+        defer { vm.stopObserving() }
+
+        let emptyID = UUID()
+        let longID = UUID()
+        let longBody = String(repeating: "这是一段长摘要正文。", count: 60)
+        let longMarkdown = """
+        \(longBody)
+
+        ## 待办事项
+        - [00:10] 跟进发布验收
+        """
+
+        try await db.repository.insertSessionAsync(SessionRecord(
+            id: emptyID,
+            title: "无摘要",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            endedAt: Date(timeIntervalSince1970: 1_700_000_100),
+            engine: .whisper,
+            summary: nil
+        ))
+        try await db.repository.insertSessionAsync(SessionRecord(
+            id: longID,
+            title: "有长摘要",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_200),
+            endedAt: Date(timeIntervalSince1970: 1_700_000_500),
+            engine: .appleSpeech,
+            summary: longMarkdown
+        ))
+
+        await waitUntil { vm.visibleSessions.count == 2 }
+
+        vm.selectedSessionID = emptyID
+        XCTAssertEqual(vm.selectedSummaryBody, "")
+        XCTAssertFalse(vm.shouldShowExpandSummaryButton)
+        vm.presentFullSummarySheet()
+        XCTAssertFalse(vm.isShowingFullSummarySheet, "无摘要会话不应打开全文弹窗")
+
+        vm.selectedSessionID = longID
+        XCTAssertEqual(vm.selectedSummaryBody, longBody)
+        XCTAssertTrue(vm.shouldShowExpandSummaryButton)
+        vm.presentFullSummarySheet()
+        XCTAssertTrue(vm.isShowingFullSummarySheet)
+
+        vm.dismissFullSummarySheet()
+        XCTAssertFalse(vm.isShowingFullSummarySheet)
+
+        vm.presentFullSummarySheet()
+        XCTAssertTrue(vm.isShowingFullSummarySheet)
+        vm.selectedSessionID = emptyID
+        XCTAssertFalse(vm.isShowingFullSummarySheet, "切换会话后应自动关闭全文弹窗")
+    }
+
+    func testHistoryWindowLayoutWithLongSummaryAndActionItems() async throws {
+        let db = try ScribeDatabase.inMemory()
+        let store = makeSettingsStore()
+        let vm = HistoryViewModel(
+            repository: db.repository,
+            searchService: db.searchService,
+            settingsStore: store
+        )
+        defer { vm.stopObserving() }
+
+        let plainID = UUID()
+        let longID = UUID()
+
+        let plainSession = SessionRecord(
+            id: plainID,
+            title: "无摘要会话",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            endedAt: Date(timeIntervalSince1970: 1_700_000_600),
+            engine: .whisper,
+            summary: nil
+        )
+
+        let paragraph = String(repeating: "这是一段用于测试长摘要布局的中文会议纪要内容，包含产品设计、性能指标与跨团队协作结论。", count: 100)
+        let longUnspacedURL = "https://example.com/" + String(repeating: "very-long-unspaced-segment-", count: 18)
+        var actionLines: [String] = ["## 待办事项"]
+        for i in 1...30 {
+            actionLines.append("- [00:\(String(format: "%02d", i))] 待办事项 \(i)：跟进历史窗口布局与滚动性能验证")
+        }
+        let longSummary = paragraph + "\n\n" + longUnspacedURL + "\n\n" + actionLines.joined(separator: "\n")
+        XCTAssertGreaterThanOrEqual(longSummary.count, 4000)
+
+        let longSession = SessionRecord(
+            id: longID,
+            title: "长摘要测试会话",
+            startedAt: Date(timeIntervalSince1970: 1_700_003_600),
+            endedAt: Date(timeIntervalSince1970: 1_700_007_200),
+            engine: .appleSpeech,
+            summary: longSummary
+        )
+
+        try await db.repository.insertSessionAsync(plainSession)
+        try await db.repository.insertSessionAsync(longSession)
+
+        let plainSegments = (0..<50).map { idx in
+            Segment(
+                speaker: idx % 2 == 0 ? .me : .remote,
+                start: TimeInterval(idx * 5),
+                end: TimeInterval(idx * 5 + 4),
+                text: "无摘要会话片段 \(idx)"
+            )
+        }
+        let longSegments = (0..<200).map { idx in
+            Segment(
+                speaker: idx % 2 == 0 ? .me : .remote,
+                start: TimeInterval(idx * 5),
+                end: TimeInterval(idx * 5 + 4),
+                text: "长摘要会话片段 \(idx)：讨论系统架构与界面响应表现。"
+            )
+        }
+        try await db.repository.saveSegmentsAsync(plainSegments, forSession: plainID)
+        try await db.repository.saveSegmentsAsync(longSegments, forSession: longID)
+
+        await waitUntil { vm.visibleSessions.count == 2 }
+
+        let hosting = NSHostingController(rootView: HistoryWindowView(viewModel: vm))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentViewController = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func pumpLayout(seconds: TimeInterval = 0.2) {
+            let until = Date().addingTimeInterval(seconds)
+            while Date() < until {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                window.layoutIfNeeded()
+            }
+        }
+
+        pumpLayout()
+
+        vm.selectedSessionID = plainID
+        await waitUntil { vm.segments.count == 50 }
+        pumpLayout()
+        XCTAssertLessThanOrEqual(hosting.view.frame.height, 680)
+        XCTAssertLessThanOrEqual(hosting.view.frame.width, 1000)
+
+        vm.selectedSessionID = longID
+        await waitUntil { vm.segments.count == 200 }
+        pumpLayout(seconds: 0.35)
+        XCTAssertEqual(vm.actionItems.count, 30)
+        XCTAssertTrue(vm.shouldShowExpandSummaryButton)
+        XCTAssertLessThanOrEqual(hosting.view.frame.height, 680, "长摘要+30条待办不应撑大窗口高度")
+        XCTAssertLessThanOrEqual(hosting.view.frame.width, 1000, "超长无空格URL不应撑宽窗口")
+
+        window.setContentSize(NSSize(width: 1120, height: 740))
+        pumpLayout(seconds: 0.25)
+        XCTAssertLessThanOrEqual(hosting.view.frame.height, 740)
+        XCTAssertLessThanOrEqual(hosting.view.frame.width, 1120)
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

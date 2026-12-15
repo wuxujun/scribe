@@ -31,6 +31,7 @@ public struct HistorySidebarView: View {
             }
             .animation(.easeInOut(duration: 0.2), value: viewModel.pendingDeletion?.session.id)
         }
+        .frame(minHeight: 0, maxHeight: .infinity)
     }
 
     // MARK: - 搜索栏
